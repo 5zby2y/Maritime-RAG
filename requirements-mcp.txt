@@ -1,0 +1,7 @@
+# MCP 工具接入依赖：基础依赖 + 官方 MCP SDK 2.x。
+# 对应 src/tools/README.md 的安装步骤：
+#   python -m pip install -r requirements-mcp.txt
+# Exa 为远程 MCP 服务，不需要本地包。
+
+-r requirements.txt
+mcp==2.3.0

@@ -1,0 +1,17 @@
+# Maritime-RAG 基础依赖：数据库、检索、问答、网页工具与测试。
+# 版本取自当前虚拟环境（python -m pip freeze），安装：
+#   python -m pip install -r requirements.txt
+# 需要向量化（BGE-M3）或 PDF 解析时，再安装 requirements-full.txt。
+
+psycopg[binary]==3.3.6
+numpy==2.3.2
+filelock==3.19.1
+requests==2.32.5
+httpx==0.28.1
+beautifulsoup4==4.13.5
+jsonschema==4.25.1
+
+# 测试（tests/ 下的纯函数回归测试，不需要模型与数据库）
+pytest==9.0.2
+pytest-asyncio==1.4.0
+pytest-timeout==2.4.0

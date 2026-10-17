@@ -1,0 +1,14 @@
+{
+  "servers": {
+    "local": {
+      "command": "{python}",
+      "args": ["-B", "{project}/src/tools/tool_server.py"],
+      "allowed_tools": ["knowledge_search", "read_webpage", "speed_convert", "compare_routes", "detect_deviation", "calculate_cpa_tcpa"]
+    },
+    "exa": {
+      "url": "https://mcp.exa.ai/mcp?tools=web_search_exa,web_fetch_exa",
+      "retry_tools": ["web_search_exa", "web_fetch_exa"],
+      "allowed_tools": ["web_search_exa", "web_fetch_exa"]
+    }
+  }
+}
