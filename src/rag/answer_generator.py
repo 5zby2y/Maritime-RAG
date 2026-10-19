@@ -16,8 +16,6 @@ import json
 import re
 
 
-from search import SearchEngine
-
 from deepseek_client import DeepSeekClient, DeepSeekConfig, SYSTEM_PROMPT
 
 def normalized_quote(value: str) -> str:
@@ -96,7 +94,10 @@ def validate_answer(data: dict, evidence: list[dict]) -> tuple[dict, list[str]]:
 
 class AnswerGenerator:
     def __init__(self, engine=None, client=None):
-        self.engine = engine or SearchEngine()
+        if engine is None:
+            from search import SearchEngine
+            engine = SearchEngine()
+        self.engine = engine
         self.client = client
         self._owns_engine = engine is None
         self.history = []
@@ -136,7 +137,7 @@ class AnswerGenerator:
         if retrieval.get('query') != question:
             raise ValueError('检索结果的问题与当前问题不一致')
         evidence = prepare_evidence(retrieval['results'])
-        metadata = {key:retrieval.get(key) for key in ('run_id', 'model_id', 'mode', 'filters', 'query_plan')}
+        metadata = {key:retrieval.get(key) for key in ('run_id', 'model_id', 'strategy', 'mode', 'filters', 'fusion', 'query_plan', 'reranked', 'rerank_method')}
         if not evidence:
             client = client or DeepSeekClient(DeepSeekConfig.load())
             return self._general_answer(question, client, evidence, metadata, '未检索到可用证据。')
@@ -196,6 +197,8 @@ def main():
     parser.add_argument('question', nargs='?')
     parser.add_argument('--top-k', type=int, default=5)
     parser.add_argument('--source-file')
+    parser.add_argument('--strategy', choices=('hybrid','dense','lexical'), default='hybrid')
+    parser.add_argument('--rerank', action='store_true', help='调用DeepSeek对候选证据再重排一次（增加一次API请求）')
     parser.add_argument('--model', help='覆盖 DEEPSEEK_MODEL；默认 deepseek-v4-pro')
     parser.add_argument('--json', action='store_true')
     args = parser.parse_args()
@@ -213,7 +216,8 @@ def main():
                 continue
             if not question:
                 continue
-            result = generator.answer(question, top_k=args.top_k, source_file=args.source_file)
+            result = generator.answer(question, top_k=args.top_k, source_file=args.source_file,
+                                      strategy=args.strategy, rerank=args.rerank)
             if args.json:
                 print(json.dumps(result, ensure_ascii=False, indent=2))
             else:

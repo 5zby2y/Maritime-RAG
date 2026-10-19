@@ -46,8 +46,9 @@ def _deepseek_client():
 
 
 @server.tool()
-def knowledge_search(query: str, top_k: int = 5, source_file: str | None = None) -> dict:
-    """检索本地海事知识库，返回段落及PDF页码。资料问题优先调用；不保证候选一定相关。"""
+def knowledge_search(query: str, top_k: int = 5, source_file: str | None = None,
+                     rerank: bool = False) -> dict:
+    """Hybrid检索本地知识库；rerank=true会额外调用模型重排候选。"""
     global _engine
     if not 1 <= top_k <= 10:
         raise ToolError('top_k必须为1到10')
@@ -57,13 +58,14 @@ def knowledge_search(query: str, top_k: int = 5, source_file: str | None = None)
         atexit.register(_engine.close)
     from answer_generator import prepare_evidence
     from rag_retrieval import retrieve_evidence
-    import re
-    if re.search(r'比较|对比|compare|comparison', query, re.I):
+    from rag_retrieval import is_comparison_question
+    if is_comparison_question(query) or rerank:
         result = retrieve_evidence(_engine, query, _deepseek_client(),
-                                   top_k=top_k, source_file=source_file)
+                                   top_k=top_k, source_file=source_file, rerank=rerank)
     else:
         result = _engine.search(query, top_k=top_k, source_file=source_file)
-    return {'sources': prepare_evidence(result['results']), 'run_id': result['run_id']}
+    return {'sources': prepare_evidence(result['results']), 'run_id': result['run_id'],
+            'strategy': result.get('strategy'), 'mode': result.get('mode')}
 
 
 def public_url(url):

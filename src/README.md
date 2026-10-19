@@ -53,11 +53,12 @@ python src/run.py evaluate
 
 ```text
 资料：pdf_parser → document_chunker → embeddings → import_vectors
-检索：search → 数据库
+检索：search → Dense(pgvector) + Lexical(FTS) → RRF → 数据库
 问答：answer_generator → rag_retrieval → search → 数据库
       answer_generator → deepseek_client → 回答与引用校验
 ```
 
+`search.py` 默认执行 BGE-M3 Dense + PostgreSQL FTS + RRF 的 Hybrid Retrieval；可用 `--strategy dense` 回到原 Dense-only。
 `rag_retrieval.py` 在普通问题上复用基础检索，跨文档比较时拆解问题并组织证据。
 知识库无法回答或未检索到证据时，问答入口会使用DeepSeek已有知识回答，
 明确标注“通用知识回答，非知识库证据”，不附加知识库引用。部分证据回答仍保留引用和不足说明。

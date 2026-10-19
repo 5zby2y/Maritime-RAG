@@ -38,6 +38,8 @@ def main():
     parser.add_argument('--report', type=Path, default=PROJECT_ROOT/'data/evaluation/rag_report.json')
     parser.add_argument('--answers', action='store_true')
     parser.add_argument('--model')
+    parser.add_argument('--strategy', choices=('hybrid','dense','lexical'), default='hybrid',
+                        help='主评测检索策略；默认 hybrid')
     parser.add_argument('--multi-query', action='store_true', help='对显式跨文档比较拆解查询；需要 --answers')
     args = parser.parse_args()
     if args.multi_query and not args.answers:
@@ -54,7 +56,7 @@ def main():
         raise RuntimeError('当前没有 ready 批次')
     run_id = current[0]
     existing = {r['id']:r for r in previous.get('cases', [])} if previous.get('run_id') == run_id else {}
-    report = {'run_id':run_id, 'top_k':5, 'questions_file':str(args.questions), 'cases':[],
+    report = {'run_id':run_id, 'top_k':5, 'strategy':args.strategy, 'questions_file':str(args.questions), 'cases':[],
               'evaluation_note':'关键词检查与逐字引用校验不能证明语义正确；保留全文供人工复核。'}
     args.report.parent.mkdir(parents=True, exist_ok=True)
     with SearchEngine(device='cpu') as engine:
@@ -64,10 +66,11 @@ def main():
             record = existing.get(case['id'], {})
             if record.get('question') != case['question']:
                 record = {}
-            dense = record.get('dense_retrieval') or record.get('retrieval') or engine.search(case['question'], top_k=5)
-            retrieval = dense
+            retrieval = engine.search(case['question'], top_k=5, strategy=args.strategy)
+            dense = retrieval if args.strategy == 'dense' else engine.search(case['question'], top_k=5, strategy='dense')
             if args.multi_query:
-                retrieval = retrieve_evidence(engine, case['question'], client, baseline=dense, top_k=5)
+                retrieval = retrieve_evidence(engine, case['question'], client, baseline=retrieval,
+                                              top_k=5, strategy=args.strategy)
             if retrieval['run_id'] != run_id:
                 raise RuntimeError('评测过程中当前入库批次改变，请重新运行评测')
             hits = [any(evidence_hit(gold, r) for r in retrieval['results']) for gold in case['gold_evidence']]
