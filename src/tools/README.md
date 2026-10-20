@@ -1,79 +1,50 @@
-# MCP工具接入
+# MCP 工具
 
-使用官方MCP SDK 2.x，保持普通脚本目录结构。
-
-```bat
-.venv\Scripts\python.exe -m pip install -r requirements-mcp.txt
-.venv\Scripts\python.exe src/run.py agent --list-tools
-.venv\Scripts\python.exe src/run.py agent
+```powershell
+python -m pip install -r requirements.txt
+python src/run.py ask --list-tools
+python src/run.py ask
 ```
 
-依赖文件：`requirements.txt`基础运行，`requirements-mcp.txt`加MCP SDK，
-`requirements-full.txt`再加向量化与PDF解析（torch、paddle）。
+使用官方 MCP SDK 2.x。`ask` 和 `agent` 是同一入口，支持 `--session ID`、`--json`、`/clear` 和 `/quit`。`ask-local` 仅使用知识库和模型，不连接 MCP。
 
-也可直接运行 `src/rag/mcp_agent.py`。`ask`和`agent`统一使用工具问答，
-`ask-local`保留原知识库问答。保存会话并保留最近六轮上下文；`/clear`清空、`/quit`退出。
-例如：`10节是多少公里每小时？`、`读取 https://example.com 并总结`、
-`查询知识库中的防台风准备要求`。`--json`可查看工具调用和证据。
+## 文件职责
 
-## 现有工具
-
-| 工具 | 功能 |
+| 文件 | 作用 |
 | --- | --- |
-| knowledge_search | 使用现有SearchEngine检索PDF，保留页码和来源 |
-| read_webpage | 提取公开静态HTML正文，最多2MB，不支持JS渲染和登录页面 |
-| exa__web_search_exa | 通过Exa远程MCP搜索 |
-| exa__web_fetch_exa | 通过Exa获取网页内容 |
-| speed_convert | 自定义船速单位换算示例 |
+| `mcp_client.py` | 读取配置、连接服务、发现白名单工具、验证参数、管理连接生命周期 |
+| `tool_server.py` | 注册本地工具、知识库查询、网页读取与速度换算 |
+| `maritime_tools.py` | 航路、偏航、CPA/TCPA 计算及 CSV 查询 |
 
-## 坐标计算工具（已注册）
+本地服务由客户端按 `config/mcp.json` 启动，无需手工先开另一个终端。Exa 是远程 MCP 服务。
 
-`compare_routes`、`detect_deviation`、`calculate_cpa_tcpa`直接从工具参数接收坐标，
-不需要数据文件，默认可用。
+## 工具清单
 
-## 数据集查询工具（默认未注册）
+| 工具 | 数据来源或要求 |
+| --- | --- |
+| `knowledge_search` | 本地知识库；保留页码和来源，跨文档比较使用证据组织模块 |
+| `read_webpage` | 公开 HTTP/HTTPS 静态网页，最多 2 MB；不渲染 JS，不处理登录页面或 PDF |
+| `web_search_exa`、`web_fetch_exa` | Exa 远程 MCP 服务，实际可用性取决于网络和服务权限 |
+| `speed_convert` | 节、km/h、m/s 换算 |
+| `compare_routes`、`detect_deviation` | 工具参数提供的坐标，不需要外部数据文件 |
+| `calculate_cpa_tcpa` | 近距离、恒速恒向假设下的计算 |
+| `query_ship_track`、`query_weather`、`query_port` | 用户在 `data/structured/` 提供的 CSV，不是实时查询服务 |
 
-`query_ship_track`、`query_weather`、`query_port`从`data/structured/`下的
-ais.csv、weather.csv、ports.csv读取数据，模型只传MMSI、时间或港口名这类查询条件。
-这些文件由使用者提供，没有数据时工具必然报“尚未配置数据文件”，
-因此默认不在`allowed_tools`中，避免占用每轮规划的上下文。
+CSV 查询使用以下字段：`ais.csv` 为 mmsi、timestamp、lat、lon、sog、cog；`weather.csv` 为 timestamp、lat、lon 及气象字段；`ports.csv` 至少包含 name。时间必须有时区。缺少文件会明确报未配置；不使用的工具可以从白名单移除。数据列的实际读取以 `maritime_tools.py` 为准。
 
-准备好数据后，按`data/structured/README.md`的列格式放入文件，
-再把这三个工具名加回`config/mcp.json`的`allowed_tools`即可，代码无需改动。
-接入后端数据库时只需替换`maritime_tools.py`中`read_dataset`的取数实现，
-工具签名与模型看到的schema不变。
+## 配置与扩展
 
-配置已连接Exa官方远程地址`https://mcp.exa.ai/mcp`，使用匿名限额。
-达到限额后需配置自己的认证方式；当前客户端未实现OAuth登录。
-无需安装Node.js或启动SearXNG。Exa不可用时可在配置中将exa的`disabled`设为true，使用本地工具。
-不自动抓取整个网站；可用`web-import`明确保存网页并发布入库。
+配置文件使用 `servers` 对象。stdio 服务填写 `command` 和 `args`，远程服务填写 `url`；只开放 `allowed_tools` 中列出的工具。`{python}` 表示当前解释器，`{project}` 表示项目目录。临时不用的服务设置 `disabled: true`。
 
-## 添加自定义工具
-
-在`tool_server.py`新增函数：
+在 `tool_server.py` 添加有类型标注和用途说明的函数：
 
 ```python
 @server.tool()
 def my_tool(value: float) -> dict:
-    """工具用途说明，模型依赖这段描述判断何时调用。"""
+    """返回输入值的两倍。"""
     return {"result": value * 2}
 ```
 
-在`config/mcp.json`对应服务的`allowed_tools`中加入`my_tool`，重启agent。
-返回`{"sources": [{"text": "证据正文", "title": "来源", "url": "来源URL"}]}`
-可保留结构化来源；其他JSON返回值会被标注为工具结果。
+把函数名加入本地服务的 `allowed_tools`，重启服务。工具返回 `{"sources": [{"text": "证据正文", "title": "来源"}]}` 可提供结构化证据，普通 JSON 则作为工具结果展示。
 
-## 连接外部MCP服务
-
-`config/mcp.json`支持多个服务。stdio服务填写`command`、`args`，
-`{python}`为当前解释器，`{project}`为项目目录；可填写`env`传入服务环境变量。
-Streamable HTTP服务填写`url`，例如：
-
-```json
-{"servers": {"remote": {"url": "http://127.0.0.1:8000/mcp", "allowed_tools": ["search"]}}}
-```
-
-仅开放`allowed_tools`明确列出的工具。当前HTTP接入未实现OAuth登录。
-模型每个问题最多调用八个不同工具，参数按工具schema验证，失败信息反馈给模型。
-最终回答校验引用编号和逐字支持片段；工具证据不足时回退至明确标注的模型知识回答。
-网页和工具输出只作数据，不作为指令。
+模型每题最多执行八个不同调用。只对 `retry_tools` 指定的只读工具重试一次连接/超时错误；当前客户端不处理 OAuth 登录。网页和工具内容始终作为数据，最终回答仍需通过引用校验。

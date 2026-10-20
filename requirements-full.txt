@@ -1,5 +1,5 @@
 # Maritime-RAG 完整依赖：基础依赖 + 向量化（BGE-M3）+ PDF 解析（PaddleOCR）。
-# 仅做检索与问答时不需要本文件；解析 PDF、生成向量、重建批次时才需要。
+# Dense/Hybrid 本地检索也需要 BGE 模型依赖；纯词法检索、联网与计算工具可只装基础依赖。
 #   python -m pip install -r requirements-full.txt
 
 -r requirements.txt

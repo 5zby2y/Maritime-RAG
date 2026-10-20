@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import runtime
+import runtime  # noqa: F401 - bootstrap sibling imports
 
 
 import argparse
@@ -21,18 +22,25 @@ from typing import Any, Iterable
 
 import pymupdf
 
-from image_ocr_paddle import OCRConfig, OCRResult, PaddleOCREngine, is_ocr_result_acceptable, printable_ratio as _printable_ratio
+from image_ocr_paddle import (
+    OCRConfig,
+    OCRResult,
+    PaddleOCREngine,
+    is_ocr_result_acceptable,
+    printable_ratio as _printable_ratio,
+)
 from native_tables import NativeTable, extract_native_tables
 from image_assets import ImageAsset, export_document_assets, asset_insertions, image_markdown
 
 
-PARSER_VERSION = "9.7.0"
+PARSER_VERSION = "9.8.0"
 logger = logging.getLogger("maritime_rag.pdf_parser")
 
 
 # ============================================================
 # 数据结构
 # ============================================================
+
 
 @dataclass
 class TextBlock:
@@ -127,40 +135,8 @@ class ParsedDocument:
     repeated_header_footer_patterns: list[str]
 
     @property
-    def ok_page_count(self) -> int:
-        return sum(
-            page.quality.status == "ok"
-            for page in self.pages
-        )
-
-    @property
     def ocr_candidate_count(self) -> int:
-        return sum(
-            page.quality.needs_ocr
-            for page in self.pages
-        )
-
-    @property
-    def total_text_chars(self) -> int:
-        return sum(
-            page.quality.text_length
-            for page in self.pages
-        )
-
-    @property
-    def ocr_result_count(self) -> int:
-        return sum(
-            len(page.ocr_results)
-            for page in self.pages
-        )
-
-    @property
-    def total_ocr_chars(self) -> int:
-        return sum(
-            len(result.text)
-            for page in self.pages
-            for result in page.ocr_results
-        )
+        return sum(page.quality.needs_ocr for page in self.pages)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -173,7 +149,11 @@ class ParsedDocument:
 _MULTI_SPACE_RE = re.compile(r"[ \t\u00A0\u3000]+")
 _MANY_BLANK_LINES_RE = re.compile(r"\n{3,}")
 _PAGE_NUM_RE = re.compile(r"\b\d+\b")
-_ONLY_PAGE_RE = re.compile(r"^\s*(?:page\s*)?\d+\s*$", re.I)
+_ONLY_PAGE_RE = re.compile(
+    r"(?:\d{1,3}|page\s+\d{1,4}(?:\s+of\s+\d{1,4})?|p\.\s*\d{1,4}|"
+    r"\d{1,4}\s*/\s*\d{1,4}|-\s*\d{1,4}\s*-|第\s*\d{1,4}\s*页|[ivxlcdm]{2,8})",
+    re.I,
+)
 
 _NUMBERED_HEADING_RE = re.compile(
     r"""^\s*
@@ -182,14 +162,15 @@ _NUMBERED_HEADING_RE = re.compile(
         \d+(?:\.\d+)+\.? |
         \d+\.
     )
-    \s+
-    .+
+    \s*
+    [^\W\d_].*
     $""",
     re.X,
 )
 
 _CAPTION_RE = re.compile(
-    r"^(figure|fig\.|table|图\s*\d+|表\s*\d+)\b",
+    r"^(?:figure|fig\.?|table|tab\.?)\s+\d+(?:[.-]\d+)*(?:[a-z](?![a-z]))?(?=$|[\s.:：、])"
+    r"|^(?:图|表)\s*\d+(?:[.-]\d+)*",
     re.I,
 )
 
@@ -214,9 +195,7 @@ _SPECIAL_HEADINGS = {
     "datavailability",
 }
 
-_MATH_SYMBOLS = set(
-    "=+-−×÷±∑∏√∞∈∉≤≥≈≠→←↔∂∫∆∇|"
-)
+_MATH_SYMBOLS = set("=+-−×÷±∑∏√∞∈∉≤≥≈≠→←↔∂∫∆∇|")
 
 _MATH_FRAGMENT_ALLOWED_RE = re.compile(
     r"""^[\s
@@ -236,6 +215,7 @@ _MATH_FRAGMENT_ALLOWED_RE = re.compile(
 # ============================================================
 # 文本工具
 # ============================================================
+
 
 def normalize_text(text: str) -> str:
     if not text:
@@ -315,30 +295,44 @@ def _compact_letters(text: str) -> str:
 
 
 def _normalize_title_for_match(text: str) -> str:
-    return re.sub(
-        r"[^a-z0-9]+",
-        " ",
-        text.lower(),
-    ).strip()
+    return " ".join("".join(char if char.isalnum() else " " for char in text.casefold()).split())
+
+
+def _looks_like_page_number(text: str) -> bool:
+    return _ONLY_PAGE_RE.fullmatch(text.strip()) is not None
+
+
+def _looks_like_caption(text: str) -> bool:
+    text = text.strip()
+    if not text or len(text) > 500:
+        return False
+    match = _CAPTION_RE.match(text)
+    if match is None:
+        return False
+    remainder = text[match.end() :].lstrip()
+    # A label at the start of a sentence is not necessarily a caption.
+    if re.match(
+        r"^(?:shows?|lists?|presents?|illustrates?|compares?|describes?|"
+        r"summari[sz]es?|depicts?|provides?|gives?|is|are|was|were)\b",
+        remainder,
+        re.I,
+    ):
+        return False
+    if re.match(r"^(?:的|所示|中(?:的|所示|显示|表明)|显示|表明)", remainder):
+        return False
+    return True
 
 
 def _alphabetic_ratio(text: str) -> float:
     if not text:
         return 0.0
 
-    visible = [
-        char
-        for char in text
-        if not char.isspace()
-    ]
+    visible = [char for char in text if not char.isspace()]
 
     if not visible:
         return 0.0
 
-    alpha = sum(
-        char.isalpha()
-        for char in visible
-    )
+    alpha = sum(char.isalpha() for char in visible)
 
     return alpha / len(visible)
 
@@ -349,26 +343,13 @@ def _math_score(text: str) -> float:
     if not stripped:
         return 0.0
 
-    math_chars = sum(
-        char in _MATH_SYMBOLS
-        for char in stripped
-    )
+    math_chars = sum(char in _MATH_SYMBOLS for char in stripped)
 
-    digits = sum(
-        char.isdigit()
-        for char in stripped
-    )
+    digits = sum(char.isdigit() for char in stripped)
 
-    alpha = sum(
-        char.isalpha()
-        for char in stripped
-    )
+    alpha = sum(char.isalpha() for char in stripped)
 
-    score = (
-        2.0 * math_chars
-        + 0.3 * digits
-        - 0.15 * alpha
-    )
+    score = 2.0 * math_chars + 0.3 * digits - 0.15 * alpha
 
     return score / max(len(stripped), 1)
 
@@ -376,6 +357,7 @@ def _math_score(text: str) -> float:
 # ============================================================
 # PDF 原始结构提取
 # ============================================================
+
 
 def _extract_metadata(
     document: pymupdf.Document,
@@ -440,29 +422,16 @@ def _extract_text_blocks(
 
                 total_chars += chars
 
-                size = float(
-                    span.get("size", 0.0)
-                    or 0.0
-                )
+                size = float(span.get("size", 0.0) or 0.0)
 
                 if size > 0:
-                    font_sizes.extend(
-                        [size] * chars
-                    )
+                    font_sizes.extend([size] * chars)
 
-                font_name = str(
-                    span.get("font", "")
-                ).lower()
+                font_name = str(span.get("font", "")).lower()
 
-                flags = int(
-                    span.get("flags", 0)
-                    or 0
-                )
+                flags = int(span.get("flags", 0) or 0)
 
-                if (
-                    "bold" in font_name
-                    or bool(flags & 16)
-                ):
+                if "bold" in font_name or bool(flags & 16):
                     bold_chars += chars
 
             line_text = "".join(span_texts).strip()
@@ -470,9 +439,7 @@ def _extract_text_blocks(
             if line_text:
                 line_texts.append(line_text)
 
-        text = normalize_text(
-            "\n".join(line_texts)
-        )
+        text = normalize_text("\n".join(line_texts))
 
         if not text:
             continue
@@ -492,15 +459,11 @@ def _extract_text_blocks(
                 text=text,
                 char_count=len(text),
                 max_font_size=round(
-                    max(font_sizes)
-                    if font_sizes
-                    else 0.0,
+                    max(font_sizes) if font_sizes else 0.0,
                     2,
                 ),
                 median_font_size=round(
-                    statistics.median(font_sizes)
-                    if font_sizes
-                    else 0.0,
+                    statistics.median(font_sizes) if font_sizes else 0.0,
                     2,
                 ),
                 bold_ratio=round(
@@ -550,13 +513,8 @@ def _image_stats(
 
         rect = pymupdf.Rect(bbox)
 
-        if (
-            rect.width > 0
-            and rect.height > 0
-        ):
-            total_area += (
-                rect.width * rect.height
-            )
+        if rect.width > 0 and rect.height > 0:
+            total_area += rect.width * rect.height
 
     return (
         len(infos),
@@ -570,6 +528,7 @@ def _image_stats(
 # ============================================================
 # 文档级统计 / 页眉页脚
 # ============================================================
+
 
 def _estimate_body_font_size(
     all_blocks: list[list[TextBlock]],
@@ -586,9 +545,7 @@ def _estimate_body_font_size(
                 50,
             )
 
-            weighted_sizes.extend(
-                [block.median_font_size] * repeat
-            )
+            weighted_sizes.extend([block.median_font_size] * repeat)
 
     if not weighted_sizes:
         return 0.0
@@ -616,23 +573,14 @@ def _find_repeated_header_footer_patterns(
         for block in blocks:
             center_y = block.center_y
 
-            in_header = (
-                center_y <= page_height * 0.10
-            )
+            in_header = center_y <= page_height * 0.10
 
-            in_footer = (
-                center_y >= page_height * 0.90
-            )
+            in_footer = center_y >= page_height * 0.90
 
-            if not (
-                in_header
-                or in_footer
-            ):
+            if not (in_header or in_footer):
                 continue
 
-            normalized = _normalize_repeated_pattern(
-                block.text
-            )
+            normalized = _normalize_repeated_pattern(block.text)
 
             if len(normalized) >= 3:
                 seen.add(normalized)
@@ -642,16 +590,10 @@ def _find_repeated_header_footer_patterns(
 
     threshold = max(
         3,
-        int(
-            page_count * min_page_fraction
-        ),
+        int(page_count * min_page_fraction),
     )
 
-    return {
-        pattern
-        for pattern, count in counter.items()
-        if count >= threshold
-    }
+    return {pattern for pattern, count in counter.items() if count >= threshold}
 
 
 def _mark_headers_footers(
@@ -661,36 +603,23 @@ def _mark_headers_footers(
     repeated_patterns: set[str],
 ) -> None:
     for block in blocks:
-        normalized = _normalize_repeated_pattern(
-            block.text
-        )
+        normalized = _normalize_repeated_pattern(block.text)
 
         if normalized in repeated_patterns:
-            if (
-                block.center_y
-                <= page_height * 0.10
-            ):
+            if block.center_y <= page_height * 0.10:
                 block.role = "header"
 
-            elif (
-                block.center_y
-                >= page_height * 0.90
-            ):
+            elif block.center_y >= page_height * 0.90:
                 block.role = "footer"
 
-        elif (
-            block.center_y
-            >= page_height * 0.90
-            and _ONLY_PAGE_RE.match(
-                block.text
-            )
-        ):
+        elif block.center_y >= page_height * 0.90 and _looks_like_page_number(block.text):
             block.role = "footer"
 
 
 # ============================================================
 # 语义角色识别
 # ============================================================
+
 
 def _is_metadata_title_match(
     block_text: str,
@@ -699,32 +628,20 @@ def _is_metadata_title_match(
     if not metadata_title:
         return False
 
-    a = _normalize_title_for_match(
-        block_text
-    )
+    a = _normalize_title_for_match(block_text)
 
-    b = _normalize_title_for_match(
-        metadata_title
-    )
+    b = _normalize_title_for_match(metadata_title)
 
     if not a or not b:
         return False
 
-    if len(a) < 20:
+    if len(a) < 20 and not (len(a) >= 4 and any("\u4e00" <= c <= "\u9fff" for c in a)):
         return False
 
-    if (
-        a in b
-        and len(a)
-        >= len(b) * 0.55
-    ):
+    if a in b and len(a) >= len(b) * 0.55:
         return True
 
-    if (
-        b in a
-        and len(b)
-        >= len(a) * 0.55
-    ):
+    if b in a and len(b) >= len(a) * 0.55:
         return True
 
     ratio = SequenceMatcher(
@@ -739,20 +656,12 @@ def _is_metadata_title_match(
 def _looks_like_numbered_heading(
     text: str,
 ) -> bool:
-    stripped = (
-        text.strip()
-        .replace("\n", " ")
-    )
+    stripped = text.strip().replace("\n", " ")
 
-    if not _NUMBERED_HEADING_RE.match(
-        stripped
-    ):
+    if not _NUMBERED_HEADING_RE.match(stripped):
         return False
 
-    if (
-        _alphabetic_ratio(stripped)
-        < 0.45
-    ):
+    if _alphabetic_ratio(stripped) < 0.45:
         return False
 
     if len(stripped) > 220:
@@ -789,35 +698,25 @@ def _mark_roles(
             continue
 
         # 1. 真正论文标题优先使用 metadata
-        if (
-            page_num == 1
-            and _is_metadata_title_match(
-                text,
-                metadata_title,
-            )
+        if page_num == 1 and _is_metadata_title_match(
+            text,
+            metadata_title,
         ):
             block.role = "title"
             continue
 
         # 2. 图题 / 表题
-        if (
-            len(text) <= 500
-            and _CAPTION_RE.match(text)
-        ):
+        if _looks_like_caption(text):
             block.role = "caption"
             continue
 
         # 3. 编号章节标题
-        if _looks_like_numbered_heading(
-            text
-        ):
+        if _looks_like_numbered_heading(text):
             block.role = "heading"
             continue
 
         # 4. 常见无编号章节标题
-        if _looks_like_special_heading(
-            text
-        ):
+        if _looks_like_special_heading(text):
             block.role = "heading"
             continue
 
@@ -825,13 +724,7 @@ def _mark_roles(
         if (
             len(text) <= 180
             and _math_score(text) >= 0.06
-            and (
-                "=" in text
-                or any(
-                    char in text
-                    for char in "∑∏∫√"
-                )
-            )
+            and ("=" in text or any(char in text for char in "∑∏∫√"))
         ):
             block.role = "equation"
             continue
@@ -841,17 +734,9 @@ def _mark_roles(
             body_font_size > 0
             and len(text) <= 180
             and "\n" not in text
-            and (
-                block.max_font_size
-                >= body_font_size * 1.18
-                or block.bold_ratio >= 0.72
-            )
+            and (block.max_font_size >= body_font_size * 1.18 or block.bold_ratio >= 0.72)
         ):
-            if (
-                page_num == 1
-                and block.max_font_size
-                >= body_font_size * 1.55
-            ):
+            if page_num == 1 and block.max_font_size >= body_font_size * 1.55:
                 block.role = "masthead"
             else:
                 block.role = "heading"
@@ -864,6 +749,7 @@ def _mark_roles(
 # ============================================================
 # Region 切分
 # ============================================================
+
 
 def _segment_vertical_regions(
     blocks: list[TextBlock],
@@ -896,9 +782,7 @@ def _segment_vertical_regions(
 
     regions: list[list[TextBlock]] = []
 
-    current = [
-        useful[0]
-    ]
+    current = [useful[0]]
 
     current_bottom = useful[0].y1
 
@@ -908,9 +792,7 @@ def _segment_vertical_regions(
         if gap > gap_threshold:
             regions.append(current)
 
-            current = [
-                block
-            ]
+            current = [block]
 
             current_bottom = block.y1
 
@@ -931,31 +813,22 @@ def _segment_vertical_regions(
 # Dense 双栏 gutter
 # ============================================================
 
+
 def _infer_dense_region_gutter(
     blocks: list[TextBlock],
     *,
     page_width: float,
 ) -> tuple[float, float] | None:
     candidates = [
-        block
-        for block in blocks
-        if (
-            block.width
-            < page_width * 0.72
-            and block.char_count >= 3
-        )
+        block for block in blocks if (block.width < page_width * 0.72 and block.char_count >= 3)
     ]
 
     if len(candidates) < 4:
         return None
 
-    central_min = (
-        page_width * 0.20
-    )
+    central_min = page_width * 0.20
 
-    central_max = (
-        page_width * 0.80
-    )
+    central_max = page_width * 0.80
 
     edges = sorted(
         set(
@@ -996,23 +869,14 @@ def _infer_dense_region_gutter(
         if right_edge <= left_edge:
             continue
 
-        midpoint = (
-            left_edge + right_edge
-        ) / 2.0
+        midpoint = (left_edge + right_edge) / 2.0
 
-        covered = any(
-            block.x0
-            < midpoint
-            < block.x1
-            for block in candidates
-        )
+        covered = any(block.x0 < midpoint < block.x1 for block in candidates)
 
         if covered:
             continue
 
-        gap_width = (
-            right_edge - left_edge
-        )
+        gap_width = right_edge - left_edge
 
         if gap_width < max(
             8.0,
@@ -1020,49 +884,23 @@ def _infer_dense_region_gutter(
         ):
             continue
 
-        left_blocks = [
-            block
-            for block in candidates
-            if block.x1 <= right_edge
-        ]
+        left_blocks = [block for block in candidates if block.x1 <= right_edge]
 
-        right_blocks = [
-            block
-            for block in candidates
-            if block.x0 >= left_edge
-        ]
+        right_blocks = [block for block in candidates if block.x0 >= left_edge]
 
-        if (
-            len(left_blocks) < 2
-            or len(right_blocks) < 2
-        ):
+        if len(left_blocks) < 2 or len(right_blocks) < 2:
             continue
 
-        left_chars = sum(
-            block.char_count
-            for block in left_blocks
-        )
+        left_chars = sum(block.char_count for block in left_blocks)
 
-        right_chars = sum(
-            block.char_count
-            for block in right_blocks
-        )
+        right_chars = sum(block.char_count for block in right_blocks)
 
-        if (
-            left_chars < 35
-            or right_chars < 35
-        ):
+        if left_chars < 35 or right_chars < 35:
             continue
 
-        balance = (
-            min(left_chars, right_chars)
-            / max(left_chars, right_chars)
-        )
+        balance = min(left_chars, right_chars) / max(left_chars, right_chars)
 
-        score = (
-            gap_width
-            + 12.0 * balance
-        )
+        score = gap_width + 12.0 * balance
 
         if score > best_score:
             best_score = score
@@ -1079,14 +917,14 @@ def _infer_dense_region_gutter(
 # Sparse 双栏 fallback + 图片页保护
 # ============================================================
 
+
 def _vertical_overlap_ratio(
     a: TextBlock,
     b: TextBlock,
 ) -> float:
     overlap = max(
         0.0,
-        min(a.y1, b.y1)
-        - max(a.y0, b.y0),
+        min(a.y1, b.y1) - max(a.y0, b.y0),
     )
 
     minimum_height = max(
@@ -1094,9 +932,7 @@ def _vertical_overlap_ratio(
         1.0,
     )
 
-    return (
-        overlap / minimum_height
-    )
+    return overlap / minimum_height
 
 
 def _infer_sparse_region_gutter(
@@ -1121,27 +957,13 @@ def _infer_sparse_region_gutter(
       - 避免“大图 + 零散文字”误判成双栏正文
     """
 
-    high_image_page = (
-        image_area_ratio >= 0.35
-    )
+    high_image_page = image_area_ratio >= 0.35
 
-    min_chars = (
-        120
-        if high_image_page
-        else 60
-    )
+    min_chars = 120 if high_image_page else 60
 
-    min_overlap = (
-        0.60
-        if high_image_page
-        else 0.35
-    )
+    min_overlap = 0.60 if high_image_page else 0.35
 
-    min_column_width_ratio = (
-        0.22
-        if high_image_page
-        else 0.18
-    )
+    min_column_width_ratio = 0.22 if high_image_page else 0.18
 
     text_blocks = [
         block
@@ -1155,8 +977,7 @@ def _infer_sparse_region_gutter(
                 "title",
                 "caption",
             }
-            and block.char_count
-            >= min_chars
+            and block.char_count >= min_chars
         )
     ]
 
@@ -1171,28 +992,17 @@ def _infer_sparse_region_gutter(
         page_width * 0.018,
     )
 
-    min_column_width = (
-        page_width
-        * min_column_width_ratio
-    )
+    min_column_width = page_width * min_column_width_ratio
 
-    central_min = (
-        page_width * 0.20
-    )
+    central_min = page_width * 0.20
 
-    central_max = (
-        page_width * 0.80
-    )
+    central_max = page_width * 0.80
 
     best_pair = None
     best_score = -1.0
 
-    for i, first in enumerate(
-        text_blocks
-    ):
-        for second in text_blocks[
-            i + 1:
-        ]:
+    for i, first in enumerate(text_blocks):
+        for second in text_blocks[i + 1 :]:
             if first.x0 <= second.x0:
                 left = first
                 right = second
@@ -1201,82 +1011,48 @@ def _infer_sparse_region_gutter(
                 left = second
                 right = first
 
-            gap = (
-                right.x0
-                - left.x1
-            )
+            gap = right.x0 - left.x1
 
             if gap < min_gap:
                 continue
 
-            if (
-                left.width
-                < min_column_width
-                or right.width
-                < min_column_width
-            ):
+            if left.width < min_column_width or right.width < min_column_width:
                 continue
 
-            gutter_mid = (
-                left.x1
-                + right.x0
-            ) / 2.0
+            gutter_mid = (left.x1 + right.x0) / 2.0
 
-            if not (
-                central_min
-                <= gutter_mid
-                <= central_max
-            ):
+            if not (central_min <= gutter_mid <= central_max):
                 continue
 
-            overlap_ratio = (
-                _vertical_overlap_ratio(
-                    left,
-                    right,
-                )
+            overlap_ratio = _vertical_overlap_ratio(
+                left,
+                right,
             )
 
-            if (
-                overlap_ratio
-                < min_overlap
-            ):
+            if overlap_ratio < min_overlap:
                 continue
 
-            width_balance = (
-                min(
-                    left.width,
-                    right.width,
-                )
-                / max(
-                    left.width,
-                    right.width,
-                )
+            width_balance = min(
+                left.width,
+                right.width,
+            ) / max(
+                left.width,
+                right.width,
             )
 
-            char_balance = (
-                min(
-                    left.char_count,
-                    right.char_count,
-                )
-                / max(
-                    left.char_count,
-                    right.char_count,
-                )
+            char_balance = min(
+                left.char_count,
+                right.char_count,
+            ) / max(
+                left.char_count,
+                right.char_count,
             )
 
             # 高图像页再额外要求较好的左右列宽平衡
-            if (
-                high_image_page
-                and width_balance < 0.70
-            ):
+            if high_image_page and width_balance < 0.70:
                 continue
 
-            score = (
-                gap
-                + 20.0 * overlap_ratio
-                + 8.0 * width_balance
-                + 4.0 * char_balance
-            )
+            score = gap + 20.0 * overlap_ratio + 8.0 * width_balance + 4.0 * char_balance
 
             if score > best_score:
                 best_score = score
@@ -1294,11 +1070,7 @@ def _infer_sparse_region_gutter(
 
     left, right = best_pair
 
-    source = (
-        "sparse_guarded"
-        if high_image_page
-        else "sparse"
-    )
+    source = "sparse_guarded" if high_image_page else "sparse"
 
     return (
         (
@@ -1318,11 +1090,9 @@ def _infer_region_gutter(
     tuple[float, float] | None,
     str | None,
 ]:
-    dense = (
-        _infer_dense_region_gutter(
-            blocks,
-            page_width=page_width,
-        )
+    dense = _infer_dense_region_gutter(
+        blocks,
+        page_width=page_width,
     )
 
     if dense is not None:
@@ -1334,9 +1104,7 @@ def _infer_region_gutter(
     return _infer_sparse_region_gutter(
         blocks,
         page_width=page_width,
-        image_area_ratio=(
-            image_area_ratio
-        ),
+        image_area_ratio=(image_area_ratio),
     )
 
 
@@ -1344,60 +1112,41 @@ def _infer_region_gutter(
 # Region 列分配 / 阅读顺序
 # ============================================================
 
+
 def _assign_region_columns(
     blocks: list[TextBlock],
     *,
     gutter: tuple[
         float,
         float,
-    ] | None,
+    ]
+    | None,
     region_index: int,
 ) -> None:
     for block in blocks:
-        block.region_index = (
-            region_index
-        )
+        block.region_index = region_index
 
         if gutter is None:
             block.column = "full"
             continue
 
-        gutter_x0, gutter_x1 = (
-            gutter
-        )
+        gutter_x0, gutter_x1 = gutter
 
-        crosses_gutter = (
-            block.x0 < gutter_x0
-            and block.x1 > gutter_x1
-        )
+        crosses_gutter = block.x0 < gutter_x0 and block.x1 > gutter_x1
 
         if crosses_gutter:
             block.column = "full"
 
-        elif (
-            block.x1
-            <= gutter_x1
-        ):
+        elif block.x1 <= gutter_x1:
             block.column = "left"
 
-        elif (
-            block.x0
-            >= gutter_x0
-        ):
+        elif block.x0 >= gutter_x0:
             block.column = "right"
 
         else:
-            gutter_mid = (
-                gutter_x0
-                + gutter_x1
-            ) / 2.0
+            gutter_mid = (gutter_x0 + gutter_x1) / 2.0
 
-            block.column = (
-                "left"
-                if block.center_x
-                < gutter_mid
-                else "right"
-            )
+            block.column = "left" if block.center_x < gutter_mid else "right"
 
 
 def _order_column_band(
@@ -1406,11 +1155,7 @@ def _order_column_band(
     blocks = list(blocks)
 
     left = sorted(
-        [
-            block
-            for block in blocks
-            if block.column == "left"
-        ],
+        [block for block in blocks if block.column == "left"],
         key=lambda block: (
             block.y0,
             block.x0,
@@ -1418,31 +1163,21 @@ def _order_column_band(
     )
 
     right = sorted(
-        [
-            block
-            for block in blocks
-            if block.column == "right"
-        ],
+        [block for block in blocks if block.column == "right"],
         key=lambda block: (
             block.y0,
             block.x0,
         ),
     )
 
-    return (
-        left + right
-    )
+    return left + right
 
 
 def _order_two_column_region(
     blocks: list[TextBlock],
 ) -> list[TextBlock]:
     full_blocks = sorted(
-        [
-            block
-            for block in blocks
-            if block.column == "full"
-        ],
+        [block for block in blocks if block.column == "full"],
         key=lambda block: (
             block.y0,
             block.x0,
@@ -1460,19 +1195,13 @@ def _order_two_column_region(
     ]
 
     if not full_blocks:
-        return _order_column_band(
-            column_blocks
-        )
+        return _order_column_band(column_blocks)
 
-    ordered: list[
-        TextBlock
-    ] = []
+    ordered: list[TextBlock] = []
 
     consumed: set[int] = set()
 
-    band_top = float(
-        "-inf"
-    )
+    band_top = float("-inf")
 
     for anchor in full_blocks:
         band = []
@@ -1481,53 +1210,24 @@ def _order_two_column_region(
             if id(block) in consumed:
                 continue
 
-            if (
-                band_top
-                <= block.center_y
-                < anchor.center_y
-            ):
+            if band_top <= block.center_y < anchor.center_y:
                 band.append(block)
 
-                consumed.add(
-                    id(block)
-                )
+                consumed.add(id(block))
 
-        ordered.extend(
-            _order_column_band(
-                band
-            )
-        )
+        ordered.extend(_order_column_band(band))
 
         ordered.append(anchor)
 
-        band_top = (
-            anchor.center_y
-        )
+        band_top = anchor.center_y
 
-    tail = [
-        block
-        for block in column_blocks
-        if id(block)
-        not in consumed
-    ]
+    tail = [block for block in column_blocks if id(block) not in consumed]
 
-    ordered.extend(
-        _order_column_band(
-            tail
-        )
-    )
+    ordered.extend(_order_column_band(tail))
 
-    ordered_ids = {
-        id(block)
-        for block in ordered
-    }
+    ordered_ids = {id(block) for block in ordered}
 
-    missing = [
-        block
-        for block in blocks
-        if id(block)
-        not in ordered_ids
-    ]
+    missing = [block for block in blocks if id(block) not in ordered_ids]
 
     ordered.extend(
         sorted(
@@ -1553,73 +1253,42 @@ def _analyze_and_order_regions(
     list[LayoutRegion],
     str,
 ]:
-    raw_regions = (
-        _segment_vertical_regions(
-            blocks,
-            body_font_size=(
-                body_font_size
-            ),
-        )
+    raw_regions = _segment_vertical_regions(
+        blocks,
+        body_font_size=(body_font_size),
     )
 
-    ordered_page: list[
-        TextBlock
-    ] = []
+    ordered_page: list[TextBlock] = []
 
-    regions: list[
-        LayoutRegion
-    ] = []
+    regions: list[LayoutRegion] = []
 
-    layouts_seen: set[
-        str
-    ] = set()
+    layouts_seen: set[str] = set()
 
     for (
         region_index,
         region_blocks,
-    ) in enumerate(
-        raw_regions
-    ):
+    ) in enumerate(raw_regions):
         (
             gutter,
             gutter_source,
         ) = _infer_region_gutter(
             region_blocks,
-            page_width=(
-                page_width
-            ),
-            image_area_ratio=(
-                image_area_ratio
-            ),
+            page_width=(page_width),
+            image_area_ratio=(image_area_ratio),
         )
 
-        region_layout = (
-            "two_column"
-            if gutter is not None
-            else "single_column"
-        )
+        region_layout = "two_column" if gutter is not None else "single_column"
 
-        layouts_seen.add(
-            region_layout
-        )
+        layouts_seen.add(region_layout)
 
         _assign_region_columns(
             region_blocks,
             gutter=gutter,
-            region_index=(
-                region_index
-            ),
+            region_index=(region_index),
         )
 
-        if (
-            region_layout
-            == "two_column"
-        ):
-            ordered_region = (
-                _order_two_column_region(
-                    region_blocks
-                )
-            )
+        if region_layout == "two_column":
+            ordered_region = _order_two_column_region(region_blocks)
 
         else:
             ordered_region = sorted(
@@ -1630,25 +1299,15 @@ def _analyze_and_order_regions(
                 ),
             )
 
-        ordered_page.extend(
-            ordered_region
-        )
+        ordered_page.extend(ordered_region)
 
-        region_y0 = min(
-            block.y0
-            for block in region_blocks
-        )
+        region_y0 = min(block.y0 for block in region_blocks)
 
-        region_y1 = max(
-            block.y1
-            for block in region_blocks
-        )
+        region_y1 = max(block.y1 for block in region_blocks)
 
         regions.append(
             LayoutRegion(
-                region_index=(
-                    region_index
-                ),
+                region_index=(region_index),
                 y0=round(
                     region_y0,
                     2,
@@ -1657,9 +1316,7 @@ def _analyze_and_order_regions(
                     region_y1,
                     2,
                 ),
-                layout=(
-                    region_layout
-                ),
+                layout=(region_layout),
                 gutter_x0=(
                     round(
                         gutter[0],
@@ -1676,33 +1333,19 @@ def _analyze_and_order_regions(
                     if gutter
                     else None
                 ),
-                gutter_source=(
-                    gutter_source
-                ),
-                block_count=len(
-                    region_blocks
-                ),
+                gutter_source=(gutter_source),
+                block_count=len(region_blocks),
             )
         )
 
     if not layouts_seen:
-        page_layout = (
-            "single_column"
-        )
+        page_layout = "single_column"
 
-    elif layouts_seen == {
-        "single_column"
-    }:
-        page_layout = (
-            "single_column"
-        )
+    elif layouts_seen == {"single_column"}:
+        page_layout = "single_column"
 
-    elif layouts_seen == {
-        "two_column"
-    }:
-        page_layout = (
-            "two_column"
-        )
+    elif layouts_seen == {"two_column"}:
+        page_layout = "two_column"
 
     else:
         page_layout = "mixed"
@@ -1717,6 +1360,7 @@ def _analyze_and_order_regions(
 # ============================================================
 # V6：更严格的公式碎片识别 / 合并
 # ============================================================
+
 
 def _looks_like_math_fragment(
     block: TextBlock,
@@ -1739,11 +1383,7 @@ def _looks_like_math_fragment(
     }:
         return False
 
-    text = (
-        block.text
-        .replace("\n", " ")
-        .strip()
-    )
+    text = block.text.replace("\n", " ").strip()
 
     if not text:
         return False
@@ -1754,19 +1394,11 @@ def _looks_like_math_fragment(
     if len(re.findall(r"[A-Za-z]{3,}", text)) >= 3:
         return False
 
-    if not _MATH_FRAGMENT_ALLOWED_RE.match(
-        text
-    ):
+    if not _MATH_FRAGMENT_ALLOWED_RE.match(text):
         return False
 
     # 明确数学符号
-    if any(
-        char in text
-        for char in (
-            "=∑∏∫√∞∈∉"
-            "≤≥≈≠±×÷"
-        )
-    ):
+    if any(char in text for char in ("=∑∏∫√∞∈∉≤≥≈≠±×÷")):
         return True
 
     # 函数式 / 概率式，如 p(s|rk), P(Ai|Pa(Ai))
@@ -1778,20 +1410,11 @@ def _looks_like_math_fragment(
 
     # 极短变量 / 下标碎片，如 i=1 已被上面捕捉；
     # s, rk 单独出现时需要同时具备很低 prose 特征
-    if (
-        len(text) <= 18
-        and _alphabetic_ratio(
-            text
-        ) <= 0.70
-    ):
+    if len(text) <= 18 and _alphabetic_ratio(text) <= 0.70:
         return True
 
     # 整体数学评分较高
-    if (
-        _math_score(text) >= 0.04
-        and _alphabetic_ratio(text)
-        < 0.65
-    ):
+    if _math_score(text) >= 0.04 and _alphabetic_ratio(text) < 0.65:
         return True
 
     return False
@@ -1804,10 +1427,7 @@ def _blocks_vertically_close(
     max_gap: float,
 ) -> bool:
     # 有 Y 重叠
-    if (
-        a.y1 >= b.y0
-        and b.y1 >= a.y0
-    ):
+    if a.y1 >= b.y0 and b.y1 >= a.y0:
         return True
 
     gap = max(
@@ -1816,9 +1436,7 @@ def _blocks_vertically_close(
         a.y0 - b.y1,
     )
 
-    return (
-        gap <= max_gap
-    )
+    return gap <= max_gap
 
 
 def _merge_math_cluster(
@@ -1833,73 +1451,40 @@ def _merge_math_cluster(
             spatial = [left, right]
     merged_text = normalize_text("\n".join(block.text for block in spatial))
 
-    font_values = [
-        block.median_font_size
-        for block in cluster
-        if block.median_font_size > 0
-    ]
+    font_values = [block.median_font_size for block in cluster if block.median_font_size > 0]
 
     return TextBlock(
-        block_index=min(
-            block.block_index
-            for block in cluster
-        ),
+        block_index=min(block.block_index for block in cluster),
         x0=round(
-            min(
-                block.x0
-                for block in cluster
-            ),
+            min(block.x0 for block in cluster),
             2,
         ),
         y0=round(
-            min(
-                block.y0
-                for block in cluster
-            ),
+            min(block.y0 for block in cluster),
             2,
         ),
         x1=round(
-            max(
-                block.x1
-                for block in cluster
-            ),
+            max(block.x1 for block in cluster),
             2,
         ),
         y1=round(
-            max(
-                block.y1
-                for block in cluster
-            ),
+            max(block.y1 for block in cluster),
             2,
         ),
         text=merged_text,
-        char_count=len(
-            merged_text
-        ),
-        max_font_size=max(
-            block.max_font_size
-            for block in cluster
-        ),
+        char_count=len(merged_text),
+        max_font_size=max(block.max_font_size for block in cluster),
         median_font_size=round(
-            statistics.median(
-                font_values
-            )
-            if font_values
-            else 0.0,
+            statistics.median(font_values) if font_values else 0.0,
             2,
         ),
         bold_ratio=round(
-            statistics.mean(
-                block.bold_ratio
-                for block in cluster
-            ),
+            statistics.mean(block.bold_ratio for block in cluster),
             3,
         ),
         role="equation",
         column=cluster[0].column,
-        region_index=(
-            cluster[0].region_index
-        ),
+        region_index=(cluster[0].region_index),
     )
 
 
@@ -1926,56 +1511,31 @@ def _merge_equation_fragments(
         body_font_size * 0.85,
     )
 
-    result: list[
-        TextBlock
-    ] = []
+    result: list[TextBlock] = []
 
     index = 0
 
-    while index < len(
-        ordered_blocks
-    ):
-        current = (
-            ordered_blocks[index]
-        )
+    while index < len(ordered_blocks):
+        current = ordered_blocks[index]
 
-        if not _looks_like_math_fragment(
-            current
-        ):
-            result.append(
-                current
-            )
+        if not _looks_like_math_fragment(current):
+            result.append(current)
 
             index += 1
             continue
 
-        cluster = [
-            current
-        ]
+        cluster = [current]
 
         last = current
         next_index = index + 1
 
-        while next_index < len(
-            ordered_blocks
-        ):
-            candidate = (
-                ordered_blocks[
-                    next_index
-                ]
-            )
+        while next_index < len(ordered_blocks):
+            candidate = ordered_blocks[next_index]
 
-            if (
-                candidate.region_index
-                != current.region_index
-                or candidate.column
-                != current.column
-            ):
+            if candidate.region_index != current.region_index or candidate.column != current.column:
                 break
 
-            if not _looks_like_math_fragment(
-                candidate
-            ):
+            if not _looks_like_math_fragment(candidate):
                 break
 
             if not _blocks_vertically_close(
@@ -1985,28 +1545,18 @@ def _merge_equation_fragments(
             ):
                 break
 
-            cluster.append(
-                candidate
-            )
+            cluster.append(candidate)
 
             last = candidate
             next_index += 1
 
         if len(cluster) == 1:
-            current.role = (
-                "equation"
-            )
+            current.role = "equation"
 
-            result.append(
-                current
-            )
+            result.append(current)
 
         else:
-            result.append(
-                _merge_math_cluster(
-                    cluster
-                )
-            )
+            result.append(_merge_math_cluster(cluster))
 
         index = next_index
 
@@ -2016,6 +1566,7 @@ def _merge_equation_fragments(
 # ============================================================
 # 页面质量
 # ============================================================
+
 
 def _evaluate_quality(
     *,
@@ -2027,25 +1578,15 @@ def _evaluate_quality(
 ) -> PageQuality:
     text_length = len(text)
 
-    printable_ratio = (
-        _printable_ratio(text)
-    )
+    printable_ratio = _printable_ratio(text)
 
-    replacement_ratio = (
-        _replacement_ratio(text)
-    )
+    replacement_ratio = _replacement_ratio(text)
 
     if text_length == 0:
         # Scans often sit inside large white margins (e.g. 45% coverage).
         # With no native text, a meaningful image is sufficient OCR evidence.
-        if (
-            image_count > 0
-            and image_area_ratio
-            >= 0.05
-        ):
-            status = (
-                "likely_scanned"
-            )
+        if image_count > 0 and image_area_ratio >= 0.05:
+            status = "likely_scanned"
             needs_ocr = True
 
         else:
@@ -2056,18 +1597,9 @@ def _evaluate_quality(
         status = "suspicious"
         needs_ocr = True
 
-    elif (
-        text_length
-        < min_text_chars
-    ):
-        if (
-            image_count > 0
-            and image_area_ratio
-            >= 0.20
-        ):
-            status = (
-                "likely_scanned"
-            )
+    elif text_length < min_text_chars:
+        if image_count > 0 and image_area_ratio >= 0.20:
+            status = "likely_scanned"
             needs_ocr = True
 
         else:
@@ -2083,9 +1615,7 @@ def _evaluate_quality(
         text_length=text_length,
         text_block_count=block_count,
         image_count=image_count,
-        image_area_ratio=(
-            image_area_ratio
-        ),
+        image_area_ratio=(image_area_ratio),
         printable_ratio=round(
             printable_ratio,
             4,
@@ -2101,6 +1631,7 @@ def _evaluate_quality(
 # ============================================================
 # 主解析
 # ============================================================
+
 
 def parse_pdf(pdf_path: str | Path, *, min_text_chars: int = 40) -> ParsedDocument:
     """Extract native text and reading order; OCR is handled only by the router."""
@@ -2133,52 +1664,101 @@ def parse_pdf(pdf_path: str | Path, *, min_text_chars: int = 40) -> ParsedDocume
                 image_stats_by_page.append(_image_stats(page))
             body_font_size = _estimate_body_font_size(raw_blocks_by_page)
             repeated_patterns = _find_repeated_header_footer_patterns(
-                raw_blocks_by_page, [height for _, height in page_sizes],
+                raw_blocks_by_page,
+                [height for _, height in page_sizes],
             )
             parsed_pages = []
             for index, blocks in enumerate(raw_blocks_by_page):
                 width, height = page_sizes[index]
                 image_count, image_area_ratio = image_stats_by_page[index]
                 try:
-                    _mark_headers_footers(blocks, page_height=height, repeated_patterns=repeated_patterns)
-                    _mark_roles(blocks, body_font_size=body_font_size, page_num=index + 1,
-                                metadata_title=metadata.get("title"))
+                    _mark_headers_footers(
+                        blocks, page_height=height, repeated_patterns=repeated_patterns
+                    )
+                    _mark_roles(
+                        blocks,
+                        body_font_size=body_font_size,
+                        page_num=index + 1,
+                        metadata_title=metadata.get("title"),
+                    )
                     ordered_blocks, regions, layout = _analyze_and_order_regions(
-                        blocks, page_width=width, body_font_size=body_font_size,
+                        blocks,
+                        page_width=width,
+                        body_font_size=body_font_size,
                         image_area_ratio=image_area_ratio,
                     )
-                    ordered_blocks = _merge_equation_fragments(ordered_blocks, body_font_size=body_font_size)
-                    text = normalize_text("\n\n".join(b.text for b in ordered_blocks if b.text.strip()))
-                    quality = _evaluate_quality(
-                        text=text, block_count=len(ordered_blocks), image_count=image_count,
-                        image_area_ratio=image_area_ratio, min_text_chars=min_text_chars,
+                    ordered_blocks = _merge_equation_fragments(
+                        ordered_blocks, body_font_size=body_font_size
                     )
-                    parsed_pages.append(ParsedPage(
-                        page_num=index + 1, width=round(width, 2), height=round(height, 2),
-                        layout=layout, text=text, blocks=ordered_blocks, regions=regions,
-                        ocr_results=[], quality=quality,
-                    ))
+                    text = normalize_text(
+                        "\n\n".join(b.text for b in ordered_blocks if b.text.strip())
+                    )
+                    quality = _evaluate_quality(
+                        text=text,
+                        block_count=len(ordered_blocks),
+                        image_count=image_count,
+                        image_area_ratio=image_area_ratio,
+                        min_text_chars=min_text_chars,
+                    )
+                    parsed_pages.append(
+                        ParsedPage(
+                            page_num=index + 1,
+                            width=round(width, 2),
+                            height=round(height, 2),
+                            layout=layout,
+                            text=text,
+                            blocks=ordered_blocks,
+                            regions=regions,
+                            ocr_results=[],
+                            quality=quality,
+                        )
+                    )
                 except Exception as exc:
                     logger.exception("页面后处理失败: page=%s", index + 1)
-                    parsed_pages.append(ParsedPage(
-                        page_num=index + 1, width=round(width, 2), height=round(height, 2),
-                        layout="unknown", text="", blocks=[], regions=[], ocr_results=[],
-                        quality=PageQuality(
-                            status="error", text_length=0, text_block_count=0,
-                            image_count=image_count, image_area_ratio=image_area_ratio,
-                            printable_ratio=0.0, replacement_char_ratio=0.0, needs_ocr=False,
-                        ), error=str(exc),
-                    ))
+                    parsed_pages.append(
+                        ParsedPage(
+                            page_num=index + 1,
+                            width=round(width, 2),
+                            height=round(height, 2),
+                            layout="unknown",
+                            text="",
+                            blocks=[],
+                            regions=[],
+                            ocr_results=[],
+                            quality=PageQuality(
+                                status="error",
+                                text_length=0,
+                                text_block_count=0,
+                                image_count=image_count,
+                                image_area_ratio=image_area_ratio,
+                                printable_ratio=0.0,
+                                replacement_char_ratio=0.0,
+                                needs_ocr=False,
+                            ),
+                            error=str(exc),
+                        )
+                    )
             result = ParsedDocument(
-                parser_version=PARSER_VERSION, file_name=path.name, file_path=str(path),
-                file_size_bytes=path.stat().st_size, sha256=file_hash, page_count=len(pdf),
-                metadata=metadata, pages=parsed_pages, body_font_size=body_font_size,
+                parser_version=PARSER_VERSION,
+                file_name=path.name,
+                file_path=str(path),
+                file_size_bytes=path.stat().st_size,
+                sha256=file_hash,
+                page_count=len(pdf),
+                metadata=metadata,
+                pages=parsed_pages,
+                body_font_size=body_font_size,
                 repeated_header_footer_patterns=sorted(repeated_patterns),
             )
     except pymupdf.FileDataError as exc:
         raise RuntimeError(f"PDF 文件损坏或格式异常: {path}") from exc
-    logger.info("原生解析完成 | file=%s | pages=%s | OCR候选=%s | elapsed=%.3fs",
-                result.file_name, result.page_count, result.ocr_candidate_count, perf_counter() - started_at)
+    logger.info(
+        "原生解析完成 | file=%s | pages=%s | OCR候选=%s | elapsed=%.3fs",
+        result.file_name,
+        result.page_count,
+        result.ocr_candidate_count,
+        perf_counter() - started_at,
+    )
     return result
 
 
@@ -2203,7 +1783,6 @@ class SmartRoutingConfig:
     paddle_max_input_side: int = 1920
     paddle_accept_confidence: float = 50.0
     paddle_min_result_chars: int = 40
-
 
     ocr_language: str = "ch"
     ocr_dpi: int = 220
@@ -2239,7 +1818,11 @@ class OCRManager:
     def start_warmup(self) -> None:
         """Start once and return immediately; do not share PDF objects with workers."""
         with self._warmup_lock:
-            if self._warmup_thread is not None or self._paddle is not None or self._paddle_unavailable:
+            if (
+                self._warmup_thread is not None
+                or self._paddle is not None
+                or self._paddle_unavailable
+            ):
                 return
             logger.info("PaddleOCR 后台预热已启动，继续处理 PDF")
             self._warmup_thread = Thread(
@@ -2312,6 +1895,7 @@ class OCRManager:
                 self._paddle = None
             self._paddle_unavailable = True
 
+
 def _equation_count(page: ParsedPage) -> int:
     return sum(1 for block in page.blocks if block.role == "equation")
 
@@ -2350,9 +1934,7 @@ def evaluate_page_complexity(
         reasons.append(f"regions={region_count}")
 
     tables = (
-        detected_table_count
-        if detected_table_count is not None
-        else len(parsed_page.native_tables)
+        detected_table_count if detected_table_count is not None else len(parsed_page.native_tables)
     )
     if tables > 0:
         score += 2
@@ -2471,11 +2053,7 @@ def route_page_smart(
                 )
                 return _set_route(
                     parsed_page,
-                    route=(
-                        "pymupdf_table_fallback"
-                        if native_tables
-                        else "pymupdf_fallback"
-                    ),
+                    route=("pymupdf_table_fallback" if native_tables else "pymupdf_fallback"),
                     complexity=complexity,
                     reasons=reasons + ["keep_native_text"],
                 )
@@ -2530,12 +2108,11 @@ def route_page_smart(
             perf_counter() - started_at,
         )
 
-    if is_ocr_result_acceptable(
+    if paddle_result is not None and is_ocr_result_acceptable(
         paddle_result,
         min_chars=config.paddle_min_result_chars,
         min_confidence=config.paddle_accept_confidence,
     ):
-        assert paddle_result is not None
         parsed_page.text = paddle_result.text
         parsed_page.ocr_results = [paddle_result]
         parsed_page.native_tables = []
@@ -2575,7 +2152,9 @@ def route_page_smart(
 
     # OCR unavailable/failed. Preserve any tiny native text rather than delete it.
     if (parsed_page.text or "").strip():
-        parsed_page.error = "扫描页 OCR 失败，仅保留少量原生文本：" + (manager.paddle_error or "未识别出文本")
+        parsed_page.error = "扫描页 OCR 失败，仅保留少量原生文本：" + (
+            manager.paddle_error or "未识别出文本"
+        )
         return _set_route(
             parsed_page,
             route="pymupdf_fallback",
@@ -2583,7 +2162,9 @@ def route_page_smart(
             reasons=reasons + ["scanned", "paddle_failed_keep_native_text"],
         )
 
-    parsed_page.error = "扫描页 OCR 失败：" + (manager.paddle_error or "未识别出文本，请检查 PaddleOCR 日志")
+    parsed_page.error = "扫描页 OCR 失败：" + (
+        manager.paddle_error or "未识别出文本，请检查 PaddleOCR 日志"
+    )
     parsed_page.quality.status = "ocr_failed"
     logger.error("页面未提取出内容 | page=%s | %s", parsed_page.page_num, parsed_page.error)
     return _set_route(
@@ -2592,6 +2173,7 @@ def route_page_smart(
         complexity=complexity,
         reasons=reasons + ["scanned", "paddle_failed"],
     )
+
 
 def route_document_smart(
     document: ParsedDocument,
@@ -2625,12 +2207,7 @@ def route_document_smart(
 
 def _yaml_escape(value: Any) -> str:
     text = str(value or "")
-    return (
-        text.replace("\\", "\\\\")
-        .replace('"', '\\"')
-        .replace("\n", " ")
-        .strip()
-    )
+    return text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ").strip()
 
 
 def _block_is_inside_table(
@@ -2697,9 +2274,7 @@ def _native_page_to_markdown(page: ParsedPage) -> str:
     for index, block in enumerate(page.blocks):
         parts.extend(image_markdown(asset) for asset in insertions.get(index, []))
         matching_tables = [
-            table
-            for table in page.native_tables
-            if _block_is_inside_table(block, table)
+            table for table in page.native_tables if _block_is_inside_table(block, table)
         ]
 
         if matching_tables:
@@ -2728,6 +2303,7 @@ def _native_page_to_markdown(page: ParsedPage) -> str:
     markdown = "\n\n".join(part for part in parts if part.strip()).strip()
     return markdown or (page.text or "").strip()
 
+
 def save_markdown(
     document: ParsedDocument,
     output_path: str | Path,
@@ -2744,7 +2320,7 @@ def save_markdown(
         f'title: "{_yaml_escape(title)}"',
         f'source_file: "{_yaml_escape(document.file_name)}"',
         f'author: "{_yaml_escape(author)}"',
-        f'page_count: {document.page_count}',
+        f"page_count: {document.page_count}",
         f'parser_version: "{_yaml_escape(document.parser_version)}"',
         "---",
         "",
@@ -2776,8 +2352,11 @@ def save_markdown(
             # PaddleOCR returns plain text; embed it directly.
             content = (page.text or "").strip()
             # OCR has no block positions, so preserve remaining images on this page.
-            other_images = [image_markdown(asset) for asset in page.image_assets
-                            if asset.display_in_markdown and asset.kind not in {"scan", "scan_source"}]
+            other_images = [
+                image_markdown(asset)
+                for asset in page.image_assets
+                if asset.display_in_markdown and asset.kind not in {"scan", "scan_source"}
+            ]
             content = "\n\n".join([content, *other_images]).strip()
 
         if content:
@@ -2802,7 +2381,9 @@ def collect_pdfs(input_path: str | Path) -> list[Path]:
     return sorted(path.rglob("*.pdf"))
 
 
-def export_equation_sources(document: ParsedDocument, output_markdown: str | Path, *, dpi: int = 220) -> None:
+def export_equation_sources(
+    document: ParsedDocument, output_markdown: str | Path, *, dpi: int = 220
+) -> None:
     """Preserve the visual structure of native complex display equations.
 
     Text remains searchable. A source crop conveys fractions/cases/subscripts
@@ -2815,27 +2396,40 @@ def export_equation_sources(document: ParsedDocument, output_markdown: str | Pat
             if not parsed.route.startswith("pymupdf"):
                 continue
             for block in parsed.blocks:
-                if block.role != "equation" or any(_block_is_inside_table(block,t) for t in parsed.native_tables):
+                if block.role != "equation" or any(
+                    _block_is_inside_table(block, t) for t in parsed.native_tables
+                ):
                     continue
                 if "\n" not in block.text and not any(c in block.text for c in "∑∫′ˆ"):
                     continue
-                rect = pymupdf.Rect(block.x0-2,block.y0-2,block.x1+2,block.y1+2)
+                rect = pymupdf.Rect(block.x0 - 2, block.y0 - 2, block.x1 + 2, block.y1 + 2)
                 # Broad prose blocks should never become equation screenshots.
-                if rect.height > parsed.height*.25 or len(re.findall(r"[A-Za-z]{3,}",block.text)) >= 3:
+                if (
+                    rect.height > parsed.height * 0.25
+                    or len(re.findall(r"[A-Za-z]{3,}", block.text)) >= 3
+                ):
                     continue
-                rect &= pdf[parsed.page_num-1].rect * pdf[parsed.page_num-1].derotation_matrix
-                name=f"page_{parsed.page_num:03d}_equation_{block.block_index:03d}.png"
-                asset=ImageAsset(parsed.page_num,len(parsed.image_assets)+1,tuple(rect),
-                                 f"assets/{name}",caption="公式原图（结构以原图为准）",
-                                 caption_block_index=block.block_index,kind="equation",
-                                 extraction_method="rendered_equation")
+                rect &= pdf[parsed.page_num - 1].rect * pdf[parsed.page_num - 1].derotation_matrix
+                name = f"page_{parsed.page_num:03d}_equation_{block.block_index:03d}.png"
+                asset = ImageAsset(
+                    parsed.page_num,
+                    len(parsed.image_assets) + 1,
+                    tuple(rect),
+                    f"assets/{name}",
+                    caption="公式原图（结构以原图为准）",
+                    caption_block_index=block.block_index,
+                    kind="equation",
+                    extraction_method="rendered_equation",
+                )
                 try:
-                    pix=pdf[parsed.page_num-1].get_pixmap(dpi=dpi,clip=rect * pdf[parsed.page_num-1].rotation_matrix,alpha=False)
-                    pix.save(assets_dir/name)
-                    asset.width,asset.height=pix.width,pix.height
+                    pix = pdf[parsed.page_num - 1].get_pixmap(
+                        dpi=dpi, clip=rect * pdf[parsed.page_num - 1].rotation_matrix, alpha=False
+                    )
+                    pix.save(assets_dir / name)
+                    asset.width, asset.height = pix.width, pix.height
                     parsed.image_assets.append(asset)
                 except Exception:
-                    logger.exception("公式原图导出失败 | page=%s",parsed.page_num)
+                    logger.exception("公式原图导出失败 | page=%s", parsed.page_num)
 
 
 def process_pdf_smart(
@@ -2861,7 +2455,10 @@ def process_pdf_smart(
     save_markdown(document, output_markdown)
     # The colocated manifest keeps image metadata available even without --json-dir.
     save_json(document, Path(output_markdown).with_suffix(".json"))
-    if save_json_path is not None and Path(save_json_path).resolve() != Path(output_markdown).with_suffix(".json").resolve():
+    if (
+        save_json_path is not None
+        and Path(save_json_path).resolve() != Path(output_markdown).with_suffix(".json").resolve()
+    ):
         save_json(document, save_json_path)
 
     logger.info(
@@ -2880,15 +2477,13 @@ def process_pdf_batch(
     json_dir: str | Path | None = None,
 ) -> list[ParsedDocument]:
     pdfs = collect_pdfs(input_path)
+    if not pdfs:
+        raise ValueError(f"输入目录没有 PDF 文件：{input_path}")
     output_root = Path(output_dir).expanduser().resolve()
     output_root.mkdir(parents=True, exist_ok=True)
 
     input_resolved = Path(input_path).expanduser().resolve()
-    input_root = (
-        input_resolved
-        if input_resolved.is_dir()
-        else input_resolved.parent
-    )
+    input_root = input_resolved if input_resolved.is_dir() else input_resolved.parent
 
     json_root = None
     if json_dir is not None:
@@ -2898,6 +2493,7 @@ def process_pdf_batch(
     # One manager for the entire batch -> PaddleOCR model initializes once only.
     manager = OCRManager(config)
     documents: list[ParsedDocument] = []
+    failures: list[str] = []
     if pdfs and manager.config.paddle_warmup:
         manager.start_warmup()
 
@@ -2905,15 +2501,11 @@ def process_pdf_batch(
         for index, pdf_path in enumerate(pdfs, start=1):
             logger.info("[%s/%s] %s", index, len(pdfs), pdf_path.name)
             relative = (
-                pdf_path.relative_to(input_root)
-                if input_resolved.is_dir()
-                else Path(pdf_path.name)
+                pdf_path.relative_to(input_root) if input_resolved.is_dir() else Path(pdf_path.name)
             )
             md_path = output_root / relative.parent / relative.stem / f"{relative.stem}.md"
             json_path = (
-                (json_root / relative).with_suffix(".json")
-                if json_root is not None
-                else None
+                (json_root / relative).with_suffix(".json") if json_root is not None else None
             )
             try:
                 documents.append(
@@ -2925,10 +2517,17 @@ def process_pdf_batch(
                     )
                 )
             except Exception:
+                failures.append(pdf_path.name)
                 logger.exception("PDF 处理失败: %s", pdf_path)
     finally:
         manager.close()
 
+    if failures:
+        raise RuntimeError(
+            f"{len(failures)}/{len(pdfs)} 个 PDF 处理失败："
+            + "、".join(failures)
+            + "；已成功输出的文件保留，请修复失败文件后重试。"
+        )
     return documents
 
 
@@ -2941,11 +2540,7 @@ def save_json(
     document: ParsedDocument,
     output_path: str | Path,
 ) -> None:
-    path = (
-        Path(output_path)
-        .expanduser()
-        .resolve()
-    )
+    path = Path(output_path).expanduser().resolve()
 
     path.parent.mkdir(
         parents=True,
@@ -2987,9 +2582,7 @@ def main() -> None:
     default_output = project_root / "data" / "markdown"
 
     parser = argparse.ArgumentParser(
-        description=(
-            "Maritime-RAG PDF Parser V9.7: PyMuPDF + PaddleOCR -> Markdown + assets"
-        )
+        description=("Maritime-RAG PDF Parser V9.8: PyMuPDF + PaddleOCR -> Markdown + assets")
     )
     parser.add_argument(
         "input",
@@ -3027,11 +2620,15 @@ def main() -> None:
     )
     parser.set_defaults(paddle_warmup=False)
     parser.add_argument(
-        "--paddle-det-max-side", type=int, default=960,
+        "--paddle-det-max-side",
+        type=int,
+        default=960,
         help="检测图像最长边限制；默认 960，2GB 显卡可降低为 736",
     )
     parser.add_argument(
-        "--paddle-rec-batch-size", type=int, default=1,
+        "--paddle-rec-batch-size",
+        type=int,
+        default=1,
         help="识别批量大小；默认 1，降低显存峰值",
     )
 
@@ -3039,9 +2636,7 @@ def main() -> None:
 
     logging.basicConfig(
         level=logging.INFO,
-        format=(
-            "%(asctime)s | %(levelname)s | %(name)s | %(message)s"
-        ),
+        format=("%(asctime)s | %(levelname)s | %(name)s | %(message)s"),
     )
 
     config = SmartRoutingConfig(

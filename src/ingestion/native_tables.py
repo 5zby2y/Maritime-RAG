@@ -1,4 +1,5 @@
 """Native PDF table detection, cell reconstruction and Markdown formatting."""
+
 from __future__ import annotations
 
 
@@ -12,6 +13,7 @@ import pymupdf
 
 logger = logging.getLogger("maritime_rag.native_tables")
 _MULTI_SPACE_RE = re.compile(r"[ \t\u00A0\u3000]+")
+
 
 @dataclass
 class NativeTable:
@@ -55,13 +57,20 @@ def ruled_regions(page: pymupdf.Page, captions: list[pymupdf.Rect]) -> list[Tabl
                     rules.append((rect.x0, rect.x1, (rect.y0 + rect.y1) / 2))
     regions = []
     for caption in captions:
-        nearby = [r for r in rules if 0 <= r[2] - caption.y1 <= 30 and r[0] <= caption.x0 + 4 and r[1] >= caption.x0 + 40]
+        nearby = [
+            r
+            for r in rules
+            if 0 <= r[2] - caption.y1 <= 30 and r[0] <= caption.x0 + 4 and r[1] >= caption.x0 + 40
+        ]
         if not nearby:
             continue
         top = min(nearby, key=lambda r: r[2])
         # Collapse doubled rules (PDFs often stroke the same border twice).
-        same_width = sorted(r[2] for r in rules if r[2] >= top[2] - 1
-                            and abs(r[0] - top[0]) < 3 and abs(r[1] - top[1]) < 3)
+        same_width = sorted(
+            r[2]
+            for r in rules
+            if r[2] >= top[2] - 1 and abs(r[0] - top[0]) < 3 and abs(r[1] - top[1]) < 3
+        )
         matching = []
         for y in same_width:
             if not matching or y - matching[-1] > 2:
@@ -70,9 +79,13 @@ def ruled_regions(page: pymupdf.Page, captions: list[pymupdf.Rect]) -> list[Tabl
             continue
         y0 = matching[0]
         # A grouped header may have several overlapping partial rules.
-        header_candidates = sorted({r[2] for r in rules
-                                    if 6 <= r[2] - y0 <= 70
-                                    and r[0] >= top[0] - 3 and r[1] <= top[1] + 3})
+        header_candidates = sorted(
+            {
+                r[2]
+                for r in rules
+                if 6 <= r[2] - y0 <= 70 and r[0] >= top[0] - 3 and r[1] <= top[1] + 3
+            }
+        )
         header_bottom = None
         for y in header_candidates:
             spans = sorted((r[0], r[1]) for r in rules if abs(r[2] - y) <= 1)
@@ -107,29 +120,36 @@ def _column_groups(lines: list[tuple[pymupdf.Rect, str]]) -> list[list[tuple[pym
 
 
 def extract_ruled_rows(page: pymupdf.Page, region: TableLines) -> list[list[str]] | None:
-    lines = [(r, t) for r, t in text_lines(page) if region.rect.contains(((r.x0+r.x1)/2, (r.y0+r.y1)/2))]
-    header_lines = [(r, t) for r, t in lines if (r.y0+r.y1)/2 < region.header_bottom]
-    body_lines = [(r, t) for r, t in lines if (r.y0+r.y1)/2 >= region.header_bottom]
+    lines = [
+        (r, t)
+        for r, t in text_lines(page)
+        if region.rect.contains(((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2))
+    ]
+    header_lines = [(r, t) for r, t in lines if (r.y0 + r.y1) / 2 < region.header_bottom]
+    body_lines = [(r, t) for r, t in lines if (r.y0 + r.y1) / 2 >= region.header_bottom]
     groups = _column_groups(header_lines)
     if len(groups) < 2 or not body_lines:
         return None
-    centers = [sum((r.x0+r.x1)/2 for r, _ in group)/len(group) for group in groups]
+    centers = [sum((r.x0 + r.x1) / 2 for r, _ in group) / len(group) for group in groups]
     # Classification reports often have an unnamed first column (class 0/1).
     # Recover it from body text wholly to the left of the first named header.
     first_left = min(r.x0 for r, _ in groups[0])
     unnamed = [(r, t) for r, t in body_lines if r.x1 < first_left - 8]
     if unnamed:
-        centers.insert(0, sum((r.x0+r.x1)/2 for r, _ in unnamed)/len(unnamed))
+        centers.insert(0, sum((r.x0 + r.x1) / 2 for r, _ in unnamed) / len(unnamed))
         groups.insert(0, [])
     columns = [[] for _ in centers]
     for r, t in body_lines:
-        index = min(range(len(centers)), key=lambda i: abs(centers[i] - (r.x0+r.x1)/2))
+        index = min(range(len(centers)), key=lambda i: abs(centers[i] - (r.x0 + r.x1) / 2))
         columns[index].append((r, t))
     if any(not col for col in columns):
         return None
     # Envelopes of actual cell lines expose stable column whitespace. Do not
     # cut words based on the arbitrary alignment of numeric values.
-    envelopes = [(min(r.x0 for r, _ in [*group, *col]), max(r.x1 for r, _ in [*group, *col])) for group, col in zip(groups, columns)]
+    envelopes = [
+        (min(r.x0 for r, _ in [*group, *col]), max(r.x1 for r, _ in [*group, *col]))
+        for group, col in zip(groups, columns)
+    ]
     if any(a[1] > b[0] + 2 for a, b in zip(envelopes, envelopes[1:])):
         return None
     # Use the column with the fewest baselines to anchor rows. Other columns
@@ -138,22 +158,22 @@ def extract_ruled_rows(page: pymupdf.Page, region: TableLines) -> list[list[str]
     for col in columns:
         ys = []
         for r, _ in sorted(col, key=lambda x: x[0].y0):
-            y = (r.y0+r.y1)/2
+            y = (r.y0 + r.y1) / 2
             if not ys or y - ys[-1] > 3:
                 ys.append(y)
         anchors.append(ys)
     row_centers = min(anchors, key=len)
     if len(row_centers) < 2:
         return None
-    row_edges = [(a+b)/2 for a, b in zip(row_centers, row_centers[1:])]
+    row_edges = [(a + b) / 2 for a, b in zip(row_centers, row_centers[1:])]
     headers = ["\n".join(t for _, t in sorted(g, key=lambda x: (x[0].y0, x[0].x0))) for g in groups]
     rows = [[[] for _ in columns] for _ in row_centers]
     for index, col in enumerate(columns):
         for r, t in sorted(col, key=lambda x: (x[0].y0, x[0].x0)):
-            rows[bisect_right(row_edges, (r.y0+r.y1)/2)][index].append(t)
+            rows[bisect_right(row_edges, (r.y0 + r.y1) / 2)][index].append(t)
     data = [["\n".join(cell) for cell in row] for row in rows]
     # Reject prose-like or sparsely populated shapes rather than lose text.
-    if any(sum(bool(cell) for cell in row) < max(2, len(columns)-1) for row in data):
+    if any(sum(bool(cell) for cell in row) < max(2, len(columns) - 1) for row in data):
         return None
     return [headers, *data]
 
@@ -164,57 +184,66 @@ def extract_grouped_rows(page: pymupdf.Page, region: TableLines) -> list[list[st
     Only used for caption-anchored ruled tables after ordinary reconstruction
     fails. Physical header/bottom rules bound the search, never body prose.
     """
-    lines = [(r, t) for r, t in text_lines(page)
-             if region.rect.contains(((r.x0+r.x1)/2, (r.y0+r.y1)/2))]
-    head = [(r, t) for r, t in lines if (r.y0+r.y1)/2 < region.header_bottom]
-    body = [(r, t) for r, t in lines if (r.y0+r.y1)/2 >= region.header_bottom]
+    lines = [
+        (r, t)
+        for r, t in text_lines(page)
+        if region.rect.contains(((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2))
+    ]
+    head = [(r, t) for r, t in lines if (r.y0 + r.y1) / 2 < region.header_bottom]
+    body = [(r, t) for r, t in lines if (r.y0 + r.y1) / 2 >= region.header_bottom]
     clusters = []
     for line in sorted(body, key=lambda z: z[0].x0):
-        if clusters and abs(line[0].x0 - sum(r.x0 for r, _ in clusters[-1])/len(clusters[-1])) <= 3:
+        if (
+            clusters
+            and abs(line[0].x0 - sum(r.x0 for r, _ in clusters[-1]) / len(clusters[-1])) <= 3
+        ):
             clusters[-1].append(line)
         else:
             clusters.append([line])
     # Do not silently drop rare column starts or assign them to neighbors.
     if not 3 <= len(clusters) <= 12 or any(len(c) < 2 for c in clusters):
         return None
-    starts = [sum(r.x0 for r, _ in c)/len(c) for c in clusters]
-    if any(b-a < 12 for a,b in zip(starts, starts[1:])):
+    starts = [sum(r.x0 for r, _ in c) / len(c) for c in clusters]
+    if any(b - a < 12 for a, b in zip(starts, starts[1:])):
         return None
     header_groups = _column_groups(head)
     if not 1 < len(header_groups) < len(clusters):
         return None
     group_lefts = [min(r.x0 for r, _ in g) for g in header_groups]
-    assignments = [max(0, bisect_right(group_lefts, x+3)-1) for x in starts]
-    titles = [" ".join(t for _,t in sorted(g,key=lambda z:z[0].y0)) for g in header_groups]
+    assignments = [max(0, bisect_right(group_lefts, x + 3) - 1) for x in starts]
+    titles = [" ".join(t for _, t in sorted(g, key=lambda z: z[0].y0)) for g in header_groups]
     headers = []
     for i, g in enumerate(assignments):
         members = [j for j, v in enumerate(assignments) if v == g]
-        headers.append(titles[g] if len(members)==1 else f"{titles[g]} / Column {members.index(i)+1}")
+        headers.append(
+            titles[g] if len(members) == 1 else f"{titles[g]} / Column {members.index(i) + 1}"
+        )
     # The most regularly populated column anchors rows; sparse group labels
     # must not combine many separate variable rows into a single cell.
-    anchor = max(clusters,key=len)
+    anchor = max(clusters, key=len)
     ys = []
-    for r, _ in sorted(anchor,key=lambda z:z[0].y0):
-        y=(r.y0+r.y1)/2
-        if not ys or y-ys[-1]>3: ys.append(y)
-    if len(ys)<3:
+    for r, _ in sorted(anchor, key=lambda z: z[0].y0):
+        y = (r.y0 + r.y1) / 2
+        if not ys or y - ys[-1] > 3:
+            ys.append(y)
+    if len(ys) < 3:
         return None
-    edges=[(a+b)/2 for a,b in zip(ys,ys[1:])]
-    cells=[[[] for _ in clusters] for _ in ys]
-    for i,c in enumerate(clusters):
-        for r,t in sorted(c,key=lambda z:z[0].y0):
-            cells[bisect_right(edges,(r.y0+r.y1)/2)][i].append(t)
-    rows=[[" ".join(c) for c in row] for row in cells]
-    if any(sum(bool(c) for c in row)<max(2,len(clusters)-2) for row in rows):
+    edges = [(a + b) / 2 for a, b in zip(ys, ys[1:])]
+    cells = [[[] for _ in clusters] for _ in ys]
+    for i, c in enumerate(clusters):
+        for r, t in sorted(c, key=lambda z: z[0].y0):
+            cells[bisect_right(edges, (r.y0 + r.y1) / 2)][i].append(t)
+    rows = [[" ".join(c) for c in row] for row in cells]
+    if any(sum(bool(c) for c in row) < max(2, len(clusters) - 2) for row in rows):
         return None
     # Explicitly repeat a group label only for the first sparse column within
     # a spanning header; blank optional state columns remain blank.
-    if assignments[0]==assignments[1] and len(clusters[0]) < len(ys):
-        previous=""
+    if assignments[0] == assignments[1] and len(clusters[0]) < len(ys):
+        previous = ""
         for row in rows:
-            previous=row[0] or previous
-            row[0]=previous
-    return [headers,*rows]
+            previous = row[0] or previous
+            row[0] = previous
+    return [headers, *rows]
 
 
 def _normalize_table_cell(value: Any) -> str:
@@ -226,10 +255,7 @@ def _normalize_table_cell(value: Any) -> str:
     text = str(value).replace("\r\n", "\n").replace("\r", "\n")
     # A cell may contain wrapped PDF text. Keep it on one Markdown row while
     # preserving a visible line break marker for genuinely multi-line cells.
-    lines = [
-        _MULTI_SPACE_RE.sub(" ", line).strip()
-        for line in text.splitlines()
-    ]
+    lines = [_MULTI_SPACE_RE.sub(" ", line).strip() for line in text.splitlines()]
     lines = [line for line in lines if line]
 
     # Some PDFs store snake_case header underscores as separate glyphs on a
@@ -252,12 +278,7 @@ def _normalize_table_cell(value: Any) -> str:
 
 
 def _escape_markdown_table_cell(text: str) -> str:
-    return (
-        str(text or "")
-        .replace("\\", "\\\\")
-        .replace("|", "\\|")
-        .strip()
-    )
+    return str(text or "").replace("\\", "\\\\").replace("|", "\\|").strip()
 
 
 def _looks_like_table_caption_row(row: list[str]) -> bool:
@@ -308,16 +329,11 @@ def _rows_to_markdown_table(
     """
 
     cleaned_rows = [
-        [_normalize_table_cell(cell) for cell in row]
-        for row in rows
-        if row is not None
+        [_normalize_table_cell(cell) for cell in row] for row in rows if row is not None
     ]
 
     # Text-based table detection often creates blank separator rows.
-    cleaned_rows = [
-        row for row in cleaned_rows
-        if any(str(cell or "").strip() for cell in row)
-    ]
+    cleaned_rows = [row for row in cleaned_rows if any(str(cell or "").strip() for cell in row)]
     if not cleaned_rows:
         return None
 
@@ -325,10 +341,7 @@ def _rows_to_markdown_table(
     if width < 2:
         return None
 
-    cleaned_rows = [
-        row + [""] * (width - len(row))
-        for row in cleaned_rows
-    ]
+    cleaned_rows = [row + [""] * (width - len(row)) for row in cleaned_rows]
 
     # Borderless detection can absorb "Table 6. ..." into the table bbox.
     # Keep the caption outside of the table structure.
@@ -340,20 +353,14 @@ def _rows_to_markdown_table(
 
     # Scientific PDFs sometimes store snake_case underscores on a separate
     # baseline. In text/text detection that becomes an entire underscore row.
-    if (
-        len(cleaned_rows) >= 2
-        and _is_detached_underscore_row(cleaned_rows[1])
-    ):
+    if len(cleaned_rows) >= 2 and _is_detached_underscore_row(cleaned_rows[1]):
         cleaned_rows[0] = _merge_detached_header_underscores(
             cleaned_rows[0],
             cleaned_rows[1],
         )
         cleaned_rows.pop(1)
 
-    ext = [
-        _normalize_table_cell(value)
-        for value in (external_headers or [])
-    ]
+    ext = [_normalize_table_cell(value) for value in (external_headers or [])]
     ext = ext + [""] * max(0, width - len(ext))
     ext = ext[:width]
 
@@ -361,7 +368,9 @@ def _rows_to_markdown_table(
         headers = ext
         data_rows = cleaned_rows
         # Avoid duplicating a header row that also appears in extract().
-        if data_rows and [str(x).strip() for x in data_rows[0]] == [str(x).strip() for x in headers]:
+        if data_rows and [str(x).strip() for x in data_rows[0]] == [
+            str(x).strip() for x in headers
+        ]:
             data_rows = data_rows[1:]
     else:
         if len(cleaned_rows) < 2:
@@ -372,33 +381,22 @@ def _rows_to_markdown_table(
     if not data_rows:
         return None
 
-    nonempty = sum(
-        bool(str(cell or "").strip())
-        for row in [headers, *data_rows]
-        for cell in row
-    )
+    nonempty = sum(bool(str(cell or "").strip()) for row in [headers, *data_rows] for cell in row)
     total_cells = max(width * (1 + len(data_rows)), 1)
     density = nonempty / total_cells
     if nonempty < max(4, width + 1) or density < 0.45:
         return None
 
-    headers = [
-        value if value else f"Column_{index + 1}"
-        for index, value in enumerate(headers)
-    ]
+    headers = [value if value else f"Column_{index + 1}" for index, value in enumerate(headers)]
 
     markdown_lines = [
-        "| "
-        + " | ".join(_escape_markdown_table_cell(cell) for cell in headers)
-        + " |",
+        "| " + " | ".join(_escape_markdown_table_cell(cell) for cell in headers) + " |",
         "| " + " | ".join("---" for _ in range(width)) + " |",
     ]
 
     for row in data_rows:
         markdown_lines.append(
-            "| "
-            + " | ".join(_escape_markdown_table_cell(cell) for cell in row)
-            + " |"
+            "| " + " | ".join(_escape_markdown_table_cell(cell) for cell in row) + " |"
         )
 
     return headers, data_rows, "\n".join(markdown_lines)
@@ -408,7 +406,9 @@ def _table_numeric_density(rows: list[list[str]]) -> float:
     values = [str(cell or "").strip() for row in rows for cell in row if str(cell or "").strip()]
     if not values:
         return 0.0
-    numeric = sum(bool(re.fullmatch(r"[+-]?(?:\d[\d,]*(?:\.\d+)?|\.\d+)%?", value)) for value in values)
+    numeric = sum(
+        bool(re.fullmatch(r"[+-]?(?:\d[\d,]*(?:\.\d+)?|\.\d+)%?", value)) for value in values
+    )
     return numeric / len(values)
 
 
@@ -510,8 +510,14 @@ def _caption_table_clips(page: pymupdf.Page) -> list[pymupdf.Rect]:
             continue
         # No physical table boundary: stop before a full prose line. Prefer
         # keeping unstructured source text to inventing cells from sentences.
-        prose_starts = [r.y0 for r, text in lines if r.y0 > y0 and r.y0 < y1
-                        and r.width > page.rect.width * .50 and len(text.split()) >= 12]
+        prose_starts = [
+            r.y0
+            for r, text in lines
+            if r.y0 > y0
+            and r.y0 < y1
+            and r.width > page.rect.width * 0.50
+            and len(text.split()) >= 12
+        ]
         if prose_starts:
             y1 = min(y1, min(prose_starts) - 1)
         if y1 - y0 < 24.0:
@@ -594,10 +600,18 @@ def extract_native_tables(
         built = _rows_to_markdown_table(rows) if rows else None
         if built:
             headers, data_rows, markdown = built
-            candidates.append((1000.0, NativeTable(
-                table_index=0, bbox=tuple(round(v, 2) for v in region.rect),
-                headers=headers, rows=data_rows, markdown=markdown,
-            )))
+            candidates.append(
+                (
+                    1000.0,
+                    NativeTable(
+                        table_index=0,
+                        bbox=tuple(round(v, 2) for v in region.rect),
+                        headers=headers,
+                        rows=data_rows,
+                        markdown=markdown,
+                    ),
+                )
+            )
     max_raw_detected = 0
 
     runs: list[tuple[str, dict[str, Any]]] = list(global_strategies)
@@ -647,8 +661,10 @@ def extract_native_tables(
                 rect = pymupdf.Rect(bbox_raw) & page.rect
                 if rect.is_empty or rect.is_infinite:
                     continue
-                if any(score >= 1000 and _bbox_min_overlap_ratio(tuple(rect), native.bbox) >= .5
-                       for score, native in candidates):
+                if any(
+                    score >= 1000 and _bbox_min_overlap_ratio(tuple(rect), native.bbox) >= 0.5
+                    for score, native in candidates
+                ):
                     continue
 
                 is_text_based = "text_" in strategy_name or "_text_" in strategy_name
@@ -696,9 +712,7 @@ def extract_native_tables(
                 )
 
                 nonempty = sum(
-                    bool(str(cell or "").strip())
-                    for row in [headers, *data_rows]
-                    for cell in row
+                    bool(str(cell or "").strip()) for row in [headers, *data_rows] for cell in row
                 )
                 density = nonempty / max(width * (1 + row_count), 1)
                 score = (

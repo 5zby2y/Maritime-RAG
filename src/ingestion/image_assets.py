@@ -1,4 +1,5 @@
 """Preserve displayed PDF rasters without involving an OCR or vision model."""
+
 from __future__ import annotations
 
 
@@ -47,16 +48,22 @@ def _associate_captions(assets: list[ImageAsset], blocks: list[Any]) -> None:
     captions = [b for b in blocks if _FIGURE_CAPTION.match(b.text.strip())]
     for asset in assets:
         rect = pymupdf.Rect(asset.bbox)
-        candidates = [b for b in captions
-                      if -3 <= b.y0 - rect.y1 <= 80
-                      and _horizontal_overlap(rect, _rect(b)) >= .25]
-        candidates.sort(key=lambda b: (max(0, b.y0 - rect.y1), abs(b.center_x - (rect.x0 + rect.x1) / 2)))
+        candidates = [
+            b
+            for b in captions
+            if -3 <= b.y0 - rect.y1 <= 80 and _horizontal_overlap(rect, _rect(b)) >= 0.25
+        ]
+        candidates.sort(
+            key=lambda b: (max(0, b.y0 - rect.y1), abs(b.center_x - (rect.x0 + rect.x1) / 2))
+        )
         for caption in candidates:
             # Do not attach a later caption across an intervening paragraph.
             intervening = any(
-                b is not caption and b.role not in {"header", "footer"}
-                and b.y0 >= rect.y1 + 2 and b.y1 <= caption.y0 - 2
-                and _horizontal_overlap(rect, _rect(b)) >= .5
+                b is not caption
+                and b.role not in {"header", "footer"}
+                and b.y0 >= rect.y1 + 2
+                and b.y1 <= caption.y0 - 2
+                and _horizontal_overlap(rect, _rect(b)) >= 0.5
                 for b in blocks
             )
             if not intervening:
@@ -74,9 +81,13 @@ def _associate_captions(assets: list[ImageAsset], blocks: list[Any]) -> None:
             if asset.caption:
                 continue
             rect = pymupdf.Rect(asset.bbox)
-            neighbors = [other for other in assets if other.caption
-                         and -2 <= other.bbox[1] - rect.y1 <= 4
-                         and _horizontal_overlap(rect, pymupdf.Rect(other.bbox)) >= .9]
+            neighbors = [
+                other
+                for other in assets
+                if other.caption
+                and -2 <= other.bbox[1] - rect.y1 <= 4
+                and _horizontal_overlap(rect, pymupdf.Rect(other.bbox)) >= 0.9
+            ]
             if neighbors:
                 neighbor = min(neighbors, key=lambda a: abs(a.bbox[1] - rect.y1))
                 asset.caption = neighbor.caption
@@ -104,20 +115,41 @@ def asset_insertions(page: Any) -> dict[int, list[ImageAsset]]:
     for asset in page.image_assets:
         if not asset.display_in_markdown or asset.kind in {"scan", "scan_source"}:
             continue
-        anchor = next((i for i, block in enumerate(page.blocks)
-                       if block.block_index == asset.caption_block_index), None)
+        anchor = next(
+            (
+                i
+                for i, block in enumerate(page.blocks)
+                if block.block_index == asset.caption_block_index
+            ),
+            None,
+        )
         if anchor is None:
             rect = pymupdf.Rect(asset.bbox)
-            following = [(i, b) for i, b in enumerate(page.blocks)
-                         if b.role not in {"header", "footer"} and b.y0 >= rect.y1 - 2
-                         and _horizontal_overlap(rect, _rect(b)) >= .25]
+            following = [
+                (i, b)
+                for i, b in enumerate(page.blocks)
+                if b.role not in {"header", "footer"}
+                and b.y0 >= rect.y1 - 2
+                and _horizontal_overlap(rect, _rect(b)) >= 0.25
+            ]
             if following:
-                anchor = min(following, key=lambda item: (item[1].y0, abs(item[1].center_x - (rect.x0 + rect.x1) / 2)))[0]
+                anchor = min(
+                    following,
+                    key=lambda item: (item[1].y0, abs(item[1].center_x - (rect.x0 + rect.x1) / 2)),
+                )[0]
             else:
-                preceding = [(i, b) for i, b in enumerate(page.blocks)
-                             if b.role not in {"header", "footer"} and b.y1 <= rect.y0 + 2
-                             and _horizontal_overlap(rect, _rect(b)) >= .25]
-                anchor = max(preceding, key=lambda item: item[1].y1)[0] + 1 if preceding else len(page.blocks)
+                preceding = [
+                    (i, b)
+                    for i, b in enumerate(page.blocks)
+                    if b.role not in {"header", "footer"}
+                    and b.y1 <= rect.y0 + 2
+                    and _horizontal_overlap(rect, _rect(b)) >= 0.25
+                ]
+                anchor = (
+                    max(preceding, key=lambda item: item[1].y1)[0] + 1
+                    if preceding
+                    else len(page.blocks)
+                )
         insertions.setdefault(anchor, []).append(asset)
     for group in insertions.values():
         group.sort(key=lambda a: (a.bbox[1], a.bbox[0], a.image_index))
@@ -138,22 +170,39 @@ def _export_complete_figures(page: pymupdf.Page, parsed: Any, assets_dir: Path) 
             bounds |= pymupdf.Rect(asset.bbox)
         # Render at the source pixel density so tiles, gaps, transforms, and
         # overlaid PDF drawing elements are preserved in one complete figure.
-        scale = max(max(a.width / max(pymupdf.Rect(a.bbox).width, 1),
-                        a.height / max(pymupdf.Rect(a.bbox).height, 1)) for a in group)
+        scale = max(
+            max(
+                a.width / max(pymupdf.Rect(a.bbox).width, 1),
+                a.height / max(pymupdf.Rect(a.bbox).height, 1),
+            )
+            for a in group
+        )
         scale = min(max(scale, 1), 600 / 72)
         name = f"page_{parsed.page_num:03d}_fig_{figure_index:02d}.png"
-        merged = ImageAsset(parsed.page_num, max(a.image_index for a in parsed.image_assets) + 1, tuple(bounds),
-                            f"assets/{name}", caption=group[0].caption,
-                            caption_block_index=group[0].caption_block_index,
-                            kind="figure", extraction_method="rendered_complete_figure",
-                            source_components=[{
-                                "xref": a.xref, "bbox": a.bbox,
-                                "width": a.width, "height": a.height,
-                                "transform": a.transform,
-                            } for a in group])
+        merged = ImageAsset(
+            parsed.page_num,
+            max(a.image_index for a in parsed.image_assets) + 1,
+            tuple(bounds),
+            f"assets/{name}",
+            caption=group[0].caption,
+            caption_block_index=group[0].caption_block_index,
+            kind="figure",
+            extraction_method="rendered_complete_figure",
+            source_components=[
+                {
+                    "xref": a.xref,
+                    "bbox": a.bbox,
+                    "width": a.width,
+                    "height": a.height,
+                    "transform": a.transform,
+                }
+                for a in group
+            ],
+        )
         try:
-            pixmap = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale),
-                                    clip=bounds * page.rotation_matrix, alpha=False)
+            pixmap = page.get_pixmap(
+                matrix=pymupdf.Matrix(scale, scale), clip=bounds * page.rotation_matrix, alpha=False
+            )
             pixmap.save(assets_dir / name)
             merged.width, merged.height = pixmap.width, pixmap.height
             # Decode the written file before deleting any source. This confirms
@@ -180,13 +229,19 @@ def _export_complete_figures(page: pymupdf.Page, parsed: Any, assets_dir: Path) 
                 for target in targets:
                     target.unlink(missing_ok=True)
             except OSError:
-                logger.exception("冗余分片清理失败 | page=%s | image=%s", parsed.page_num, asset.image_path)
+                logger.exception(
+                    "冗余分片清理失败 | page=%s | image=%s", parsed.page_num, asset.image_path
+                )
             if not (assets_dir.parent / asset.image_path).is_file():
                 parsed.image_assets.remove(asset)
             else:
                 asset.display_in_markdown = False
-        logger.info("图片分片已恢复完整图 | page=%s | pieces=%s | image=%s",
-                    parsed.page_num, len(group), merged.image_path)
+        logger.info(
+            "图片分片已恢复完整图 | page=%s | pieces=%s | image=%s",
+            parsed.page_num,
+            len(group),
+            merged.image_path,
+        )
 
 
 def _export_vector_figures(page: pymupdf.Page, parsed: Any, assets_dir: Path, dpi: int) -> None:
@@ -196,7 +251,11 @@ def _export_vector_figures(page: pymupdf.Page, parsed: Any, assets_dir: Path, dp
     raster stream to extract. Ignore prose references and isolated table rules.
     """
     captions = [b for b in parsed.blocks if _FIGURE_CAPTION.match(b.text.strip())]
-    unmatched = [b for b in captions if not any(a.caption_block_index == b.block_index for a in parsed.image_assets)]
+    unmatched = [
+        b
+        for b in captions
+        if not any(a.caption_block_index == b.block_index for a in parsed.image_assets)
+    ]
     if not unmatched:
         return
     drawings = [pymupdf.Rect(d["rect"]) for d in page.get_drawings()]
@@ -207,13 +266,22 @@ def _export_vector_figures(page: pymupdf.Page, parsed: Any, assets_dir: Path, dp
             x0, x1 = parsed.width / 2, parsed.width
         else:
             x0, x1 = 0, parsed.width
-        candidates = [r for r in drawings
-                      if r.x0 >= x0 - 4 and r.x1 <= x1 + 4
-                      and caption.y0 - parsed.height * .7 <= r.y0 <= r.y1 <= caption.y0 + 1
-                      and (r.height > 1 or r.width < (x1 - x0) * .75)]
-        seeds = [r for r in candidates if 0 <= caption.y0 - r.y1 <= 40
-                 and _horizontal_overlap(r, _rect(caption)) >= .25
-                 and r.width >= 20 and r.height >= 10]
+        candidates = [
+            r
+            for r in drawings
+            if r.x0 >= x0 - 4
+            and r.x1 <= x1 + 4
+            and caption.y0 - parsed.height * 0.7 <= r.y0 <= r.y1 <= caption.y0 + 1
+            and (r.height > 1 or r.width < (x1 - x0) * 0.75)
+        ]
+        seeds = [
+            r
+            for r in candidates
+            if 0 <= caption.y0 - r.y1 <= 40
+            and _horizontal_overlap(r, _rect(caption)) >= 0.25
+            and r.width >= 20
+            and r.height >= 10
+        ]
         if not seeds:
             continue
         bounds = pymupdf.Rect(max(seeds, key=lambda r: r.y1))
@@ -222,8 +290,13 @@ def _export_vector_figures(page: pymupdf.Page, parsed: Any, assets_dir: Path, dp
         while remaining:
             grown = False
             for rect in remaining[:]:
-                padded = pymupdf.Rect(bounds.x0 - 16, bounds.y0 - 16, bounds.x1 + 16, bounds.y1 + 16)
-                if not (padded & pymupdf.Rect(rect.x0 - .5, rect.y0 - .5, rect.x1 + .5, rect.y1 + .5)).is_empty:
+                padded = pymupdf.Rect(
+                    bounds.x0 - 16, bounds.y0 - 16, bounds.x1 + 16, bounds.y1 + 16
+                )
+                if not (
+                    padded
+                    & pymupdf.Rect(rect.x0 - 0.5, rect.y0 - 0.5, rect.x1 + 0.5, rect.y1 + 0.5)
+                ).is_empty:
                     bounds |= rect
                     group.append(rect)
                     remaining.remove(rect)
@@ -232,13 +305,24 @@ def _export_vector_figures(page: pymupdf.Page, parsed: Any, assets_dir: Path, dp
                 break
         if len(group) < 3 and bounds.width * bounds.height < 4000:
             continue
-        bounds = pymupdf.Rect(max(x0, bounds.x0 - 16), max(0, bounds.y0 - 16),
-                              min(x1, bounds.x1 + 16), min(caption.y0 - 2, bounds.y1 + 16))
+        bounds = pymupdf.Rect(
+            max(x0, bounds.x0 - 16),
+            max(0, bounds.y0 - 16),
+            min(x1, bounds.x1 + 16),
+            min(caption.y0 - 2, bounds.y1 + 16),
+        )
         index = len(parsed.image_assets) + 1
         name = f"page_{parsed.page_num:03d}_img_{index:02d}.png"
-        asset = ImageAsset(parsed.page_num, index, tuple(bounds), f"assets/{name}",
-                           caption=caption.text.strip(), caption_block_index=caption.block_index,
-                           kind="figure", extraction_method="rendered_vector_figure")
+        asset = ImageAsset(
+            parsed.page_num,
+            index,
+            tuple(bounds),
+            f"assets/{name}",
+            caption=caption.text.strip(),
+            caption_block_index=caption.block_index,
+            kind="figure",
+            extraction_method="rendered_vector_figure",
+        )
         parsed.image_assets.append(asset)
         caption.role = "caption"
         try:
@@ -250,7 +334,9 @@ def _export_vector_figures(page: pymupdf.Page, parsed: Any, assets_dir: Path, dp
             logger.exception("矢量图导出失败 | page=%s", parsed.page_num)
 
 
-def export_document_assets(document: Any, output_markdown: str | Path, *, scan_dpi: int = 220) -> None:
+def export_document_assets(
+    document: Any, output_markdown: str | Path, *, scan_dpi: int = 220
+) -> None:
     """Extract all displayed raster occurrences and preserve complete scan pages.
 
     PNGs retain original pixel dimensions and composed alpha masks. Duplicate
@@ -271,9 +357,15 @@ def export_document_assets(document: Any, output_markdown: str | Path, *, scan_d
             for index, info in enumerate(infos, start=1):
                 bbox = tuple(float(v) for v in info["bbox"])
                 name = f"page_{parsed.page_num:03d}_img_{index:02d}"
-                asset = ImageAsset(parsed.page_num, index, bbox, f"assets/{name}.png",
-                                   kind="scan_source" if is_scan else "image",
-                                   xref=info.get("xref", 0), transform=tuple(info["transform"]))
+                asset = ImageAsset(
+                    parsed.page_num,
+                    index,
+                    bbox,
+                    f"assets/{name}.png",
+                    kind="scan_source" if is_scan else "image",
+                    xref=info.get("xref", 0),
+                    transform=tuple(info["transform"]),
+                )
                 parsed.image_assets.append(asset)
                 try:
                     if asset.xref:
@@ -282,7 +374,11 @@ def export_document_assets(document: Any, output_markdown: str | Path, *, scan_d
                             raise ValueError(f"Cannot extract xref {asset.xref}")
                     else:
                         if inline_images is None:
-                            inline_images = {b["number"]: b for b in page.get_text("dict")["blocks"] if b["type"] == 1}
+                            inline_images = {
+                                b["number"]: b
+                                for b in page.get_text("dict")["blocks"]
+                                if b["type"] == 1
+                            }
                         raw = inline_images[info["number"]]
                     pixmap = pymupdf.Pixmap(raw["image"])
                     if asset.xref and masks.get(asset.xref):
@@ -300,7 +396,12 @@ def export_document_assets(document: Any, output_markdown: str | Path, *, scan_d
                             raise ValueError("原始副本清理路径超出 assets 目录")
                         source_copy.unlink()
                 except Exception as exc:
-                    logger.warning("原始图片提取失败，使用区域截图 | page=%s | image=%s | %s", parsed.page_num, index, exc)
+                    logger.warning(
+                        "原始图片提取失败，使用区域截图 | page=%s | image=%s | %s",
+                        parsed.page_num,
+                        index,
+                        exc,
+                    )
                     asset.extraction_method = "rendered_crop"
                     try:
                         clip = pymupdf.Rect(bbox) * page.rotation_matrix
@@ -309,11 +410,19 @@ def export_document_assets(document: Any, output_markdown: str | Path, *, scan_d
                         asset.width, asset.height = pixmap.width, pixmap.height
                     except Exception as fallback_exc:
                         asset.error = str(fallback_exc)
-                        logger.exception("图片导出失败 | page=%s | image=%s", parsed.page_num, index)
+                        logger.exception(
+                            "图片导出失败 | page=%s | image=%s", parsed.page_num, index
+                        )
             if is_scan:
                 name = f"page_{parsed.page_num:03d}_scan.png"
-                scan = ImageAsset(parsed.page_num, 0, tuple(page.rect * page.derotation_matrix), f"assets/{name}",
-                                  kind="scan", extraction_method="rendered_page")
+                scan = ImageAsset(
+                    parsed.page_num,
+                    0,
+                    tuple(page.rect * page.derotation_matrix),
+                    f"assets/{name}",
+                    kind="scan",
+                    extraction_method="rendered_page",
+                )
                 parsed.image_assets.append(scan)
                 try:
                     pixmap = page.get_pixmap(dpi=scan_dpi, alpha=False)
@@ -326,5 +435,9 @@ def export_document_assets(document: Any, output_markdown: str | Path, *, scan_d
                 _associate_captions(parsed.image_assets, parsed.blocks)
                 _export_vector_figures(page, parsed, assets_dir, scan_dpi)
                 _export_complete_figures(page, parsed, assets_dir)
-    logger.info("图片资产已导出 | file=%s | count=%s | path=%s", document.file_name,
-                sum(len(p.image_assets) for p in document.pages), assets_dir)
+    logger.info(
+        "图片资产已导出 | file=%s | count=%s | path=%s",
+        document.file_name,
+        sum(len(p.image_assets) for p in document.pages),
+        assets_dir,
+    )

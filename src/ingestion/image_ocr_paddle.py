@@ -2,6 +2,7 @@ from __future__ import annotations
 
 
 import logging
+import math
 import re
 from dataclasses import dataclass
 import gc
@@ -13,6 +14,7 @@ from time import perf_counter
 from typing import Any
 
 import pymupdf
+
 
 @dataclass
 class OCRConfig:
@@ -40,9 +42,7 @@ def pixmap_to_pil(pixmap: pymupdf.Pixmap):
     try:
         from PIL import Image
     except ImportError as exc:
-        raise OCRUnavailableError(
-            "缺少 Pillow。请执行: python -m pip install pillow"
-        ) from exc
+        raise OCRUnavailableError("缺少 Pillow。请执行: python -m pip install pillow") from exc
 
     # Work directly with pixels rather than PNG encoding and decoding.
     if pixmap.colorspace is None:
@@ -76,27 +76,16 @@ def normalize_ocr_text(text: str) -> str:
     text = re.sub(r"[ \t\u00A0]+", " ", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
 
-    lines = [
-        line.strip()
-        for line in text.splitlines()
-    ]
+    lines = [line.strip() for line in text.splitlines()]
 
-    return "\n".join(
-        line
-        for line in lines
-        if line
-    ).strip()
+    return "\n".join(line for line in lines if line).strip()
 
 
 def printable_ratio(text: str) -> float:
     """Return ratio of printable characters in OCR text."""
     if not text:
         return 0.0
-    printable = sum(
-        1
-        for char in text
-        if char.isprintable() or char in "\n\t"
-    )
+    printable = sum(1 for char in text if char.isprintable() or char in "\n\t")
     return printable / max(len(text), 1)
 
 
@@ -115,7 +104,10 @@ def is_ocr_result_acceptable(
     if len(text) < min_chars:
         return False
 
-    if result.mean_confidence < min_confidence:
+    if (
+        not math.isfinite(result.mean_confidence)
+        or not min_confidence <= result.mean_confidence <= 100
+    ):
         return False
 
     return printable_ratio(text) >= min_printable_ratio
@@ -140,9 +132,7 @@ def _install_local_only_stubs() -> list[str]:
             inserted.append(name)
 
     def offline_download(*args, **kwargs):
-        raise RuntimeError(
-            "PaddleOCR 当前为 local_only=True，本地模型缺失时不允许在线下载。"
-        )
+        raise RuntimeError("PaddleOCR 当前为 local_only=True，本地模型缺失时不允许在线下载。")
 
     hf = types.ModuleType("huggingface_hub")
     hf.__path__ = []
@@ -271,8 +261,7 @@ class PaddleOCREngine:
             missing = [str(path) for path in (det_dir, rec_dir) if not path.is_dir()]
             if missing:
                 raise OCRUnavailableError(
-                    "PaddleOCR local_only 模式缺少本地模型目录: "
-                    + "; ".join(missing)
+                    "PaddleOCR local_only 模式缺少本地模型目录: " + "; ".join(missing)
                 )
 
         import_started = perf_counter()
@@ -357,8 +346,12 @@ class PaddleOCREngine:
             det_dir if local_only else detection_model,
             rec_dir if local_only else recognition_model,
         )
-        logger.info("OCR 显存限制 | det_max_side=%s | input_max_side=%s | rec_batch=%s",
-                    detection_limit_side_len, max_input_side, recognition_batch_size)
+        logger.info(
+            "OCR 显存限制 | det_max_side=%s | input_max_side=%s | rec_batch=%s",
+            detection_limit_side_len,
+            max_input_side,
+            recognition_batch_size,
+        )
 
     @staticmethod
     def _normalize_language(language: str) -> str:
@@ -398,13 +391,9 @@ class PaddleOCREngine:
         image_input: Any,
     ) -> tuple[str, float]:
         try:
-            result = self.model.predict(
-                image_input
-            )
+            result = self.model.predict(image_input)
         except Exception as exc:
-            raise RuntimeError(
-                f"PaddleOCR predict 失败: {exc}"
-            ) from exc
+            raise RuntimeError(f"PaddleOCR predict 失败: {exc}") from exc
 
         return self._normalize_v3_results(result)
 
@@ -449,45 +438,29 @@ class PaddleOCREngine:
                     continue
 
                 try:
-                    score = float(
-                        scores[index]
-                    )
+                    score = float(scores[index])
                 except Exception:
                     score = 0.0
 
-                score_percent = (
-                    score * 100.0
-                    if score <= 1.0
-                    else score
-                )
+                score_percent = score * 100.0 if score <= 1.0 else score
 
                 if (
-                    score_percent
-                    < self.config.min_confidence
+                    not math.isfinite(score_percent)
+                    or not self.config.min_confidence <= score_percent <= 100
                 ):
                     continue
 
                 lines.append(text)
-                confidences.append(
-                    score_percent
-                )
+                confidences.append(score_percent)
 
-        text = normalize_ocr_text(
-            "\n".join(lines)
-        )
+        text = normalize_ocr_text("\n".join(lines))
 
-        confidence = (
-            sum(confidences)
-            / len(confidences)
-            if confidences
-            else 0.0
-        )
+        confidence = sum(confidences) / len(confidences) if confidences else 0.0
 
         return (
             text,
             round(confidence, 2),
         )
-
 
     def _ocr_pil(
         self,
@@ -499,7 +472,11 @@ class PaddleOCREngine:
         if max(image.size) > self.max_input_side:
             scale = self.max_input_side / max(image.size)
             from PIL import Image
-            image = image.resize((max(1, round(image.width * scale)), max(1, round(image.height * scale))), Image.Resampling.LANCZOS)
+
+            image = image.resize(
+                (max(1, round(image.width * scale)), max(1, round(image.height * scale))),
+                Image.Resampling.LANCZOS,
+            )
         # Paddle's file reader produces BGR pixels. Pass identical pixels
         # directly, avoiding temporary PNG encoding, disk IO and decoding.
         image_input = np.ascontiguousarray(np.asarray(image.convert("RGB"))[:, :, ::-1])
@@ -508,10 +485,16 @@ class PaddleOCREngine:
     @staticmethod
     def _is_gpu_oom(exc: Exception) -> bool:
         message = str(exc).lower()
-        return any(token in message for token in (
-            "out of memory", "resourceexhaustederror", "cuda_error_out_of_memory",
-            "cuda out of memory", "cannot allocate",
-        ))
+        return any(
+            token in message
+            for token in (
+                "out of memory",
+                "resourceexhaustederror",
+                "cuda_error_out_of_memory",
+                "cuda out of memory",
+                "cannot allocate",
+            )
+        )
 
     @staticmethod
     def _clear_cuda_cache() -> None:
@@ -545,11 +528,16 @@ class PaddleOCREngine:
         retry_limit = max(32, min(736, self.detection_limit_side_len, longest - 1))
         scale = retry_limit / longest
         rgb = Image.fromarray(image_input[:, :, ::-1])
-        rgb = rgb.resize((max(1, round(rgb.width * scale)), max(1, round(rgb.height * scale))), Image.Resampling.LANCZOS)
+        rgb = rgb.resize(
+            (max(1, round(rgb.width * scale)), max(1, round(rgb.height * scale))),
+            Image.Resampling.LANCZOS,
+        )
         reduced = np.ascontiguousarray(np.asarray(rgb)[:, :, ::-1])
         try:
             # Ensure the detector cannot upscale the retry input.
-            result = self.model.predict(reduced, text_det_limit_side_len=retry_limit, text_det_limit_type="max")
+            result = self.model.predict(
+                reduced, text_det_limit_side_len=retry_limit, text_det_limit_type="max"
+            )
             return self._normalize_v3_results(result)
         except Exception as exc:
             if not self._is_gpu_oom(exc):
@@ -570,9 +558,11 @@ class PaddleOCREngine:
         """Release native predictors on their owning worker before batch exit."""
         if self._closed:
             return
+
         def release():
             self.model = None
             self._clear_cuda_cache()
+
         try:
             self._executor.submit(release).result()
         finally:
@@ -600,9 +590,7 @@ class PaddleOCREngine:
             dpi=self.config.dpi,
         )
 
-        text, confidence = (
-            self._ocr_pil(image)
-        )
+        text, confidence = self._ocr_pil(image)
 
         if not text:
             return None
@@ -622,4 +610,3 @@ class PaddleOCREngine:
             mean_confidence=confidence,
             dpi=self.config.dpi,
         )
-
