@@ -1,31 +1,32 @@
-"""Initialize or inspect the Maritime-RAG PostgreSQL schema.
+"""Initialize/check the fresh V2-Lite PostgreSQL knowledge base.
 
-python src/run.py database          Apply all pending SQL migrations (default).
-python src/run.py database --init   Same as above; explicit initialization.
-python src/run.py database --check  Inspect existing schema without changes.
+python src/run.py database --init    # Create 8 tables, once per new database.
+python src/run.py database --check   # Read-only schema verification.
 
-Migration files under sql/ are immutable and named ``NNN_description.sql``.
-Never edit an already-applied migration; add a new numbered migration instead.
+No V1 migration or schema migration history is supported here.
 """
 
 from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass, field
-import hashlib
 import logging
 import os
 from pathlib import Path
 import sys
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from runtime import PROJECT_ROOT
-from settings import read_env
 from typing import Any
 
-MIGRATION_DIR = PROJECT_ROOT / "sql"
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from src.core.paths import PROJECT_ROOT
+from src.core.settings import read_env
+
+SCHEMA = "maritime_rag_v2_lite"
+SCHEMA_SQL = PROJECT_ROOT / "sql" / "v2_lite" / "schema.sql"
 BUSINESS_TABLES = (
     "documents",
+    "document_versions",
+    "document_aliases",
     "document_assets",
     "chunks",
     "embedding_models",
@@ -46,190 +47,123 @@ class DatabaseConfig:
 
     @classmethod
     def load(cls, env_file: str | Path | None = None) -> "DatabaseConfig":
-        settings = read_env(Path(env_file) if env_file is not None else PROJECT_ROOT / ".env")
-        for name in ("DB_HOST", "DB_PORT", "DB_NAME", "DB_USER", "DB_PASSWORD"):
-            if name in os.environ:
-                settings[name] = os.environ[name]
-        missing = [name for name in ("DB_HOST", "DB_NAME", "DB_USER") if not settings.get(name)]
+        config = read_env(Path(env_file) if env_file is not None else PROJECT_ROOT / ".env")
+        for key in ("DB_HOST", "DB_PORT", "DB_NAME", "DB_USER", "DB_PASSWORD"):
+            if key in os.environ:
+                config[key] = os.environ[key]
+        missing = [key for key in ("DB_HOST", "DB_NAME", "DB_USER") if not config.get(key)]
         if missing:
             raise ValueError("数据库配置缺少：" + ", ".join(missing))
         try:
-            port = int(settings.get("DB_PORT", "5432"))
+            port = int(config.get("DB_PORT", "5432"))
         except ValueError as exc:
-            raise ValueError("DB_PORT 必须为整数") from exc
+            raise ValueError("DB_PORT 必须是整数") from exc
         if not 1 <= port <= 65535:
             raise ValueError("DB_PORT 超出有效范围")
         return cls(
-            settings["DB_HOST"],
-            port,
-            settings["DB_NAME"],
-            settings["DB_USER"],
-            settings.get("DB_PASSWORD", ""),
+            config["DB_HOST"], port, config["DB_NAME"], config["DB_USER"],
+            config.get("DB_PASSWORD", ""),
         )
 
     def connect(self):
         try:
             import psycopg
         except ImportError as exc:
-            raise RuntimeError("缺少 psycopg：请运行 pip install -r requirements.txt") from exc
+            raise RuntimeError("缺少 psycopg：请先安装 requirements.txt") from exc
         return psycopg.connect(
-            host=self.host,
-            port=self.port,
-            dbname=self.dbname,
-            user=self.user,
-            password=self.password,
-            connect_timeout=self.connect_timeout,
-            application_name="maritime-rag",
+            host=self.host, port=self.port, dbname=self.dbname,
+            user=self.user, password=self.password,
+            connect_timeout=self.connect_timeout, application_name="maritime-rag",
         )
 
 
-def _migration_files() -> list[tuple[int, Path]]:
-    files: list[tuple[int, Path]] = []
-    for path in sorted(MIGRATION_DIR.glob("[0-9][0-9][0-9]_*.sql")):
-        try:
-            version = int(path.name.split("_", 1)[0])
-        except ValueError as exc:
-            raise RuntimeError(f"迁移文件名无效：{path.name}") from exc
-        files.append((version, path))
-    versions = [version for version, _ in files]
-    if not files or len(set(versions)) != len(versions):
-        raise RuntimeError("sql/ 中没有有效迁移文件或迁移版本重复")
-    return files
-
-
-def initialize_database(config: DatabaseConfig | None = None) -> dict[str, Any]:
-    """Apply every pending immutable migration in ascending version order."""
-    from psycopg import sql
-
-    config = config or DatabaseConfig.load()
-    migrations = _migration_files()
-    with config.connect() as connection:
-        with connection.cursor() as cursor:
-            cursor.execute("SELECT pg_advisory_xact_lock(%s)", (7181945601,))
-            cursor.execute("CREATE EXTENSION IF NOT EXISTS vector")
-            cursor.execute(
-                "SELECT n.nspname FROM pg_extension e "
-                "JOIN pg_namespace n ON n.oid=e.extnamespace WHERE e.extname='vector'"
-            )
-            extension_schema = cursor.fetchone()[0]
-            cursor.execute("CREATE SCHEMA IF NOT EXISTS maritime_rag")
-            cursor.execute(
-                sql.SQL("SET LOCAL search_path TO maritime_rag, {}, pg_catalog").format(
-                    sql.Identifier(extension_schema)
-                )
-            )
-            cursor.execute("""CREATE TABLE IF NOT EXISTS maritime_rag.schema_migrations (
-                version integer PRIMARY KEY,
-                checksum text NOT NULL,
-                applied_at timestamptz NOT NULL DEFAULT now()
-            )""")
-            cursor.execute(
-                "SELECT version, checksum FROM maritime_rag.schema_migrations ORDER BY version"
-            )
-            applied = dict(cursor.fetchall())
-            known = {version for version, _ in migrations}
-            unknown = sorted(set(applied) - known)
-            if unknown:
-                raise RuntimeError("数据库含代码未知的迁移版本：" + ", ".join(map(str, unknown)))
-
-            for version, path in migrations:
-                source = path.read_text(encoding="utf-8")
-                checksum = hashlib.sha256(source.encode("utf-8")).hexdigest()
-                existing = applied.get(version)
-                if existing is not None:
-                    if existing != checksum:
-                        raise RuntimeError(
-                            f"已应用的迁移 {path.name} 被修改；请新增迁移版本，不要覆盖历史 SQL"
-                        )
-                    continue
-                cursor.execute(source, prepare=False)
-                cursor.execute(
-                    "INSERT INTO maritime_rag.schema_migrations(version,checksum) VALUES (%s,%s)",
-                    (version, checksum),
-                )
-                logger.info("已应用数据库迁移：%s", path.name)
-    return inspect_database(config)
-
-
 def inspect_database(config: DatabaseConfig | None = None) -> dict[str, Any]:
+    """Inspect tables, pgvector and two retrieval indexes without changing data."""
     config = config or DatabaseConfig.load()
     with config.connect() as connection:
         with connection.cursor() as cursor:
             cursor.execute("SET TRANSACTION READ ONLY")
             cursor.execute("SELECT extversion FROM pg_extension WHERE extname='vector'")
-            vector = cursor.fetchone()
-            cursor.execute(
-                "SELECT tablename FROM pg_tables WHERE schemaname='maritime_rag' ORDER BY tablename"
-            )
+            version = cursor.fetchone()
+            cursor.execute("SELECT tablename FROM pg_tables WHERE schemaname=%s ORDER BY tablename", (SCHEMA,))
             tables = [row[0] for row in cursor.fetchall()]
-            cursor.execute(
-                "SELECT indexname FROM pg_indexes "
-                "WHERE schemaname='maritime_rag' ORDER BY indexname"
-            )
+            cursor.execute("SELECT indexname FROM pg_indexes WHERE schemaname=%s ORDER BY indexname", (SCHEMA,))
             indexes = [row[0] for row in cursor.fetchall()]
             cursor.execute("""SELECT format_type(a.atttypid,a.atttypmod)
-                FROM pg_attribute a
-                JOIN pg_class c ON c.oid=a.attrelid
+                FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid
                 JOIN pg_namespace n ON n.oid=c.relnamespace
-                WHERE n.nspname='maritime_rag' AND c.relname='chunk_embeddings'
-                  AND a.attname='embedding' AND NOT a.attisdropped""")
-            dimension = cursor.fetchone()
+                WHERE n.nspname=%s AND c.relname='chunk_embeddings'
+                  AND a.attname='embedding' AND NOT a.attisdropped""", (SCHEMA,))
+            vector_type = cursor.fetchone()
             cursor.execute("""SELECT 1 FROM information_schema.columns
-                WHERE table_schema='maritime_rag' AND table_name='chunks'
-                  AND column_name='search_tsv' """)
-            lexical_column = cursor.fetchone() is not None
+                WHERE table_schema=%s AND table_name='chunks' AND column_name='search_tsv'""", (SCHEMA,))
+            has_lexical_column = cursor.fetchone() is not None
     missing = sorted(set(BUSINESS_TABLES) - set(tables))
-    lexical_ready = lexical_column and "chunks_search_tsv_gin_idx" in indexes
+    unexpected = sorted(set(tables) - set(BUSINESS_TABLES))
+    ready = (
+        not missing and not unexpected and version is not None
+        and vector_type is not None and vector_type[0] == "vector(1024)"
+        and has_lexical_column and "chunks_search_tsv_gin_idx" in indexes
+        and "chunk_embeddings_hnsw_idx" in indexes
+    )
     return {
-        "tables": tables,
-        "missing_tables": missing,
-        "indexes": indexes,
-        "vector_extension": vector[0] if vector else None,
-        "embedding_type": dimension[0] if dimension else None,
-        "lexical_ready": lexical_ready,
-        "ready": (
-            not missing
-            and dimension is not None
-            and dimension[0] == "vector(1024)"
-            and "chunk_embeddings_hnsw_idx" in indexes
-        ),
+        "tables": tables, "missing_tables": missing,
+        "unexpected_tables": unexpected, "indexes": indexes,
+        "vector_extension": version[0] if version else None,
+        "embedding_type": vector_type[0] if vector_type else None,
+        "lexical_ready": has_lexical_column and "chunks_search_tsv_gin_idx" in indexes,
+        "ready": ready,
     }
+
+
+def initialize_database(config: DatabaseConfig | None = None) -> dict[str, Any]:
+    """Initialize one fresh database; don't alter partially initialized schemas."""
+    config = config or DatabaseConfig.load()
+    if not SCHEMA_SQL.is_file():
+        raise FileNotFoundError(f"找不到建表 SQL：{SCHEMA_SQL}")
+    with config.connect() as connection:
+        with connection.cursor() as cursor:
+            # Protect against two initializers racing to create the same tables.
+            cursor.execute("SELECT pg_advisory_xact_lock(%s)", (7181945601,))
+            cursor.execute("SELECT tablename FROM pg_tables WHERE schemaname=%s", (SCHEMA,))
+            existing = {row[0] for row in cursor.fetchall()}
+            if existing:
+                if existing != set(BUSINESS_TABLES):
+                    raise RuntimeError("Schema 已存在旧表或部分表；请使用全新的空数据库，而不是混合初始化")
+            else:
+                cursor.execute("CREATE EXTENSION IF NOT EXISTS vector")
+                cursor.execute(SCHEMA_SQL.read_text(encoding="utf-8"), prepare=False)
+                logger.info("已建立 V2-Lite 的 8 张业务表（无迁移记录表）")
+    result = inspect_database(config)
+    if not result["ready"]:
+        raise RuntimeError("V2-Lite 数据库结构检查失败；请运行 database --check")
+    return result
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     action = parser.add_mutually_exclusive_group()
-    action.add_argument("--init", action="store_true", help="创建/升级 PostgreSQL 表与索引（默认）")
-    action.add_argument("--check", action="store_true", help="只检查现有表结构")
+    action.add_argument("--init", action="store_true", help="初始化空数据库（默认）")
+    action.add_argument("--check", action="store_true", help="仅检查，不创建任何内容")
     parser.add_argument("--env-file", type=Path, default=PROJECT_ROOT / ".env")
     args = parser.parse_args()
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s | %(message)s")
     try:
         config = DatabaseConfig.load(args.env_file)
         result = inspect_database(config) if args.check else initialize_database(config)
-        logger.info(
-            "业务表：%s", ", ".join(name for name in BUSINESS_TABLES if name in result["tables"])
-        )
-        logger.info(
-            "向量列：%s | pgvector=%s | lexical=%s | ready=%s",
-            result["embedding_type"],
-            result["vector_extension"],
-            result.get("lexical_ready"),
-            result["ready"],
-        )
+        logger.info("表：%s", ", ".join(result["tables"]) or "(空)")
+        logger.info("pgvector：%s | 向量列：%s | FTS：%s | ready：%s",
+                    result["vector_extension"], result["embedding_type"],
+                    result["lexical_ready"], result["ready"])
         if not result["ready"]:
-            logger.error(
-                "数据库结构不完整；缺少表：%s",
-                ", ".join(result["missing_tables"]) or "请检查向量列或索引",
-            )
-            raise SystemExit(1)
+            raise RuntimeError(f"缺失表：{result['missing_tables']}；意外表：{result['unexpected_tables']}")
     except Exception as exc:
-        # Never echo connection strings or passwords from driver errors.
+        # DB driver errors can contain connection strings; never print raw errors.
         logger.error("数据库操作失败：%s", type(exc).__name__)
         if isinstance(exc, (ValueError, RuntimeError)):
             logger.error("%s", exc)
         else:
-            logger.error("请检查 PostgreSQL 服务、连接配置、权限和 pgvector 扩展。")
+            logger.error("检查连接、权限、pgvector 和 sql/v2_lite/schema.sql")
         raise SystemExit(1) from exc
 
 

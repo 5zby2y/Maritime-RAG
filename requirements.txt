@@ -1,16 +1,17 @@
-# Maritime-RAG 基础依赖：数据库、问答、MCP 与网页工具。
-# 版本取自当前虚拟环境（python -m pip freeze），安装：
-#   python -m pip install -r requirements.txt
-# 需要向量化（BGE-M3）或 PDF 解析时，再安装 requirements-full.txt。
+# Database / retrieval / web chat / local MCP tools
+psycopg[binary]>=3.1,<4
+numpy>=1.26,<3
+pymupdf>=1.24
+filelock>=3.12
+requests>=2.31
+httpx>=0.27
+beautifulsoup4>=4.12
+jsonschema>=4.21
+huggingface_hub>=0.25
+transformers>=4.40
+mcp[cli]>=2,<3
+pillow>=10
 
-psycopg[binary]==3.3.6
-numpy==2.3.2
-filelock==3.19.1
-requests==2.32.5
-httpx==0.28.1
-beautifulsoup4==4.13.5
-jsonschema==4.25.1
-tqdm==4.67.1
-mcp==2.3.0
-PyMuPDF==1.28.2
-Pillow==12.3.0
+# HTTP API
+fastapi>=0.115,<1
+uvicorn>=0.30,<1

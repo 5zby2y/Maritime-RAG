@@ -16,8 +16,9 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from runtime import PROJECT_ROOT
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from src.core.paths import PROJECT_ROOT
 
 import argparse
 import hashlib
@@ -31,10 +32,10 @@ import numpy as np
 from psycopg import sql
 from psycopg.rows import dict_row
 
-from database import DatabaseConfig
-from embeddings import QueryEncoder
-from source_paths import resolve_source
-from retrieval_fusion import (
+from src.storage.database import DatabaseConfig
+from src.ingestion.embeddings import QueryEncoder
+from src.common.source_paths import resolve_source
+from src.rag.retrieval_fusion import (
     DEFAULT_RRF_K,
     RETRIEVAL_VERSION,
     prepare_lexical_query,
@@ -42,7 +43,7 @@ from retrieval_fusion import (
     match_query_documents,
     has_multiple_document_references,
 )
-from rag_retrieval import is_comparison_question
+from src.rag.rag_retrieval import is_comparison_question
 
 logger = logging.getLogger(__name__)
 CONTENT_TYPES = ("text", "table", "figure")
@@ -157,22 +158,24 @@ def _filter_parts(
     params = {"run_id": run["run_id"], "model_id": run["model_id"]}
     for column, name, value in (
         ("c.content_type", "content_type", content_type),
-        ("c.document_id", "document_id", document_id),
-        ("d.source_file", "source_file", source_file),
+        ("(v.version_id = %(document_id)s OR d.document_id::text = %(document_id)s)", "document_id", document_id),
+        ("v.source_file", "source_file", source_file),
     ):
         if value is not None:
-            conditions.append(f"{column} = %({name})s")
+            conditions.append(column if name == "document_id" else f"{column} = %({name})s")
             params[name] = value
     return conditions, params
 
 
-_RESULT_COLUMNS = """c.chunk_id, c.document_id, c.chunk_index, c.content_type,
+_RESULT_COLUMNS = """c.chunk_id, v.version_id AS document_id, v.version_id,
+    d.document_id::text AS logical_document_id, d.canonical_title,
+    v.version_label, v.publication_status, c.chunk_index, c.content_type,
     c.text, c.embedding_text, c.section, c.subsection, c.section_path,
     c.page_start, c.page_end, c.pages, c.image_paths, c.image_files,
     c.table_ids, c.table_headers, c.table_row_start, c.table_row_end,
     c.block_refs, c.metadata AS chunk_metadata, c.formula_group,
-    c.split_reason, d.title, d.author, d.source_file, d.source_pdf,
-    d.source_json, d.markdown_path"""
+    c.split_reason, v.title_snapshot AS title, v.author, v.source_file, v.source_pdf,
+    v.source_json, v.markdown_path"""
 
 
 def _nearest_dense(
@@ -194,9 +197,10 @@ def _nearest_dense(
     # Materializing the filtered corpus keeps exact mode exact even when the
     # global HNSW index exists and filters are applied.
     filtered = f"""SELECT e.chunk_id, e.embedding, e.vector_row
-        FROM maritime_rag.chunk_embeddings e
-        JOIN maritime_rag.chunks c ON c.chunk_id=e.chunk_id
-        JOIN maritime_rag.documents d ON d.document_id=c.document_id
+        FROM maritime_rag_v2_lite.chunk_embeddings e
+        JOIN maritime_rag_v2_lite.chunks c ON c.chunk_id=e.chunk_id
+        JOIN maritime_rag_v2_lite.document_versions v ON v.version_id=c.version_id
+        JOIN maritime_rag_v2_lite.documents d ON d.document_id=v.document_id
         WHERE {where}"""
     if mode == "exact":
         nearest = f"""WITH eligible AS MATERIALIZED ({filtered}),
@@ -207,9 +211,10 @@ def _nearest_dense(
         nearest = f"""WITH nearest AS MATERIALIZED (
             SELECT e.chunk_id, e.vector_row,
                 e.embedding <#> %(vector)s::vector AS distance
-            FROM maritime_rag.chunk_embeddings e
-            JOIN maritime_rag.chunks c ON c.chunk_id=e.chunk_id
-            JOIN maritime_rag.documents d ON d.document_id=c.document_id
+            FROM maritime_rag_v2_lite.chunk_embeddings e
+            JOIN maritime_rag_v2_lite.chunks c ON c.chunk_id=e.chunk_id
+            JOIN maritime_rag_v2_lite.document_versions v ON v.version_id=c.version_id
+        JOIN maritime_rag_v2_lite.documents d ON d.document_id=v.document_id
             WHERE {where}
             ORDER BY e.embedding <#> %(vector)s::vector LIMIT %(top_k)s)"""
     cursor.execute(
@@ -217,8 +222,9 @@ def _nearest_dense(
         + f"""
         SELECT {_RESULT_COLUMNS}, n.vector_row, -n.distance AS score
         FROM nearest n
-        JOIN maritime_rag.chunks c ON c.chunk_id=n.chunk_id
-        JOIN maritime_rag.documents d ON d.document_id=c.document_id
+        JOIN maritime_rag_v2_lite.chunks c ON c.chunk_id=n.chunk_id
+        JOIN maritime_rag_v2_lite.document_versions v ON v.version_id=c.version_id
+        JOIN maritime_rag_v2_lite.documents d ON d.document_id=v.document_id
         ORDER BY n.distance, c.chunk_id""",
         params,
     )
@@ -255,9 +261,10 @@ def _nearest_lexical(
         ), ranked AS MATERIALIZED (
             SELECT c.chunk_id, e.vector_row,
                 ts_rank_cd(c.search_tsv, q.tsq, 32) AS lexical_score
-            FROM maritime_rag.chunk_embeddings e
-            JOIN maritime_rag.chunks c ON c.chunk_id=e.chunk_id
-            JOIN maritime_rag.documents d ON d.document_id=c.document_id
+            FROM maritime_rag_v2_lite.chunk_embeddings e
+            JOIN maritime_rag_v2_lite.chunks c ON c.chunk_id=e.chunk_id
+            JOIN maritime_rag_v2_lite.document_versions v ON v.version_id=c.version_id
+        JOIN maritime_rag_v2_lite.documents d ON d.document_id=v.document_id
             CROSS JOIN q
             WHERE {where}
               AND numnode(q.tsq) > 0
@@ -267,8 +274,9 @@ def _nearest_lexical(
         )
         SELECT {_RESULT_COLUMNS}, r.vector_row, r.lexical_score
         FROM ranked r
-        JOIN maritime_rag.chunks c ON c.chunk_id=r.chunk_id
-        JOIN maritime_rag.documents d ON d.document_id=c.document_id
+        JOIN maritime_rag_v2_lite.chunks c ON c.chunk_id=r.chunk_id
+        JOIN maritime_rag_v2_lite.document_versions v ON v.version_id=c.version_id
+        JOIN maritime_rag_v2_lite.documents d ON d.document_id=v.document_id
         ORDER BY r.lexical_score DESC, c.chunk_id
     """,
         params,
@@ -347,19 +355,28 @@ class SearchEngine:
     def _documents(self, cursor, run: dict) -> list[dict]:
         if self._catalog_run != run["run_id"]:
             cursor.execute(
-                """SELECT d.document_id, d.source_file, d.title
-                FROM maritime_rag.documents d WHERE EXISTS (
-                    SELECT 1 FROM maritime_rag.chunks c
-                    JOIN maritime_rag.chunk_embeddings e USING(chunk_id)
-                    WHERE c.document_id=d.document_id AND e.run_id=%s)
-                ORDER BY d.document_id""",
+                """SELECT v.version_id AS document_id, v.version_id,
+                    d.document_id::text AS logical_document_id,
+                    v.source_file, v.title_snapshot AS title,
+                    d.canonical_title, v.version_label, v.publication_status,
+                    COALESCE((SELECT array_agg(a.alias ORDER BY a.alias)
+                      FROM maritime_rag_v2_lite.document_aliases a
+                      WHERE a.document_id=d.document_id
+                      AND a.review_status='approved'), ARRAY[]::text[]) AS aliases
+                FROM maritime_rag_v2_lite.document_versions v
+                JOIN maritime_rag_v2_lite.documents d ON d.document_id=v.document_id
+                WHERE EXISTS (
+                    SELECT 1 FROM maritime_rag_v2_lite.chunks c
+                    JOIN maritime_rag_v2_lite.chunk_embeddings e USING(chunk_id)
+                    WHERE c.version_id=v.version_id AND e.run_id=%s)
+                ORDER BY v.version_id""",
                 (run["run_id"],),
             )
             self._catalog = cursor.fetchall()
             for doc in self._catalog:
                 configured = self._document_names.get(doc["document_id"], {})
-                doc["aliases"] = configured.get("aliases", [])
-                doc["canonical_title"] = configured.get("title") or doc["title"]
+                doc["aliases"] = list(dict.fromkeys([*doc["aliases"], *configured.get("aliases", [])]))
+                # Database canonical title is authoritative; old JSON aliases remain usable.
             self._catalog_run = run["run_id"]
         return self._catalog
 
@@ -433,15 +450,15 @@ class SearchEngine:
                         "数据库缺少 pgvector，请先运行 python src/run.py database --init"
                     )
                 cursor.execute(
-                    sql.SQL("SET LOCAL search_path TO maritime_rag, {}, pg_catalog").format(
+                    sql.SQL("SET LOCAL search_path TO maritime_rag_v2_lite, {}, pg_catalog").format(
                         sql.Identifier(extension["name"])
                     )
                 )
                 cursor.execute("""SELECT r.run_id, r.model_id, r.expected_rows, r.manifest,
                     r.chunks_sha256, r.vectors_sha256, m.model_identity,
                     m.dimension, m.normalized, m.metric, m.embedding_version
-                    FROM maritime_rag.embedding_runs r
-                    JOIN maritime_rag.embedding_models m ON m.model_id=r.model_id
+                    FROM maritime_rag_v2_lite.embedding_runs r
+                    JOIN maritime_rag_v2_lite.embedding_models m ON m.model_id=r.model_id
                     WHERE r.is_current AND r.status='ready' AND r.completed_at IS NOT NULL""")
                 run = cursor.fetchone()
                 if run is None:
@@ -455,12 +472,33 @@ class SearchEngine:
                     # Comparisons must retain other sources; ambiguous names
                     # never silently select a single document/version.
                     if (
-                        len(matched_documents) == 1
+                        matched_documents
                         and not is_comparison_question(query)
                         and not has_multiple_document_references(query)
                     ):
-                        options["document_id"] = matched_documents[0]["document_id"]
-                        scope_reason = "explicit_document_name"
+                        logical_ids = {doc["logical_document_id"] for doc in matched_documents}
+                        if len(logical_ids) == 1:
+                            # Prefer an explicitly mentioned version label. Otherwise,
+                            # select a uniquely CURRENT version if declared; never
+                            # infer legal validity from file upload or publication date.
+                            versions = [d for d in catalog if d["logical_document_id"] in logical_ids]
+                            labels = [d for d in matched_documents
+                                      if d.get("version_label") and
+                                      str(d["version_label"]).casefold() in query.casefold()]
+                            if len(labels) == 1:
+                                options["document_id"] = labels[0]["version_id"]
+                                scope_reason = "explicit_version"
+                            elif len(versions) == 1:
+                                options["document_id"] = versions[0]["version_id"]
+                                scope_reason = "explicit_document_name"
+                            else:
+                                current = [d for d in versions if d["publication_status"] == "current"]
+                                if len(current) == 1:
+                                    options["document_id"] = current[0]["version_id"]
+                                    scope_reason = "verified_current_version"
+                                else:
+                                    options["document_id"] = next(iter(logical_ids))
+                                    scope_reason = "all_versions_status_uncertain"
                 lexical_query = (
                     prepare_lexical_query(
                         query,
@@ -471,7 +509,7 @@ class SearchEngine:
                     else None
                 )
                 cursor.execute("""SELECT 1 FROM information_schema.columns
-                    WHERE table_schema='maritime_rag' AND table_name='chunks'
+                    WHERE table_schema='maritime_rag_v2_lite' AND table_name='chunks'
                       AND column_name='search_tsv' """)
                 lexical_ready = cursor.fetchone() is not None
 

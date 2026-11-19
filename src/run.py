@@ -3,19 +3,23 @@
 import argparse
 import importlib
 import sys
-import runtime  # noqa: F401 - bootstrap imports before loading a command
+from pathlib import Path
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 COMMANDS = {
-    "parse": ("pdf_parser", "解析PDF为Markdown及来源JSON"),
-    "chunk": ("document_chunker", "结构化切块"),
-    "embed": ("embeddings", "向量化并发布完整批次"),
-    "import": ("import_vectors", "导入已发布的向量批次"),
-    "database": ("database", "初始化或检查数据库"),
-    "search": ("search", "返回检索证据"),
-    "ask": ("mcp_agent", "统一知识库、联网与工具问答"),
-    "ask-local": ("answer_generator", "仅知识库与模型知识问答"),
-    "chat": ("chat_server", "启动本地聊天界面"),
-    "web-import": ("web_import", "保存网页并准备知识库入库"),
+    "parse": ("src.ingestion.pdf_parser", "解析PDF为Markdown及来源JSON"),
+    "chunk": ("src.ingestion.document_chunker", "结构化切块"),
+    "embed": ("src.ingestion.embeddings", "向量化并发布完整批次"),
+    "import": ("src.storage.import_vectors", "导入已发布的向量批次"),
+    "database": ("src.storage.database", "初始化或检查 V2-Lite 数据库"),
+    "catalog-sync": ("src.storage.catalog_sync", "更新文档版本、别名与状态（--execute）"),
+    "search": ("src.rag.search", "返回检索证据"),
+    "ask": ("src.cli.ask", "统一知识库、联网与工具问答"),
+    "ask-local": ("src.rag.answer_generator", "仅知识库与模型知识问答"),
+    "serve": ("src.api.app", "启动 FastAPI 后端服务"),
+    "chat": ("src.api.app", "启动 FastAPI 后端（serve 的兼容入口）"),
 }
 ALIASES = {"agent": "ask"}
 

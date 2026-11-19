@@ -1,65 +1,19 @@
-"""Multi-turn knowledge and MCP tool assistant. python src/run.py ask"""
+"""Route questions and collect evidence through MCP tools; no persistence or HTTP."""
 
-import sys
-from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from runtime import PROJECT_ROOT
-
-import argparse
 import asyncio
 import json
 import re
 from datetime import datetime, timezone
-from mcp_client import MCPTools, error_message
-from deepseek_client import DeepSeekClient, DeepSeekConfig, SYSTEM_PROMPT
-from evidence import general_answer_text, render_answer, validate_answer
+from urllib.parse import urlsplit
+from src.core.errors import error_message
+from src.rag.answer_writer import AnswerWriter
+from src.rag.evidence import render_answer
+from src.rag.answer_policy import route_question, assess_evidence
 
 
-QUOTE_CHOICE_LEN = 120
-QUOTE_CHOICES_PER_SOURCE = 100
-QUOTE_CHOICES_TOTAL = 300
-
-
-def quote_choices(evidence):
-    """Give repairs short verbatim spans; no rewriting or punctuation normalization.
-
-    Every choice is echoed back to the model, so the payload is capped: long
-    evidence gets a per-source quota instead of the full limit for each source.
-    """
-    per_source = max(1, min(QUOTE_CHOICES_PER_SOURCE, QUOTE_CHOICES_TOTAL // max(1, len(evidence))))
-    choices = []
-    for source in evidence:
-        spans = [s.strip() for s in re.split(r"(?<=[。；;\n])", source["text"]) if s.strip()]
-        choices.append(
-            {
-                "source": source["id"],
-                "quotes": [
-                    span[start : start + QUOTE_CHOICE_LEN]
-                    for span in spans
-                    for start in range(0, len(span), QUOTE_CHOICE_LEN)
-                ][:per_source],
-            }
-        )
-    return choices
-
-
-def restore_selected_quotes(data, choices):
-    lookup = {item["source"]: item["quotes"] for item in choices}
-    if not isinstance(data, dict):
-        return data
-    for claim in data.get("claims", []) if isinstance(data.get("claims"), list) else []:
-        if not isinstance(claim, dict) or not isinstance(claim.get("support"), list):
-            continue
-        for support in claim["support"]:
-            if not isinstance(support, dict):
-                continue
-            index = support.get("quote_index")
-            source = support.get("source")
-            quotes = lookup.get(source, []) if isinstance(source, str) else []
-            if type(index) is int and 0 <= index < len(quotes):
-                support["quote"] = quotes[index]
-    return data
+DEEP_SEARCH_MAX_ROUNDS = 3
+DEEP_SEARCH_PAGES_PER_ROUND = 2
+QUICK_SEARCH_PAGE_LIMIT = 3
 
 
 PLAN_PROMPT = """你是海事问答工具调度器。根据问题和对话选择提供的工具，输出JSON：
@@ -73,8 +27,43 @@ PLAN_PROMPT = """你是海事问答工具调度器。根据问题和对话选择
 
 
 def tool_sources(output, name):
+    # Several MCP providers return a structured `results` list instead of
+    # {sources:[...]}. Preserve URLs and distinguish previews from full pages.
+    if name.startswith("exa__") and isinstance(output, dict):
+        records = output.get("results")
+        if isinstance(records, list):
+            extracted = []
+            for row in records:
+                if not isinstance(row, dict):
+                    continue
+                body = row.get("text") or row.get("content") or row.get("summary") or ""
+                if isinstance(body, list):
+                    body = "\n".join(str(part) for part in body)
+                if not isinstance(body, str) or not body.strip():
+                    continue
+                source = {
+                    "text": body,
+                    "title": row.get("title") or name,
+                    "url": row.get("url") or row.get("id"),
+                    "source_type": "search_snippet" if "search" in name else "webpage",
+                }
+                if row.get("publishedDate"):
+                    source["published_at"] = row["publishedDate"]
+                extracted.append(source)
+            if extracted:
+                return extracted
     if isinstance(output, dict) and isinstance(output.get("sources"), list):
-        return output["sources"]
+        result = []
+        for source in output["sources"]:
+            if not isinstance(source, dict):
+                continue
+            normalized = dict(source)
+            if name.startswith("exa__"):
+                normalized.setdefault(
+                    "source_type", "search_snippet" if "search" in name else "webpage"
+                )
+            result.append(normalized)
+        return result
     text = output.get("text", "") if isinstance(output, dict) else ""
     if name.startswith("exa__") and isinstance(text, str):
         sources = []
@@ -96,291 +85,425 @@ def tool_sources(output, name):
         {
             "text": json.dumps(output, ensure_ascii=False)[:12000],
             "title": name,
-            "source_type": "tool_result",
+            "source_type": "search_snippet" if name.startswith("exa__") and "search" in name else "tool_result",
         }
     ]
 
 
 class MCPAgent:
-    def __init__(self, tools, client, *, store=None, session_id=None, on_event=None):
+    """Policy-directed Hybrid agent. Online chat and `ask` share this path.
+
+    Routing and semantic evidence assessment are separate from retrieval rank.
+    The text quote validation remains the final syntax-level citation guard.
+    """
+
+    def __init__(self, tools, client, *, history=None, on_event=None, web_search=True):
         self.tools, self.client = tools, client
-        self.store, self.session_id, self.on_event = store, session_id, on_event
-        self.history = store.history(session_id) if store and session_id else []
+        self.on_event = on_event
+        self.history = list(history or [])
+        self.web_search = web_search
+        self.writer = AnswerWriter(client, history=self.history, on_event=self.event)
 
     def event(self, stage, **data):
         if self.on_event:
             self.on_event({"stage": stage, **data})
 
-    def clear_history(self):
-        self.history.clear()
-        if self.store and self.session_id:
-            self.store.clear(self.session_id)
-
     async def answer(self, question):
-        result = await self._answer(question)
-        if result["status"] != "invalid":
-            self.history.extend(
-                [
-                    {"role": "user", "content": question[:2000]},
-                    {"role": "assistant", "content": result["answer"][:4000]},
-                ]
-            )
-            self.history = self.history[-12:]
-        if self.store and self.session_id:
-            self.store.append(self.session_id, question, result)
-        self.event("complete")
-        return result
+        return await self._answer(question)
 
-    async def _answer(self, question, *, supplemental=None):
-        if not question.strip():
-            raise ValueError("问题不能为空")
-        observations, evidence, called = [], [], set()
-        if supplemental:
-            observations = supplemental["observations"]
-            evidence = supplemental["evidence"]
-            called = supplemental["called"]
-        self.event("planning")
-        for _ in range(max(0, 8 - len(called))):
-            plan = (
-                await asyncio.to_thread(
-                    self.client.complete_json,
-                    PLAN_PROMPT,
-                    {
-                        "question": question,
-                        "history": self.history,
-                        "tools": self.tools.catalog(),
-                        "observations": observations,
-                        "current_time": datetime.now(timezone.utc).isoformat(),
-                    },
-                )
-            )["data"]
-            if plan.get("action") == "finish":
-                break
-            name, arguments = plan.get("tool"), plan.get("arguments")
-            if (
-                plan.get("action") != "call"
-                or not isinstance(name, str)
-                or not isinstance(arguments, dict)
-            ):
-                raise ValueError("模型返回无效工具计划")
-            key = json.dumps([name, arguments], sort_keys=True, ensure_ascii=False)
-            if key in called:
-                observations.append({"tool": name, "error": "相同调用已执行，请选择其他工具或结束"})
+    async def _catalog(self, suffixes):
+        if not self.web_search:
+            suffixes = tuple(s for s in suffixes if not self._is_web_tool(s))
+            if not suffixes:
+                return []
+        await self.tools.ensure_tools(suffixes, on_event=self.on_event)
+        return [item for item in self.tools.catalog()
+                if self.web_search or not self._is_web_tool(item["name"])]
+
+    @staticmethod
+    def _is_web_tool(name):
+        return name.endswith(("__web_search_exa", "__web_fetch_exa", "__read_webpage"))
+
+    @staticmethod
+    def _find_tool(catalog, suffix):
+        return next((row["name"] for row in catalog if row["name"].endswith(suffix)), None)
+
+    @staticmethod
+    def _web_tools(catalog):
+        return [row for row in catalog if row["name"].endswith(
+            ("__web_search_exa", "__web_fetch_exa", "__read_webpage")
+        )]
+
+    @staticmethod
+    def _web_suffixes(question):
+        if re.search(r"https?://", question, re.I):
+            return ("__read_webpage",)
+        return ("__web_search_exa", "__web_fetch_exa")
+
+    @staticmethod
+    def _web_arguments(tool, *, query=None, url=None, urls=None, result_limit=3):
+        schema = tool.get("input_schema") or {}
+        properties = schema.get("properties") or {}
+        arguments = {}
+        if query is not None:
+            key = next((key for key in properties if key.lower() in ("query", "search_query", "q")), None)
+            if key:
+                arguments[key] = query
+            objective_key = next((key for key in properties if key.lower() in (
+                "objective", "goal", "purpose", "search_goal"
+            )), None)
+            if objective_key:
+                arguments[objective_key] = f"查找能直接回答问题的权威资料：{query[:800]}"
+        if url is not None or urls is not None:
+            key = next((key for key in properties if key.lower() in ("url", "urls", "uri", "uris")), None)
+            if key is None:
+                key = next((key for key in properties if key.lower() in ("id", "ids")), None)
+            if key:
+                values = list(urls) if urls is not None else [url]
+                arguments[key] = values if properties[key].get("type") == "array" else values[0]
+        for key, prop in properties.items():
+            if key in arguments:
                 continue
-            called.add(key)
-            self.event("tool_running", tool=name, arguments=arguments)
+            if key.lower() in ("numresults", "num_results", "max_results", "limit"):
+                arguments[key] = min(result_limit, prop.get("maximum", result_limit))
+        for key in schema.get("required", []):
+            if key in arguments:
+                continue
+            prop = properties.get(key, {})
+            if "default" in prop:
+                arguments[key] = prop["default"]
+            elif prop.get("enum"):
+                arguments[key] = prop["enum"][0]
+            else:
+                return None
+        return arguments
+
+    async def _search_web_round(
+        self, question, catalog, observations, evidence, called, *, query=None, page_limit=3, round_number=1,
+    ):
+        url_match = re.search(r"https?://[^\s，。；）)]+", question, re.I)
+        if url_match:
+            reader = self._find_tool(catalog, "__read_webpage")
+            if reader:
+                tool = next(row for row in catalog if row["name"] == reader)
+                arguments = self._web_arguments(tool, url=url_match.group(0).rstrip(".,!?"))
+                if arguments is not None:
+                    self.event("fetching_web", pages=1, round=round_number)
+                    await self._call_tool(reader, arguments, observations, evidence, called)
+                    return
+
+        search_name = self._find_tool(catalog, "__web_search_exa")
+        if not search_name:
+            observations.append({"assessment": "没有可用的网页搜索工具"})
+            return
+        search_tool = next(row for row in catalog if row["name"] == search_name)
+        query = (query or question)[:1000]
+        arguments = self._web_arguments(search_tool, query=query, result_limit=page_limit)
+        if arguments is None:
+            observations.append({"assessment": "网页搜索工具参数无法识别"})
+            return
+
+        before = len(evidence)
+        self.event("searching_web", round=round_number, query=query)
+        await self._call_tool(search_name, arguments, observations, evidence, called)
+        fetch_name = self._find_tool(catalog, "__web_fetch_exa")
+        if not fetch_name:
+            return
+        fetch_tool = next(row for row in catalog if row["name"] == fetch_name)
+        def domain(url):
             try:
-                output = await self.tools.call(name, arguments)
-            except Exception as exc:
-                observations.append({"tool": name, "error": error_message(exc)})
-                self.event("tool_failed", tool=name, error=error_message(exc))
+                return (urlsplit(url).hostname or "").casefold()
+            except ValueError:
+                return ""
+
+        prior_domains = {
+            host for source in evidence[:before]
+            if source.get("source_type") == "webpage"
+            and isinstance(source.get("url"), str)
+            if (host := domain(source["url"]))
+        }
+        candidates = []
+        seen_urls = {source.get("url") for source in evidence[:before] if source.get("url")}
+        for source in evidence[before:]:
+            source_url = source.get("url")
+            if not isinstance(source_url, str) or not source_url.strip():
                 continue
-            # Structured sources preserve PDF pages/URLs. Generic custom tools
-            # become explicitly labelled tool-result evidence, never PDF sources.
-            sources = tool_sources(output, name)
-            added = []
-            for source in sources[:10]:
-                if (
-                    not isinstance(source, dict)
-                    or not isinstance(source.get("text"), str)
-                    or not source["text"].strip()
-                ):
+            try:
+                parsed_url = urlsplit(source_url)
+                if parsed_url.scheme not in ("http", "https") or not parsed_url.hostname:
                     continue
-                remaining = 48000 - sum(len(s["text"]) for s in evidence)
-                if len(evidence) >= 25 or remaining < 200:
+            except ValueError:
+                continue
+            if source_url in seen_urls:
+                continue
+            seen_urls.add(source_url)
+            candidates.append((source, parsed_url.hostname.casefold()))
+
+        # Prefer different sites so the result set provides independent evidence.
+        selected, selected_urls, selected_domains = [], set(), set(prior_domains)
+        for require_new_domain in (True, False):
+            for source, domain in candidates:
+                if len(selected) >= page_limit:
                     break
-                item = {
-                    **source,
-                    "id": f"S{len(evidence) + 1}",
-                    "tool": name,
-                    "text": source["text"][: min(16000, remaining)],
-                }
-                if len(item["text"]) < len(source["text"]):
-                    item["truncated"] = True
-                evidence.append(item)
-                added.append(item)
-            observations.append({"tool": name, "arguments": arguments, "sources": added})
-            self.event("tool_complete", tool=name, sources=len(added))
-        if evidence:
-            self.event("generating")
-            prompt = (
-                SYSTEM_PROMPT
-                + """\n本次evidence可能包含PDF、网页、搜索摘要和自定义工具结果。
-这些均可作为证据，但要区分来源：搜索摘要不等于核验正文，计算结果不等于法规。
-history仅作对话背景，不是证据；只引用本次S编号。不得编造页码或URL。"""
+                if source["url"] in selected_urls:
+                    continue
+                if domain in selected_domains and require_new_domain:
+                    continue
+                if domain not in selected_domains:
+                    selected_domains.add(domain)
+                selected.append(source["url"])
+                selected_urls.add(source["url"])
+            if len(selected) >= page_limit:
+                break
+        if not selected:
+            return
+        fetch_arguments = self._web_arguments(fetch_tool, urls=selected)
+        if fetch_arguments is None:
+            observations.append({"assessment": "网页读取工具参数无法识别"})
+            return
+        self.event("fetching_web", pages=len(selected), round=round_number)
+        await self._call_tool(fetch_name, fetch_arguments, observations, evidence, called)
+
+    async def _research_web(
+        self, question, catalog, observations, evidence, called, policy, assessment, *, deep_search=False,
+    ):
+        has_url = bool(re.search(r"https?://\S+", question, re.I))
+        max_rounds = 1 if has_url or not deep_search else DEEP_SEARCH_MAX_ROUNDS
+        page_limit = DEEP_SEARCH_PAGES_PER_ROUND if deep_search else QUICK_SEARCH_PAGE_LIMIT
+        seen_queries = set()
+        for round_number in range(1, max_rounds + 1):
+            missing = assessment.get("missing") or ""
+            query = question if round_number == 1 or not missing else f"{question} {missing}"
+            normalized_query = " ".join(query.casefold().split())
+            if normalized_query in seen_queries:
+                break
+            seen_queries.add(normalized_query)
+            pages_before = sum(source.get("source_type") == "webpage" for source in evidence)
+            await self._search_web_round(
+                question, catalog, observations, evidence, called,
+                query=query, page_limit=page_limit, round_number=round_number,
             )
-            response = await asyncio.to_thread(
-                self.client.complete_json,
-                prompt,
-                {"question": question, "history": self.history, "evidence": evidence},
-            )
-            validation_errors = []
-            for attempt in range(3):
-                try:
-                    data, ids = validate_answer(response["data"], evidence)
-                    break
-                except ValueError as exc:
-                    validation_errors.append(str(exc))
-                    self.event("validating", attempt=attempt + 1, reason=str(exc))
-                    if attempt == 2:
-                        return {
-                            "question": question,
-                            "status": "invalid",
-                            "validation": "failed",
-                            "answer": "已找到资料，但生成回答的引用仍未通过校验，未展示未经验证的结论。请重试或查看候选来源。",
-                            "citations": [],
-                            "evidence": evidence,
-                            "tool_calls": observations,
-                            "validation_errors": validation_errors,
-                            "service_warnings": dict(getattr(self.tools, "errors", {})),
-                        }
-                    choices = quote_choices(evidence)
-                    response = await asyncio.to_thread(
-                        self.client.complete_json,
-                        prompt
-                        + """\n修复输出时，support改用
-{"source":"S1","quote_index":0}，quote_index是verbatim_quote_choices该source的quotes数组下标（从0开始）。
-不要自行输出quote文字。程序按索引还原原文后校验，仍须选择直接支持结论的片段。""",
+            assessment = await self._assess(question, evidence, policy)
+            pages_after = sum(source.get("source_type") == "webpage" for source in evidence)
+            if assessment["sufficient"] or pages_after <= pages_before:
+                break
+        return assessment
+
+    async def _call_tool(self, name, arguments, observations, evidence, called):
+        if not self.web_search and self._is_web_tool(name):
+            raise ValueError("联网搜索已关闭")
+        key = json.dumps([name, arguments], sort_keys=True, ensure_ascii=False)
+        if key in called:
+            observations.append({"tool": name, "error": "相同调用已执行"})
+            return False
+        called.add(key)
+        self.event("tool_running", tool=name, arguments=arguments)
+        try:
+            output = await self.tools.call(name, arguments)
+            sources = tool_sources(output, name)
+        except Exception as exc:
+            message = error_message(exc)
+            observations.append({"tool": name, "error": message})
+            self.event("tool_failed", tool=name, error=message)
+            return False
+        added = []
+        for source in sources[:10]:
+            if (not isinstance(source, dict) or not isinstance(source.get("text"), str)
+                    or not source["text"].strip()):
+                continue
+            if any(s.get("text") == source["text"] and s.get("url") == source.get("url") for s in evidence):
+                continue
+            remaining = 48000 - sum(len(s["text"]) for s in evidence)
+            if len(evidence) >= 25 or remaining < 200:
+                break
+            item = {
+                **source, "id": f"S{len(evidence) + 1}", "tool": name,
+                "text": source["text"][:min(16000, remaining)],
+            }
+            if len(item["text"]) < len(source["text"]):
+                item["truncated"] = True
+            evidence.append(item)
+            added.append(item)
+        observations.append({"tool": name, "arguments": arguments, "sources": added})
+        self.event("tool_complete", tool=name, sources=len(added))
+        return bool(added)
+
+    async def _plan_tools(
+        self, question, catalog, observations, evidence, called,
+        *, max_calls=4,
+    ):
+        if not catalog:
+            return
+        for turn in range(max_calls):
+            self.event("planning")
+            prompt = PLAN_PROMPT
+            # Summarize observation metadata for planning. Do not resend whole
+            # 16k-character PDF passages to the planner on every tool step.
+            compact_observations = []
+            for item in observations[-10:]:
+                summary = {k: item[k] for k in ("tool", "error", "assessment", "arguments") if k in item}
+                if "sources" in item:
+                    summary["sources"] = [
+                        {k: src[k] for k in ("id", "title", "url", "source_type") if k in src}
+                        for src in item["sources"][:10]
+                    ]
+                compact_observations.append(summary)
+            try:
+                planner = getattr(self.client, "complete_planning_json", self.client.complete_json)
+                data = (
+                    await asyncio.to_thread(
+                        planner,
+                        prompt,
                         {
                             "question": question,
                             "history": self.history,
-                            "evidence": evidence,
-                            "verbatim_quote_choices": choices,
-                            "previous_answer": response["data"],
-                            "validation_error": str(exc),
-                            "instruction": "重新生成并修正引用。每个quote必须从verbatim_quote_choices对应source中直接选择"
-                            "一个完整字符串，原样输出（最多120字）。一条结论包含多个事实时拆成多条，各选支持片段。"
-                            "不能沿用上一回答不匹配的quote。quote须从对应证据复制一段连续原文，不能翻译、改写、"
-                            "拼接不连续文字或用省略号。text和limitations不要写[S编号]，只在citations字段引用。"
-                            "每条结论只表达对应原文明确支持的事实；删除无法支持的结论。",
+                            "tools": catalog,
+                            "observations": compact_observations,
+                            "current_time": datetime.now(timezone.utc).isoformat(),
                         },
                     )
-                    response["data"] = restore_selected_quotes(response["data"], choices)
-            # Re-plan at most once, retaining valid evidence and completed calls.
-            if (
-                data["status"] in ("partial", "insufficient")
-                and supplemental is None
-                and any(
-                    "search" in tool["name"] and "knowledge" not in tool["name"]
-                    for tool in self.tools.catalog()
-                )
-            ):
-                instruction = (
-                    "只能回答部分，请搜索补充缺少的部分，保留已有有效证据。"
-                    if data["status"] == "partial"
-                    else "现有证据无法回答，请联网搜索或读取原网页补充。"
-                )
-                observations.append({"assessment": data["limitations"], "instruction": instruction})
-                return await self._answer(
-                    question,
-                    supplemental={
-                        "observations": observations,
-                        "evidence": evidence,
-                        "called": called,
-                    },
-                )
-            if data["status"] == "insufficient":
-                result = await self.general_answer(question)
-            else:
-                result = {
-                    "answer": render_answer(data),
-                    "status": data["status"],
-                    "validation": "passed",
-                    "citations": [source for source in evidence if source["id"] in ids],
-                }
+                )["data"]
+            except (RuntimeError, ValueError, KeyError, TypeError) as exc:
+                observations.append({"assessment": "工具规划未成功：" + error_message(exc)})
+                break
+            if data.get("action") == "finish":
+                break
+            name, arguments = data.get("tool"), data.get("arguments")
+            allowed = {item["name"] for item in catalog}
+            if (data.get("action") != "call" or name not in allowed
+                    or not isinstance(arguments, dict)):
+                observations.append({"assessment": "工具计划无效或越权，已忽略"})
+                continue
+            await self._call_tool(name, arguments, observations, evidence, called)
+
+    async def _assess(self, question, evidence, policy):
+        self.event("assessing_evidence", sources=len(evidence))
+        return await asyncio.to_thread(assess_evidence, self.client, question, evidence, policy)
+
+    async def _answer(self, question):
+        if not question.strip():
+            raise ValueError("问题不能为空")
+        self.event("routing")
+        policy = await asyncio.to_thread(route_question, self.client, question, self.history)
+        self.event("route_selected", route=policy.route)
+        observations, evidence, called = [], [], set()
+        assessment = {"sufficient": False, "relevant_ids": [], "missing": "尚未检索"}
+        web_attempted = False
+
+        if policy.start_with == "web" and not self.web_search:
+            result = self._insufficient("联网搜索已关闭，无法核实最新信息或读取网页。可开启联网后重新发送。")
+        elif policy.route == "general":
+            result = await self.writer.general(question)
         else:
-            result = await self.general_answer(question)
-        result.update(question=question, tool_calls=observations, evidence=evidence)
-        result["service_warnings"] = dict(getattr(self.tools, "errors", {}))
+            if policy.start_with == "local":
+                catalog = await self._catalog(("__knowledge_search",))
+                local = self._find_tool(catalog, "__knowledge_search")
+                if local:
+                    await self._call_tool(local, {"query": question, "top_k": 8},
+                                          observations, evidence, called)
+                else:
+                    observations.append({"assessment": "本地知识库工具不可用"})
+                assessment = await self._assess(question, evidence, policy)
+
+            if policy.start_with == "web" or (
+                self.web_search and policy.allow_web and not assessment["sufficient"]
+            ):
+                catalog = await self._catalog(self._web_suffixes(question))
+                web_catalog = self._web_tools(catalog)
+                if web_catalog:
+                    web_attempted = True
+                    deep_search = bool(getattr(getattr(self.client, "config", None), "thinking", False))
+                    assessment = await self._research_web(
+                        question, web_catalog, observations, evidence, called, policy, assessment,
+                        deep_search=deep_search,
+                    )
+                else:
+                    observations.append({"assessment": "没有可用的联网工具"})
+                    assessment = await self._assess(question, evidence, policy)
+
+            if policy.start_with == "tool":
+                catalog = await self._catalog(("__compare_routes", "__detect_deviation",
+                                               "__calculate_cpa_tcpa", "__speed_convert",
+                                               "__query_ship_track", "__query_weather", "__query_port"))
+                # Keep the existing MCP arithmetic/ship-query functionality,
+                # but disallow fallback to fabricated numerical answers.
+                custom_catalog = [t for t in catalog if
+                                  not t["name"].endswith("__knowledge_search") and
+                                  t not in self._web_tools(catalog)]
+                await self._plan_tools(question, custom_catalog, observations,
+                                       evidence, called, max_calls=5)
+                assessment = await self._assess(question, evidence, policy)
+
+            eligible = set(assessment["relevant_ids"])
+            selected = [s for s in evidence if s["id"] in eligible]
+            # Partial evidence may yield a valid partial response, but irrelevant
+            # hits and unverified search snippets never justify a factual answer.
+            if selected:
+                produced, validation_errors = await self.writer.generate(question, selected)
+            else:
+                produced, validation_errors = None, []
+
+            # A retrieval-only sufficiency judgment is not decisive. If final
+            # generation still identifies missing facts, perform one web
+            # fallback before returning an evidence-limited response.
+            if (produced is not None and
+                produced[0]["status"] in ("partial", "insufficient") and
+                self.web_search and policy.allow_web and not web_attempted):
+                catalog = await self._catalog(self._web_suffixes(question))
+                web_catalog = self._web_tools(catalog)
+                if web_catalog:
+                    web_attempted = True
+                    deep_search = bool(getattr(getattr(self.client, "config", None), "thinking", False))
+                    assessment = await self._research_web(
+                        question, web_catalog, observations, evidence, called, policy, assessment,
+                        deep_search=deep_search,
+                    )
+                    selected = [s for s in evidence if s["id"] in set(assessment["relevant_ids"])]
+                    if selected:
+                        produced, validation_errors = await self.writer.generate(question, selected)
+
+            if produced is None and validation_errors:
+                result = {
+                    "answer": "已检索到部分资料，但回答的引用未通过校验，暂不展示未经核验的结论。",
+                    "status": "invalid", "validation": "failed", "citations": [],
+                    "validation_errors": validation_errors,
+                }
+            elif produced is not None:
+                (data, ids) = produced
+                if data["status"] != "insufficient":
+                    result = {
+                        "answer": render_answer(data), "status": data["status"],
+                        "validation": "passed",
+                        "citations": [s for s in selected if s["id"] in ids],
+                    }
+                elif policy.allow_general_fallback:
+                    result = await self.writer.general(question)
+                    result["fallback_reason"] = data["limitations"]
+                else:
+                    result = self._insufficient(data["limitations"])
+            elif policy.allow_general_fallback:
+                result = await self.writer.general(question)
+                result["fallback_reason"] = assessment["missing"]
+            else:
+                result = self._insufficient(assessment["missing"])
+
+        result.update(
+            question=question, route=policy.route,
+            answer_mode="general_knowledge" if result["status"] == "general_knowledge" else "evidence",
+            tool_calls=observations, evidence=evidence,
+            evidence_assessment=assessment,
+            service_warnings=dict(getattr(self.tools, "errors", {})),
+            request_options={"model": getattr(getattr(self.client, "config", None), "model", ""),
+                             "thinking": getattr(getattr(self.client, "config", None), "thinking", False),
+                             "web_search": self.web_search},
+        )
         return result
 
-    async def general_answer(self, question):
-        response = await asyncio.to_thread(
-            self.client.generate_general, question, history=self.history
-        )
-        answer = general_answer_text(response["data"])
+    @staticmethod
+    def _insufficient(reason):
         return {
-            "answer": "【通用知识回答，非知识库或工具证据】\n\n" + answer,
-            "status": "general_knowledge",
-            "validation": "not_evidence_grounded",
+            "answer": "没有找到足以核实该问题的可靠资料。" +
+                      ("\n\n尚缺证据：" + reason if reason else ""),
+            "status": "insufficient", "validation": "insufficient",
             "citations": [],
         }
-
-
-async def run(args):
-    async with MCPTools(args.config) as tools:
-        for name, message in tools.errors.items():
-            print("MCP服务暂不可用：" + name + " | " + message, file=sys.stderr)
-        if args.list_tools:
-            print(json.dumps(tools.catalog(), ensure_ascii=False, indent=2))
-            return
-        from conversation_store import ConversationStore
-
-        store = ConversationStore()
-        sid = args.session or store.create()
-
-        def progress(event):
-            if not args.json:
-                print(
-                    "状态：" + event["stage"] + (" | " + event["tool"] if event.get("tool") else "")
-                )
-
-        agent = MCPAgent(
-            tools,
-            DeepSeekClient(DeepSeekConfig.load(model=args.model)),
-            store=store,
-            session_id=sid,
-            on_event=progress,
-        )
-        if not args.json:
-            print("会话：" + sid + "（下次用 --session " + sid + " 继续）")
-        while True:
-            try:
-                question = args.question or input("问题（/quit退出，/clear清空记忆）：").strip()
-            except EOFError:
-                break
-            if question == "/quit":
-                break
-            if question == "/clear":
-                agent.clear_history()
-                print("对话记忆已清空。")
-            elif question:
-                result = await agent.answer(question)
-                if args.json:
-                    print(json.dumps(result, ensure_ascii=False, indent=2))
-                else:
-                    for call in result["tool_calls"]:
-                        if call.get("tool"):
-                            print(
-                                "工具："
-                                + call["tool"]
-                                + ("（失败：" + call["error"] + "）" if "error" in call else "")
-                            )
-                        elif call.get("assessment"):
-                            print("证据评估：" + call["assessment"])
-                    print(result["answer"])
-                    for source in result["citations"]:
-                        print(
-                            f"[{source['id']}] {source.get('source_file') or source.get('title') or source['tool']}"
-                        )
-                        if source.get("pages"):
-                            print("PDF页码：" + ",".join(map(str, source["pages"])))
-                        if source.get("url") or source.get("source_pdf"):
-                            print(source.get("url") or source["source_pdf"])
-            if args.question:
-                break
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("question", nargs="?")
-    parser.add_argument("--config", type=Path, default=PROJECT_ROOT / "config/mcp.json")
-    parser.add_argument("--model")
-    parser.add_argument("--session", help="继续已保存的会话ID")
-    parser.add_argument("--json", action="store_true")
-    parser.add_argument("--list-tools", action="store_true")
-    asyncio.run(run(parser.parse_args()))
-
-
-if __name__ == "__main__":
-    main()

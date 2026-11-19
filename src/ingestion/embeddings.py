@@ -13,8 +13,9 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from runtime import PROJECT_ROOT
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from src.core.paths import PROJECT_ROOT
 
 
 import argparse
@@ -39,9 +40,10 @@ from filelock import FileLock, Timeout
 
 os.environ.setdefault("USE_TF", "0")
 os.environ.setdefault("USE_FLAX", "0")
-from model_cache import BGE_MODEL_FILES, CACHE_HUB, missing_model_files
-from model_download import download_public_snapshot, error_details
-from token_counter import TokenCounter
+from src.core.model_cache import BGE_MODEL_FILES, CACHE_HUB, missing_model_files
+from src.clients.model_download import download_public_snapshot, error_details
+from src.common.token_counter import TokenCounter
+from src.common.file_utils import atomic_json, sha256_file, sha256_text
 
 logger = logging.getLogger(__name__)
 EMBEDDING_VERSION = "2.1.0"
@@ -95,36 +97,6 @@ class EmbeddingConfig:
 
 class EmbeddingBackend(Protocol):
     def encode(self, texts: list[str]) -> Any: ...
-
-
-def _hash_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(4 * 1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
-
-
-def _text_hash(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
-def _atomic_json(path: Path, data: dict) -> None:
-    """Publish only a flushed file; clean up temporary files on any failure."""
-    temporary = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            "w", encoding="utf-8", dir=path.parent, suffix=".tmp", delete=False
-        ) as stream:
-            temporary = Path(stream.name)
-            json.dump(data, stream, ensure_ascii=False, indent=2, allow_nan=False)
-            stream.write("\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
 
 
 def _close_matrix(matrix) -> None:
@@ -213,7 +185,7 @@ class VectorCache:
         return vector
 
     def get_many(self, texts: Iterable[str]) -> dict[str, np.ndarray]:
-        digests = {_text_hash(text): text for text in texts}
+        digests = {sha256_text(text): text for text in texts}
         keys = list(digests)
         result = {}
         for start in range(0, len(keys), 900):
@@ -235,19 +207,13 @@ class VectorCache:
             (
                 (
                     self.namespace,
-                    _text_hash(text),
+                    sha256_text(text),
                     self.dimension,
                     np.asarray(vector, dtype="<f4").tobytes(),
                 )
                 for text, vector in items
             ),
         )
-
-    def get(self, text: str) -> np.ndarray | None:
-        return self.get_many([text]).get(text)
-
-    def put(self, text: str, vector) -> None:
-        self.put_many([(text, vector)])
 
     def commit(self) -> None:
         self.connection.commit()
@@ -366,7 +332,7 @@ def model_identity(path: Path, config: EmbeddingConfig) -> dict:
                 {
                     "name": item.relative_to(path).as_posix(),
                     "size": item.stat().st_size,
-                    "sha256": _hash_file(item),
+                    "sha256": sha256_file(item),
                 }
             )
     if not files:
@@ -633,15 +599,15 @@ def _build_locked(
             "inference_seconds": round(inference_seconds, 3),
             "elapsed_seconds": round(perf_counter() - started, 3),
             "input_jsonl": str(input_path),
-            "chunks_sha256": _hash_file(chunks),
-            "vectors_sha256": _hash_file(staging / "vectors.npy"),
+            "chunks_sha256": sha256_file(chunks),
+            "vectors_sha256": sha256_file(staging / "vectors.npy"),
         }
-        _atomic_json(staging / "manifest.json", manifest)
+        atomic_json(staging / "manifest.json", manifest)
         runs = root / "runs"
         runs.mkdir(exist_ok=True)
         final = runs / f"run_{uuid.uuid4().hex[:16]}"
         staging.replace(final)
-        _atomic_json(
+        atomic_json(
             root / "current.json",
             {
                 "run": final.relative_to(root).as_posix(),

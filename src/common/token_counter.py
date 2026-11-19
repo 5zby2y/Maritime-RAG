@@ -2,17 +2,13 @@
 
 from __future__ import annotations
 
-import sys
 from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import runtime  # noqa: F401 - bootstrap sibling imports
 
 
 import logging
 from functools import lru_cache
 from typing import Any
-from model_cache import CACHE_HUB
+from src.core.model_cache import CACHE_HUB
 
 logger = logging.getLogger(__name__)
 

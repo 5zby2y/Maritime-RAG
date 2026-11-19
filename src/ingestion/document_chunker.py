@@ -10,8 +10,9 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from runtime import PROJECT_ROOT
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from src.core.paths import PROJECT_ROOT
 
 
 import argparse
@@ -24,11 +25,11 @@ import os
 import re
 import tempfile
 from typing import Any
-from token_counter import TokenCounter
-from source_paths import portable_path
+from src.common.token_counter import TokenCounter
+from src.common.source_paths import portable_path
 
 logger = logging.getLogger(__name__)
-CHUNKER_VERSION = "1.3.0"
+CHUNKER_VERSION = "1.3.1-structure"
 MODEL_NAME = (
     str(PROJECT_ROOT / "models" / "bge-m3")
     if (PROJECT_ROOT / "models" / "bge-m3").is_dir()
@@ -163,11 +164,12 @@ def _table_caption(blocks, table):
 
 
 def document_units(
-    data: dict[str, Any], source: Path, config: ChunkerConfig
+    data: dict[str, Any], config: ChunkerConfig
 ) -> tuple[list[Unit], list[dict]]:
     units = []
     skipped = []
     path = ()
+    heading_levels: dict[int, str] = {}
     in_references = False
     doc_id = (
         data.get("sha256")
@@ -274,7 +276,17 @@ def document_units(
                     # references, while preserving its bibliography attribution.
                     role = "body"
             if role == "heading":
-                path = _heading_path(path, text)
+                # PDF parser V9.9 supplies semantic legal-section depth.
+                # Keep the parent headings (treaty -> part -> section -> article),
+                # rather than losing them whenever a new Chinese title appears.
+                depth = block.get("section_level")
+                if isinstance(depth, int) and 1 <= depth <= 6:
+                    heading_levels = {k: v for k, v in heading_levels.items() if k < depth}
+                    heading_levels[depth] = text
+                    path = tuple(heading_levels[k] for k in sorted(heading_levels))
+                else:
+                    heading_levels.clear()
+                    path = _heading_path(path, text)
                 continue
             matched = [t for t in tables if role != "caption" and _in_table(block, t)]
             if matched:
@@ -321,7 +333,25 @@ def document_units(
                 image_paths=[a["image_path"] for a in equations_by_block.get(index, [])],
                 formula_group=role == "equation",
             )
-            units.append(unit)
+            # The PDF parser marks genuine paragraph continuations across
+            # pages. Do not insert a paragraph break in the middle of a word.
+            if (
+                block.get("continued_from_previous_page")
+                and units and units[-1].kind == "text"
+                and units[-1].section_path == unit.section_path
+                and units[-1].pages[-1] == num - 1
+            ):
+                previous = units[-1]
+                last = previous.text.rstrip()
+                first = unit.text.lstrip()
+                han = lambda ch: "\u4e00" <= ch <= "\u9fff"
+                sep = "" if last and first and (han(last[-1]) or last[-1] in "，、") and han(first[0]) else " "
+                previous.text = last + sep + first
+                previous.pages = _unique([*previous.pages, num])
+                previous.block_refs.extend(unit.block_refs)
+                previous.image_paths = _unique([*previous.image_paths, *unit.image_paths])
+            else:
+                units.append(unit)
         if not in_references or config.include_references:
             for t in tables:
                 add_table(t)
@@ -558,7 +588,7 @@ def chunk_document(
         data.get("sha256")
         or hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     )
-    units, skipped = document_units(data, source, config)
+    units, skipped = document_units(data, config)
     chunks = []
     pending = []
     carry = None

@@ -9,8 +9,9 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from runtime import PROJECT_ROOT
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from src.core.paths import PROJECT_ROOT
 
 
 import argparse
@@ -25,14 +26,16 @@ import numpy as np
 from psycopg import sql
 from psycopg.types.json import Jsonb
 
-from database import DatabaseConfig, inspect_database
-from embeddings import _published_run, _hash_file, read_chunks
-from source_paths import portable_path, resolve_source
+from src.storage.database import DatabaseConfig, inspect_database
+from src.storage.document_catalog import read_catalog, register_version
+from src.ingestion.embeddings import _published_run, read_chunks
+from src.common.file_utils import sha256_file, sha256_text
+from src.common.source_paths import portable_path, resolve_source
 
 logger = logging.getLogger(__name__)
 CHUNK_COLUMNS = (
     "chunk_id",
-    "document_id",
+    "version_id",
     "chunk_index",
     "chunker_version",
     "content_type",
@@ -73,10 +76,6 @@ JSON_COLUMNS = {
 }
 
 
-def _hash_text(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
 def _json(value) -> Jsonb:
     # PostgreSQL cannot store NaN or embedded NUL characters in JSON/text.
     encoded = json.dumps(value, ensure_ascii=False, allow_nan=False)
@@ -106,7 +105,8 @@ def _chunk_values(row: dict) -> tuple:
         raise ValueError(f"{row['chunk_id']} 页码或类型不合法")
     values = {
         **row,
-        "embedding_text_sha256": _hash_text(row["embedding_text"]),
+        "version_id": row["document_id"],
+        "embedding_text_sha256": sha256_text(row["embedding_text"]),
         "section": row.get("section") or "",
         "subsection": row.get("subsection") or "",
         "overlap_tokens": row.get("overlap_tokens", 0),
@@ -135,7 +135,7 @@ def validated_generation(root: str | Path) -> Iterator[tuple]:
     run, manifest = _published_run(root)
     # Read the pinned run directly to avoid a concurrent current.json switch.
     for filename, key in (("chunks.jsonl", "chunks_sha256"), ("vectors.npy", "vectors_sha256")):
-        if _hash_file(run / filename) != manifest[key]:
+        if sha256_file(run / filename) != manifest[key]:
             raise ValueError(f"{filename} 校验失败，未导入")
     if (
         manifest.get("dimension") != 1024
@@ -207,6 +207,7 @@ def _documents_and_assets(chunks: list[dict]) -> tuple[list[dict], list[dict]]:
             "source_json": portable_path(path),
             "markdown_path": portable_path(markdown) if markdown and markdown.is_file() else None,
             "title": row.get("title") or "",
+            "document_version": row.get("document_version"),
             "author": row.get("author") or "",
             "source_sha256": doc_id if re.fullmatch(r"[0-9a-f]{64}", doc_id) else None,
             "page_count": len(sidecar["pages"]) if sidecar.get("pages") else None,
@@ -223,7 +224,7 @@ def _documents_and_assets(chunks: list[dict]) -> tuple[list[dict], list[dict]]:
                 relative = asset["image_path"]
                 image_file = portable_path(path.parent / relative)
                 assets[(doc_id, relative)] = {
-                    "document_id": doc_id,
+                    "version_id": doc_id,
                     "page_num": asset.get("page_num") or page["page_num"],
                     "image_path": relative,
                     "image_file": image_file,
@@ -242,7 +243,7 @@ def _write_objects(cursor, table: str, rows: list[dict], columns: tuple, conflic
     if not rows:
         return
     query = sql.SQL(
-        "INSERT INTO maritime_rag.{} ({}) VALUES ({}) ON CONFLICT {} DO NOTHING"
+        "INSERT INTO maritime_rag_v2_lite.{} ({}) VALUES ({}) ON CONFLICT {} DO NOTHING"
     ).format(
         sql.Identifier(table),
         sql.SQL(",").join(map(sql.Identifier, columns)),
@@ -266,18 +267,18 @@ def _write_objects(cursor, table: str, rows: list[dict], columns: tuple, conflic
 def _verify_run(cursor, run_id: str, chunks: list[dict], vectors: np.ndarray) -> None:
     cursor.execute(
         """SELECT count(*),min(vector_row),max(vector_row) FROM
-        maritime_rag.chunk_embeddings WHERE run_id=%s""",
+        maritime_rag_v2_lite.chunk_embeddings WHERE run_id=%s""",
         (run_id,),
     )
     if cursor.fetchone() != (len(chunks), 0, len(chunks) - 1):
         raise RuntimeError("入库向量数量或行号不完整，事务回滚")
     cursor.execute(
         """SELECT e.chunk_id,e.embedding_text_sha256,e.vector_row,e.embedding::text FROM
-        maritime_rag.chunk_embeddings e WHERE e.run_id=%s ORDER BY e.vector_row""",
+        maritime_rag_v2_lite.chunk_embeddings e WHERE e.run_id=%s ORDER BY e.vector_row""",
         (run_id,),
     )
     for actual, row in zip(cursor.fetchall(), chunks):
-        if actual[:3] != (row["chunk_id"], _hash_text(row["embedding_text"]), row["vector_row"]):
+        if actual[:3] != (row["chunk_id"], sha256_text(row["embedding_text"]), row["vector_row"]):
             raise RuntimeError("数据库切块与文件行对应不一致，事务回滚")
         stored = np.fromstring(actual[3].strip("[]"), sep=",", dtype=np.float32)
         if not np.array_equal(stored, vectors[row["vector_row"]]):
@@ -296,6 +297,7 @@ def import_vectors(
         raise RuntimeError("数据库未初始化，请先运行 database.py")
     with validated_generation(embedding_dir) as (run, manifest, chunks, vectors):
         documents, assets = _documents_and_assets(chunks)
+        catalog = read_catalog()
         run_id, model_id = run.name, manifest["cache_namespace"]
         with config.connect() as connection:
             with connection.cursor() as cursor:
@@ -305,13 +307,13 @@ def import_vectors(
                 )
                 extension_schema = cursor.fetchone()[0]
                 cursor.execute(
-                    sql.SQL("SET LOCAL search_path TO maritime_rag, {}, pg_catalog").format(
+                    sql.SQL("SET LOCAL search_path TO maritime_rag_v2_lite, {}, pg_catalog").format(
                         sql.Identifier(extension_schema)
                     )
                 )
                 cursor.execute(
                     """SELECT model_id,expected_rows,chunks_sha256,vectors_sha256,status
-                    FROM maritime_rag.embedding_runs WHERE run_id=%s FOR UPDATE""",
+                    FROM maritime_rag_v2_lite.embedding_runs WHERE run_id=%s FOR UPDATE""",
                     (run_id,),
                 )
                 existing = cursor.fetchone()
@@ -328,31 +330,16 @@ def import_vectors(
                     _verify_run(cursor, run_id, chunks, vectors)
                     logger.info("该批次已完整入库，跳过重复写入。")
                 else:
-                    _write_objects(
-                        cursor,
-                        "documents",
-                        documents,
-                        (
-                            "document_id",
-                            "source_file",
-                            "source_pdf",
-                            "source_json",
-                            "markdown_path",
-                            "title",
-                            "author",
-                            "source_sha256",
-                            "page_count",
-                            "parser_version",
-                            "metadata",
-                        ),
-                        "(document_id)",
-                    )
+                    # Attach immutable source versions to explicitly named logical docs.
+                    # Without catalog_key each source gets a separate logical ID.
+                    for document in documents:
+                        register_version(cursor, document, catalog)
                     _write_objects(
                         cursor,
                         "document_assets",
                         assets,
                         (
-                            "document_id",
+                            "version_id",
                             "page_num",
                             "image_path",
                             "image_file",
@@ -364,10 +351,10 @@ def import_vectors(
                             "extraction_method",
                             "metadata",
                         ),
-                        "(document_id,image_path)",
+                        "(version_id,image_path)",
                     )
                     cursor.execute(
-                        "CREATE TEMP TABLE import_chunks (LIKE maritime_rag.chunks INCLUDING DEFAULTS) ON COMMIT DROP"
+                        "CREATE TEMP TABLE import_chunks (LIKE maritime_rag_v2_lite.chunks INCLUDING DEFAULTS) ON COMMIT DROP"
                     )
                     columns = sql.SQL(",").join(map(sql.Identifier, CHUNK_COLUMNS))
                     with cursor.copy(
@@ -378,18 +365,18 @@ def import_vectors(
                     # Never overwrite historical chunks or mutate their text.
                     cursor.execute(
                         sql.SQL(
-                            "INSERT INTO maritime_rag.chunks ({}) SELECT {} FROM import_chunks ON CONFLICT (chunk_id) DO NOTHING"
+                            "INSERT INTO maritime_rag_v2_lite.chunks ({}) SELECT {} FROM import_chunks WHERE true ON CONFLICT (chunk_id) DO NOTHING"
                         ).format(columns, columns)
                     )
-                    cursor.execute("""SELECT count(*) FROM import_chunks i JOIN maritime_rag.chunks c
-                        USING (chunk_id) WHERE c.document_id<>i.document_id
+                    cursor.execute("""SELECT count(*) FROM import_chunks i JOIN maritime_rag_v2_lite.chunks c
+                        USING (chunk_id) WHERE c.version_id<>i.version_id
                         OR c.embedding_text_sha256<>i.embedding_text_sha256
                         OR c.chunk_index<>i.chunk_index OR c.chunker_version<>i.chunker_version
                         OR c.text<>i.text OR c.page_start<>i.page_start OR c.page_end<>i.page_end""")
                     if cursor.fetchone()[0]:
                         raise RuntimeError("已有 chunk_id 对应不同正文或来源，事务回滚")
                     cursor.execute(
-                        """INSERT INTO maritime_rag.embedding_models
+                        """INSERT INTO maritime_rag_v2_lite.embedding_models
                         (model_id,model_name,embedding_version,model_identity) VALUES (%s,%s,%s,%s)
                         ON CONFLICT (model_id) DO NOTHING""",
                         (
@@ -400,13 +387,13 @@ def import_vectors(
                         ),
                     )
                     cursor.execute(
-                        "SELECT model_identity FROM maritime_rag.embedding_models WHERE model_id=%s",
+                        "SELECT model_identity FROM maritime_rag_v2_lite.embedding_models WHERE model_id=%s",
                         (model_id,),
                     )
                     if cursor.fetchone()[0] != manifest["model_identity"]:
                         raise RuntimeError("已保存的模型身份不一致，事务回滚")
                     cursor.execute(
-                        """INSERT INTO maritime_rag.embedding_runs
+                        """INSERT INTO maritime_rag_v2_lite.embedding_runs
                         (run_id,model_id,source_run_path,expected_rows,chunks_sha256,vectors_sha256,manifest)
                         VALUES (%s,%s,%s,%s,%s,%s,%s)""",
                         (
@@ -420,7 +407,7 @@ def import_vectors(
                         ),
                     )
                     with (
-                        cursor.copy("""COPY maritime_rag.chunk_embeddings
+                        cursor.copy("""COPY maritime_rag_v2_lite.chunk_embeddings
                         (run_id,model_id,chunk_id,embedding_text_sha256,vector_row,embedding) FROM STDIN""") as copy
                     ):
                         for index, row in enumerate(chunks):
@@ -433,7 +420,7 @@ def import_vectors(
                                     run_id,
                                     model_id,
                                     row["chunk_id"],
-                                    _hash_text(row["embedding_text"]),
+                                    sha256_text(row["embedding_text"]),
                                     index,
                                     vector,
                                 )
@@ -444,15 +431,15 @@ def import_vectors(
                                 )
                     _verify_run(cursor, run_id, chunks, vectors)
                     cursor.execute(
-                        "UPDATE maritime_rag.embedding_runs SET status='ready',completed_at=now() WHERE run_id=%s",
+                        "UPDATE maritime_rag_v2_lite.embedding_runs SET status='ready',completed_at=now() WHERE run_id=%s",
                         (run_id,),
                     )
                 cursor.execute(
-                    "UPDATE maritime_rag.embedding_runs SET is_current=false WHERE is_current AND run_id<>%s",
+                    "UPDATE maritime_rag_v2_lite.embedding_runs SET is_current=false WHERE is_current AND run_id<>%s",
                     (run_id,),
                 )
                 cursor.execute(
-                    "UPDATE maritime_rag.embedding_runs SET is_current=true WHERE run_id=%s",
+                    "UPDATE maritime_rag_v2_lite.embedding_runs SET is_current=true WHERE run_id=%s",
                     (run_id,),
                 )
         logger.info(

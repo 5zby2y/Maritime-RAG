@@ -9,24 +9,25 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import runtime  # noqa: F401 - bootstrap sibling imports
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 
 import argparse
 import json
 
 
-from deepseek_client import DeepSeekClient, DeepSeekConfig, SYSTEM_PROMPT
+from src.clients.deepseek_client import DeepSeekClient, DeepSeekConfig, SYSTEM_PROMPT
 
-from evidence import general_answer_text, prepare_evidence, render_answer, validate_answer
+from src.rag.evidence import general_answer_text, prepare_evidence, render_answer, validate_answer
+from src.rag.answer_policy import forced_route
 
 
 class AnswerGenerator:
     def __init__(self, engine=None, client=None):
         self._owns_engine = engine is None
         if engine is None:
-            from search import SearchEngine
+            from src.rag.search import SearchEngine
 
             engine = SearchEngine()
         self.engine = engine
@@ -70,7 +71,7 @@ class AnswerGenerator:
     def _answer(self, question: str, *, retrieval: dict | None = None, **search_options) -> dict:
         client = self.client
         if retrieval is None:
-            from rag_retrieval import retrieve_evidence
+            from src.rag.rag_retrieval import retrieve_evidence
 
             client = client or DeepSeekClient(DeepSeekConfig.load())
             retrieval = retrieve_evidence(self.engine, question, client, **search_options)
@@ -92,6 +93,8 @@ class AnswerGenerator:
             )
         }
         if not evidence:
+            if forced_route(question) in ("factual", "fresh", "local_only"):
+                return self._insufficient_answer(question, evidence, metadata, "未检索到足够的本地证据。")
             client = client or DeepSeekClient(DeepSeekConfig.load())
             return self._general_answer(question, client, evidence, metadata, "未检索到可用证据。")
         client = client or DeepSeekClient(DeepSeekConfig.load())
@@ -127,6 +130,8 @@ class AnswerGenerator:
                     },
                 )
         if data["status"] == "insufficient":
+            if forced_route(question) in ("factual", "fresh", "local_only"):
+                return self._insufficient_answer(question, evidence, metadata, data["limitations"])
             return self._general_answer(question, client, evidence, metadata, data["limitations"])
         answer = render_answer(data)
         citations = [item for item in evidence if item["id"] in ids]
@@ -143,6 +148,16 @@ class AnswerGenerator:
             "repair_count": repair_count,
             "model": response.get("model"),
             "usage": response.get("usage"),
+        }
+
+    @staticmethod
+    def _insufficient_answer(question, evidence, metadata, reason):
+        return {
+            "question": question, "status": "insufficient",
+            "answer": "本地知识库没有足够证据回答该问题。" +
+                      ("\n\n缺少：" + reason if reason else ""),
+            "answer_source": "insufficient", "claims": [], "citations": [],
+            "evidence": evidence, "retrieval": metadata, "validation": "insufficient",
         }
 
     def _general_answer(self, question, client, evidence, metadata, reason):

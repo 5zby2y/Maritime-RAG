@@ -3,12 +3,11 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import runtime  # noqa: F401 - bootstrap sibling imports
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 
 import argparse
-import hashlib
 import json
 import logging
 import re
@@ -22,18 +21,19 @@ from typing import Any, Iterable
 
 import pymupdf
 
-from image_ocr_paddle import (
+from src.ingestion.image_ocr_paddle import (
     OCRConfig,
     OCRResult,
     PaddleOCREngine,
     is_ocr_result_acceptable,
     printable_ratio as _printable_ratio,
 )
-from native_tables import NativeTable, extract_native_tables
-from image_assets import ImageAsset, export_document_assets, asset_insertions, image_markdown
+from src.ingestion.native_tables import NativeTable, extract_native_tables
+from src.ingestion.image_assets import ImageAsset, export_document_assets, asset_insertions, image_markdown
+from src.common.file_utils import sha256_file
 
 
-PARSER_VERSION = "9.8.0"
+PARSER_VERSION = "9.9.0-structure"
 logger = logging.getLogger("maritime_rag.pdf_parser")
 
 
@@ -57,6 +57,12 @@ class TextBlock:
     role: str = "body"
     column: str = "full"
     region_index: int = -1
+    # Source line coordinates help split a PyMuPDF block without inventing page positions.
+    source_lines: list[dict[str, Any]] = field(default_factory=list)
+    # Optional semantic heading level used by the downstream Chunker.
+    section_level: int | None = None
+    # Last page ended in the same paragraph (per-source page provenance retained).
+    continued_from_previous_page: bool = False
 
     @property
     def center_x(self) -> float:
@@ -242,22 +248,6 @@ def normalize_text(text: str) -> str:
     return text.strip()
 
 
-def sha256_file(
-    path: Path,
-    block_size: int = 1024 * 1024,
-) -> str:
-    digest = hashlib.sha256()
-
-    with path.open("rb") as file:
-        for block in iter(
-            lambda: file.read(block_size),
-            b"",
-        ):
-            digest.update(block)
-
-    return digest.hexdigest()
-
-
 def _safe_ratio(
     numerator: float,
     denominator: float,
@@ -399,6 +389,7 @@ def _extract_text_blocks(
             continue
 
         line_texts: list[str] = []
+        source_lines: list[dict[str, Any]] = []
         font_sizes: list[float] = []
 
         bold_chars = 0
@@ -438,6 +429,12 @@ def _extract_text_blocks(
 
             if line_text:
                 line_texts.append(line_text)
+                bbox_line = line.get("bbox") or raw_block.get("bbox")
+                if bbox_line:
+                    source_lines.append({
+                        "text": line_text,
+                        "bbox": [round(float(v), 2) for v in bbox_line],
+                    })
 
         text = normalize_text("\n".join(line_texts))
 
@@ -473,6 +470,7 @@ def _extract_text_blocks(
                     ),
                     3,
                 ),
+                source_lines=source_lines,
             )
         )
 
@@ -1388,6 +1386,13 @@ def _looks_like_math_fragment(
     if not text:
         return False
 
+    # Standalone enumerators and ordinary measurement text are NOT equations.
+    # E.g. Annex II's `1.` must be joined with `通则`, not isolated as a formula.
+    if re.fullmatch(r"(?:[1-9]\d?[.．、]|[（(][a-zA-ZivxIVX0-9]+[）)])", text):
+        return False
+    if re.match(r"^\d+(?:\.\d+)?\s*(?:米|毫米|厘米|海里|吨|km|mm|cm)\b", text, re.I):
+        return False
+
     if len(text) > 140:
         return False
 
@@ -1901,7 +1906,6 @@ def _equation_count(page: ParsedPage) -> int:
 
 
 def evaluate_page_complexity(
-    pdf_page: pymupdf.Page,
     parsed_page: ParsedPage,
     *,
     detected_table_count: int | None = None,
@@ -2024,7 +2028,6 @@ def route_page_smart(
     parsed_page.native_tables = native_tables
 
     complexity, reasons = evaluate_page_complexity(
-        pdf_page,
         parsed_page,
         detected_table_count=detected_table_count,
     )
@@ -2249,7 +2252,8 @@ def _format_native_block_markdown(block: TextBlock) -> str:
     if role in {"title", "masthead"}:
         return f"## {text}"
     if role == "heading":
-        return f"### {text}"
+        level = block.section_level
+        return f"{'#' * max(2, min(6, (level or 2) + 1))} {text}"
     if role == "caption":
         return f"*{text}*"
 
@@ -2452,6 +2456,8 @@ def process_pdf_smart(
     export_document_assets(document, output_markdown, scan_dpi=manager.config.ocr_dpi)
     route_document_smart(document, path, manager)
     export_equation_sources(document, output_markdown, dpi=manager.config.ocr_dpi)
+    # Canonical semantic blocks must be finalized before both Markdown and JSON.
+    _reflow_native_document(document)
     save_markdown(document, output_markdown)
     # The colocated manifest keeps image metadata available even without --json-dir.
     save_json(document, Path(output_markdown).with_suffix(".json"))
@@ -2529,6 +2535,287 @@ def process_pdf_batch(
             + "；已成功输出的文件保留，请修复失败文件后重试。"
         )
     return documents
+
+
+# ============================================================
+# V9.9: 保守的法律条款/段落后处理（不会调用 LLM）
+# ============================================================
+
+# Numbered law headings may have exactly the same font as body text.
+# Recognize labels at the beginning of a *physical line*, not arbitrary
+# mentions of "第X条" inside a sentence.
+_CN_ORD = r"[\d零〇一二三四五六七八九十百千万两壹贰叁肆伍陆柒捌玖拾佰仟]+"
+_LAW_SECTION_RE = re.compile(
+    rf"^\s*第\s*({_CN_ORD}|[IVXLCDM]+|[A-Z])\s*(编|章|节|条|部分)(?:\s+([：:：、.．\-—]?\s*.*)|[：:：、.．\-—]\s*(.*))?$",
+    re.I,
+)
+_LAW_PART_RE = re.compile(
+    r"^\s*(?:第\s*)?([A-Z]|[IVXLCDM]+)\s*部分\s*[-—－:]?\s*(.*)$", re.I
+)
+_LAW_APPENDIX_RE = re.compile(
+    rf"^\s*附\s*录\s*({_CN_ORD}|[IVXLCDM]+|[A-Z])\s*(.*)$", re.I
+)
+_EN_LAW_HEADING_RE = re.compile(
+    r"^\s*(Article|Regulation|Chapter|Section|Part|Annex|Appendix)\s+"
+    r"([0-9]+[A-Za-z]?|[IVXLCDM]+|[A-Z])(?:\s*[-—.:]\s*|\s+)?(.*)$", re.I
+)
+_APPENDIX_ITEM_RE = re.compile(r"^\s*([1-9]\d?)[.．、]\s*(.*)$")
+_STANDALONE_ITEM_RE = re.compile(r"^\s*(?:[（(][a-zA-ZivxIVX一二三四五六七八九十0-9]+[）)]|[0-9]+[.．])\s*$")
+_BAD_LEGAL_HEADING_TAIL_RE = re.compile(r"^(?:的|中|所|规定|要求|按照|根据|适用于|之)")
+_MEASURE_PREFIX_RE = re.compile(
+    r"^(?:米|毫米|厘米|海里|公里|km|mm|cm|m|度|%|％|吨|元|秒|分钟|小时|kHz|Hz)\b", re.I
+)
+_LAW_TITLE_RE = re.compile(
+    r"^(?:\d{4}\s*年)?[^\n。；:：]{0,38}(?:国际海上避碰规则公约|国际海上避碰规则|"
+    r"中华人民共和国.{0,18}(?:法|条例|规则))$"
+)
+
+
+def _legal_heading(line: str, *, appendix_context: bool = False) -> tuple[int, str] | None:
+    """Return (nesting level, normalized heading) if this is a *standalone* heading.
+
+    Keep false positives such as `4.5 米`, `根据第4条规定...` as body.
+    """
+    line = re.sub(r"[ \t\u3000]+", " ", line.strip())
+    if not line or len(line) > 110 or line.endswith(("。", "；", ";", "，", ",")):
+        return None
+
+    m = _LAW_APPENDIX_RE.match(line)
+    if m and len(m.group(2)) <= 55:
+        return 2, line
+    m = _LAW_SECTION_RE.match(line)
+    if m:
+        _, unit, spaced_tail, punct_tail = m.groups()
+        tail = (spaced_tail or punct_tail or "").lstrip("：:、.．-— ").strip()
+        if len(tail) > 45 or _BAD_LEGAL_HEADING_TAIL_RE.match(tail):
+            return None
+        level = {"编": 2, "章": 2, "部分": 2, "节": 3, "条": 4}[unit]
+        return level, line
+    m = _LAW_PART_RE.match(line)
+    if m and len(m.group(2)) <= 50:
+        return 2, line
+    m = _EN_LAW_HEADING_RE.match(line)
+    if m and len(m.group(3)) <= 65:
+        level = 4 if m.group(1).lower() in {"article", "regulation"} else 2
+        return level, line
+    if _LAW_TITLE_RE.fullmatch(line):
+        return 1, line
+    if appendix_context:
+        m = _APPENDIX_ITEM_RE.match(line)
+        if m and m.group(2) and len(m.group(2)) <= 36 and not _MEASURE_PREFIX_RE.match(m.group(2)):
+            # '4.5 米' is not a heading, nor a decimal number.
+            if not re.match(r"^\d+(?:\.\d+)+", line):
+                return 3, line
+    return None
+
+
+def _join_soft_lines(lines: list[str]) -> str:
+    """Join visual line wraps, preserving genuine numbered paragraphs."""
+    output = ""
+    for item in lines:
+        item = item.strip()
+        if not item:
+            continue
+        if not output:
+            output = item
+            continue
+        # A separate (a), (i), etc. is not a heading; attach to its content.
+        # Never glue a separate numbered paragraph to the preceding sentence.
+        if (re.match(r"^[（(][a-zA-ZivxIVX一二三四五六七八九十\d]+[）)]", item)
+                and not _STANDALONE_ITEM_RE.fullmatch(output.strip())):
+            output += "\n" + item
+        elif (re.match(r"^[0-9]+[.．、]\s*[^0-9]", item)
+              and not _STANDALONE_ITEM_RE.fullmatch(output.strip())):
+            output += "\n" + item
+        else:
+            prev = output[-1]
+            cur = item[0]
+            # Chinese glyphs form continuous lines, but English needs a space.
+            has_han = lambda c: "\u4e00" <= c <= "\u9fff"
+            if (has_han(prev) or prev in "，。、；：）】」％") and (has_han(cur) or cur in "（(「【"):
+                output += item
+            elif prev in "（(" or cur in ",.;:)]" or (prev.isdigit() and cur in "%％"):
+                output += item
+            else:
+                output += " " + item
+    return output
+
+
+def _semantic_split_block(
+    block: TextBlock,
+    *,
+    appendix_context: bool,
+    following_index: int,
+) -> tuple[list[TextBlock], int, bool]:
+    """Split headings embedded inside one block while preserving source bounding boxes."""
+    if block.role in {"header", "footer", "caption", "equation", "masthead", "title"}:
+        return [block], following_index, appendix_context
+
+    source = block.source_lines or [
+        {"text": t, "bbox": [block.x0, block.y0, block.x1, block.y1]}
+        for t in block.text.splitlines() if t.strip()
+    ]
+    if not source:
+        return [block], following_index, appendix_context
+
+    groups: list[tuple[str, int | None, list[dict[str, Any]]]] = []
+    pending: list[dict[str, Any]] = []
+
+    def flush() -> None:
+        if pending:
+            groups.append(("body", None, pending.copy()))
+            pending.clear()
+
+    for ln in source:
+        raw = normalize_text(str(ln.get("text", ""))).replace("\n", " ").strip()
+        if not raw:
+            continue
+        candidate = _legal_heading(raw, appendix_context=appendix_context)
+        if candidate:
+            flush()
+            level, title = candidate
+            groups.append(("heading", level, [{**ln, "text": title}]))
+            if "附录" in title.replace(" ", "") or re.match(r"^Annex|^Appendix", title, re.I):
+                appendix_context = True
+            elif level == 1:
+                appendix_context = False
+        else:
+            pending.append({**ln, "text": raw})
+    flush()
+
+    result: list[TextBlock] = []
+    for j, (role, level, lines) in enumerate(groups):
+        txt = _join_soft_lines([str(ln["text"]) for ln in lines])
+        if not txt:
+            continue
+        boxes = [ln.get("bbox") for ln in lines if ln.get("bbox")]
+        bbox = (
+            [min(b[0] for b in boxes), min(b[1] for b in boxes),
+             max(b[2] for b in boxes), max(b[3] for b in boxes)]
+            if boxes else [block.x0, block.y0, block.x1, block.y1]
+        )
+        # Preserve legitimate non-legal paper headings from the original
+        # font/layout classifier. Only reject numbers that clearly denote a
+        # measurement (e.g. `4.5 米`) or free prose.
+        if (role == "body" and block.role == "heading"
+                and len(groups) == 1 and len(txt) <= 180
+                and not re.match(r"^\d+(?:\.\d+)?\s*(?:米|毫米|吨|%|％)\b", txt)
+                and not txt.rstrip().endswith(("。", "，", "；", ";", ","))
+                and len(txt) <= 100):
+            role = "heading"
+        # A unique ID is needed for newly split blocks; the original first
+        # segment retains its ID for anchored figures/captions.
+        if j == 0:
+            bidx = block.block_index
+        else:
+            bidx = following_index
+            following_index += 1
+        from dataclasses import replace
+        clone = replace(
+            block,
+            block_index=bidx,
+            x0=round(float(bbox[0]), 2), y0=round(float(bbox[1]), 2),
+            x1=round(float(bbox[2]), 2), y1=round(float(bbox[3]), 2),
+            text=txt, char_count=len(txt),
+            role=role if role == "heading" else ("body" if block.role == "heading" else block.role),
+            source_lines=lines, section_level=level,
+        )
+        result.append(clone)
+    return result or [block], following_index, appendix_context
+
+
+def _merge_soft_body_neighbors(blocks: list[TextBlock]) -> list[TextBlock]:
+    """Merge close, same-column fragments only if the first has no full stop.
+
+    This repairs paragraph continuation when PyMuPDF made multiple TextBlocks;
+    it does not merge across headings, list-item boundaries, figures or pages.
+    """
+    merged: list[TextBlock] = []
+    for b in blocks:
+        if not merged:
+            merged.append(b)
+            continue
+        left = merged[-1]
+        if (left.role != "body" or b.role != "body"
+            or left.column != b.column or left.region_index != b.region_index
+            or re.search(r"[。！？!?；;.:]\s*$", left.text)
+            or re.match(r"^(?:[（(][a-zA-ZivxIVX一二三四五六七八九十0-9]+[）)]|\d+[.．、])", b.text)
+            or b.y0 - left.y1 > max(11, left.median_font_size * 1.65)
+            or b.y0 - left.y1 < -5
+            or min(left.x1,b.x1) - max(left.x0,b.x0) < 0.45 * min(left.width,b.width)):
+            merged.append(b)
+            continue
+        left.text = _join_soft_lines([left.text, b.text])
+        left.char_count = len(left.text)
+        left.x0, left.y0 = min(left.x0,b.x0), min(left.y0,b.y0)
+        left.x1, left.y1 = max(left.x1,b.x1), max(left.y1,b.y1)
+        left.source_lines.extend(b.source_lines)
+    return merged
+
+
+def _reflow_native_document(document: ParsedDocument) -> None:
+    """Improve text segmentation after table/OCR routing and asset extraction.
+
+    `pages[].blocks` remains the canonical JSON representation consumed by
+    document_chunker. OCR and table/equation blocks are retained untouched.
+    """
+    appendix_context = False
+    for page in document.pages:
+        if not page.route.startswith("pymupdf"):
+            continue
+        old = page.blocks
+        next_index = 1 + max((b.block_index for b in old), default=-1)
+        refined: list[TextBlock] = []
+        for block in old:
+            # Do not interfere with formula source crops or structured tables.
+            if any(_block_is_inside_table(block, t) for t in page.native_tables):
+                refined.append(block)
+                continue
+            parts, next_index, appendix_context = _semantic_split_block(
+                block, appendix_context=appendix_context, following_index=next_index
+            )
+            refined.extend(parts)
+        # Merge split heading labels (e.g. '1.' + '通则') conservatively.
+        for i in range(len(refined) - 1):
+            cur, nxt = refined[i], refined[i + 1]
+            if cur.role in {"equation", "header", "footer", "caption"} or nxt.role != "body":
+                continue
+            if not appendix_context and not any(
+                re.search(r"附\s*录|appendix|annex", b.text, re.I) for b in refined[: i + 1]
+            ):
+                continue
+            label = re.fullmatch(r"(?:#+\s*)?([1-9]\d?)[.．、]", cur.text.strip())
+            if label and len(nxt.text) <= 42 and not re.search(r"[。；;，,:：]", nxt.text):
+                if nxt.y0 - cur.y1 < max(15, page.height * 0.04):
+                    cur.text = f"{label.group(1)}. {nxt.text}"
+                    cur.role = "heading"
+                    cur.section_level = 3
+                    cur.x0, cur.y0 = min(cur.x0, nxt.x0), min(cur.y0, nxt.y0)
+                    cur.x1, cur.y1 = max(cur.x1, nxt.x1), max(cur.y1, nxt.y1)
+                    cur.char_count = len(cur.text)
+                    nxt.text = ""
+        page.blocks = _merge_soft_body_neighbors([b for b in refined if b.text.strip()])
+        page.text = normalize_text("\n\n".join(
+            b.text for b in page.blocks if b.role not in {"header", "footer"}
+        ))
+
+    # Mark likely cross-page continuations without misattributing page numbers.
+    # document_chunker uses this flag to concatenate the fragments in a single
+    # semantic unit with pages=[before_page, after_page].
+    for before, after in zip(document.pages, document.pages[1:]):
+        if not (before.route.startswith("pymupdf") and after.route.startswith("pymupdf")):
+            continue
+        prev = next((b for b in reversed(before.blocks)
+                     if b.role not in {"header", "footer"}), None)
+        curr = next((b for b in after.blocks
+                     if b.role not in {"header", "footer"}), None)
+        if not prev or not curr or prev.role != "body" or curr.role != "body":
+            continue
+        if (prev.y1 < before.height * 0.63 or curr.y0 > after.height * 0.37
+                or re.search(r"[。；;！？!?：:]\s*$", prev.text)
+                or re.match(r"^(?:[（(][a-zA-ZivxIVX一二三四五六七八九十0-9]+[）)]|\d+[.．、])", curr.text)):
+            continue
+        curr.continued_from_previous_page = True
 
 
 # ============================================================

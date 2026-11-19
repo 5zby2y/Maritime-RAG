@@ -111,10 +111,11 @@ def retrieve_evidence(
         with conn.cursor(row_factory=dict_row) as cur:
             cur.execute("SET TRANSACTION READ ONLY")
             cur.execute(
-                """SELECT DISTINCT d.source_file, d.title FROM maritime_rag.documents d
-                JOIN maritime_rag.chunks c ON c.document_id=d.document_id
-                JOIN maritime_rag.chunk_embeddings e ON e.chunk_id=c.chunk_id
-                WHERE e.run_id=%s ORDER BY d.source_file""",
+                """SELECT DISTINCT v.source_file, v.title_snapshot AS title
+                FROM maritime_rag_v2_lite.document_versions v
+                JOIN maritime_rag_v2_lite.chunks c ON c.version_id=v.version_id
+                JOIN maritime_rag_v2_lite.chunk_embeddings e ON e.chunk_id=c.chunk_id
+                WHERE e.run_id=%s ORDER BY v.source_file""",
                 (baseline["run_id"],),
             )
             documents = cur.fetchall()
