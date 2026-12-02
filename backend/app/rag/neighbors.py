@@ -1,0 +1,164 @@
+"""Small-to-Big adjacent chunk expansion with boundary-overlap deduplication."""
+
+from __future__ import annotations
+
+DEFAULT_NEIGHBOR_WINDOW = 1
+MAX_NEIGHBOR_WINDOW = 3
+MAX_EXPANDED_CHARS = 4500
+
+
+def dedupe_join(left: str, right: str) -> str:
+    """Join adjacent chunk texts while removing exact chunk-boundary overlap."""
+    left_s = left.rstrip()
+    right_s = right.lstrip()
+    if not left_s:
+        return right_s
+    if not right_s:
+        return left_s
+    min_overlap = 12
+    max_overlap = min(len(left_s), len(right_s), 1000)
+    if max_overlap >= min_overlap:
+        anchor = right_s[:min_overlap]
+        tail_start = len(left_s) - max_overlap
+        pos = left_s.find(anchor, tail_start)
+        while pos != -1:
+            overlap_len = len(left_s) - pos
+            if right_s.startswith(left_s[pos:]):
+                return left_s + right_s[overlap_len:]
+            pos = left_s.find(anchor, pos + 1)
+    return left_s + "\n\n" + right_s
+
+
+def neighbor_pairs(results: list[dict], window: int) -> list[tuple[str, int]]:
+    if window <= 0 or not results:
+        return []
+    selected = {
+        (row["version_id"], int(row["chunk_index"]))
+        for row in results
+        if row.get("version_id") and row.get("chunk_index") is not None
+    }
+    pairs: list[tuple[str, int]] = []
+    seen: set[tuple[str, int]] = set()
+    for row in results:
+        vid = row.get("version_id")
+        idx = row.get("chunk_index")
+        if not vid or idx is None:
+            continue
+        base = int(idx)
+        for delta in range(-window, window + 1):
+            if delta == 0:
+                continue
+            target = base + delta
+            if target < 0:
+                continue
+            key = (vid, target)
+            if key not in selected and key not in seen:
+                seen.add(key)
+                pairs.append(key)
+    return pairs
+
+
+def expand_neighbors(
+    results: list[dict],
+    neighbors: dict[tuple[str, int], dict],
+    window: int,
+    *,
+    max_chars: int = MAX_EXPANDED_CHARS,
+) -> None:
+    """Expand retrieved chunks with same-section adjacent text chunks (Small-to-Big)."""
+    if window <= 0 or not results or not neighbors:
+        return
+    selected = {
+        (row["version_id"], int(row["chunk_index"]))
+        for row in results
+        if row.get("version_id") and row.get("chunk_index") is not None
+    }
+    claimed: set[tuple[str, int]] = set()
+
+    for row in results:
+        vid = row.get("version_id")
+        idx = row.get("chunk_index")
+        if not vid or idx is None:
+            continue
+        base = int(idx)
+        section_path = list(row.get("section_path") or [])
+        if row.get("content_type") != "text" and not section_path:
+            continue
+
+        left_chunks: list[dict] = []
+        right_chunks: list[dict] = []
+        current_text = row.get("text") or ""
+
+        def can_merge(
+            key: tuple[str, int], target_section: list = section_path
+        ) -> dict | None:
+            if key in selected or key in claimed:
+                return None
+            cand = neighbors.get(key)
+            if (
+                cand is None
+                or cand.get("content_type") != "text"
+                or list(cand.get("section_path") or []) != target_section
+            ):
+                return None
+            return cand
+
+        for step in range(1, window + 1):
+            key = (vid, base - step)
+            cand = can_merge(key)
+            if cand is None:
+                break
+            proposed = dedupe_join(cand.get("text") or "", current_text)
+            if len(proposed) > max_chars:
+                break
+            current_text = proposed
+            left_chunks.append(cand)
+            claimed.add(key)
+
+        for step in range(1, window + 1):
+            key = (vid, base + step)
+            cand = can_merge(key)
+            if cand is None:
+                break
+            proposed = dedupe_join(current_text, cand.get("text") or "")
+            if len(proposed) > max_chars:
+                break
+            current_text = proposed
+            right_chunks.append(cand)
+            claimed.add(key)
+
+        if not left_chunks and not right_chunks:
+            continue
+
+        merged = [*reversed(left_chunks), row, *right_chunks]
+        row["text"] = current_text
+        pages = sorted(
+            {
+                int(p)
+                for item in merged
+                for p in (item.get("pages") or [])
+                if p is not None
+            }
+        )
+        if pages:
+            row["pages"] = pages
+            row["page_start"] = pages[0]
+            row["page_end"] = pages[-1]
+        row["block_refs"] = [
+            ref for item in merged for ref in (item.get("block_refs") or [])
+        ]
+        row["image_paths"] = list(
+            dict.fromkeys(
+                path for item in merged for path in (item.get("image_paths") or [])
+            )
+        )
+        row["image_files"] = list(
+            dict.fromkeys(
+                path for item in merged for path in (item.get("image_files") or [])
+            )
+        )
+        row["formula_group"] = bool(row.get("formula_group")) or any(
+            bool(item.get("formula_group")) for item in merged
+        )
+        row["expanded_chunk_ids"] = [item["chunk_id"] for item in merged]
+        row["neighbor_count"] = len(merged) - 1

@@ -1,7 +1,8 @@
-"""FastAPI entry point: python main.py or uvicorn main:app."""
+"""Compatibility launcher: python main.py or uvicorn main:app."""
 
-from src.api.app import app, main  # noqa: F401 - expose app for ASGI servers
+from backend.app.main import main, app
 
+__all__ = ["app", "main"]
 
 if __name__ == "__main__":
     main()

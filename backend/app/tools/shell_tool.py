@@ -1,0 +1,159 @@
+"""Local shell execution tool with process-tree cancellation and artifact publishing."""
+
+import asyncio
+import os
+import signal
+import subprocess
+from pathlib import Path
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from ..core.config import PROJECT_ROOT
+from ..infra.storage import LocalFileStorage
+
+SHELL_WORKSPACE = PROJECT_ROOT / "workspace"
+
+
+class ShellExecutor:
+    """Run a process with captured output and process-tree cancellation."""
+
+    def __init__(self, work_dir: Path):
+        self.work_dir = Path(work_dir).resolve()
+        self.work_dir.mkdir(parents=True, exist_ok=True)
+
+    async def run(self, argv: list[str], *, timeout: int = 30) -> dict:
+        if not argv or not 1 <= timeout <= 3600:
+            raise ValueError("Shell 执行参数无效")
+        self.work_dir.mkdir(parents=True, exist_ok=True)
+        options = (
+            {
+                "creationflags": subprocess.CREATE_NEW_PROCESS_GROUP
+                | subprocess.CREATE_NO_WINDOW
+            }
+            if os.name == "nt"
+            else {"start_new_session": True}
+        )
+        process = await asyncio.create_subprocess_exec(
+            *argv,
+            cwd=self.work_dir,
+            stdin=subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            **options,
+        )
+
+        async def capture(stream):
+            data = bytearray()
+            total = 0
+            while chunk := await stream.read(4096):
+                total += len(chunk)
+                data.extend(chunk)
+                del data[:-16000]
+            return data.decode("utf-8", errors="replace"), total > 16000
+
+        out_task = asyncio.create_task(capture(process.stdout))
+        err_task = asyncio.create_task(capture(process.stderr))
+        timed_out = False
+        try:
+            async with asyncio.timeout(timeout):
+                await process.wait()
+            stdout, out_truncated = await out_task
+            stderr, err_truncated = await err_task
+        except TimeoutError:
+            timed_out = True
+            await self._terminate(process)
+            stdout, _ = await out_task
+            stderr, _ = await err_task
+            out_truncated = err_truncated = False
+        except asyncio.CancelledError:
+            await self._terminate(process)
+            out_task.cancel()
+            err_task.cancel()
+            await asyncio.gather(out_task, err_task, return_exceptions=True)
+            raise
+        return {
+            "exit_code": process.returncode,
+            "timed_out": timed_out,
+            "stdout": stdout,
+            "stderr": stderr,
+            "truncated": out_truncated or err_truncated,
+        }
+
+    @staticmethod
+    async def _terminate(process):
+        if process.returncode is not None:
+            return
+        if os.name == "nt":
+            killer = await asyncio.create_subprocess_exec(
+                "taskkill",
+                "/PID",
+                str(process.pid),
+                "/T",
+                "/F",
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            try:
+                await asyncio.wait_for(killer.wait(), 5)
+            except TimeoutError:
+                killer.kill()
+                await killer.wait()
+        else:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        if process.returncode is None:
+            process.kill()
+        await process.wait()
+
+
+class ShellArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    command: str = Field(min_length=1)
+    work_dir: str = Field(default=str(SHELL_WORKSPACE))
+    timeout: int = Field(default=60, ge=1, le=3600)
+    return_files: list[str] = Field(
+        default_factory=list,
+        max_length=10,
+        description="要返回前端下载的文件路径，相对路径基于 work_dir。可与创建命令一起提供，或命令验证后再登记。",
+    )
+
+
+async def execute_shell(arguments: ShellArgs) -> dict:
+    work_dir = Path(arguments.work_dir)
+    if not work_dir.is_absolute():
+        work_dir = SHELL_WORKSPACE / work_dir
+    SHELL_WORKSPACE.mkdir(parents=True, exist_ok=True)
+    if not work_dir.is_dir():
+        raise ValueError("工作目录不存在")
+    if os.name == "nt":
+        argv = [
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(); "
+            + arguments.command,
+        ]
+    else:
+        argv = ["/bin/sh", "-c", arguments.command]
+    result = await ShellExecutor(work_dir).run(argv, timeout=arguments.timeout)
+    artifacts, errors = [], []
+    if result["exit_code"] == 0 and not result["timed_out"]:
+        storage = LocalFileStorage()
+        for filename in arguments.return_files:
+            path = Path(filename)
+            try:
+                artifacts.append(
+                    storage.publish(path if path.is_absolute() else work_dir / path)
+                )
+            except (OSError, ValueError) as exc:
+                errors.append({"path": filename, "error": str(exc)})
+    return {
+        **result,
+        "work_dir": str(work_dir.resolve()),
+        "artifacts": artifacts,
+        "file_errors": errors,
+    }

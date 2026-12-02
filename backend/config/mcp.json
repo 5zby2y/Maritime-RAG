@@ -1,0 +1,24 @@
+{
+  "servers": {
+    "deepseek": {
+      "url": "{mcp_base_url}/deepseek/",
+      "trust_env": false,
+      "allowed_tools": [
+        "web_search",
+        "web_fetch"
+      ]
+    },
+    "ais": {
+      "url": "{mcp_base_url}/ais/",
+      "trust_env": false,
+      "allowed_tools": [
+        "list_datasets",
+        "get_vessel_track",
+        "query_area_vessels",
+        "query_port_activity",
+        "query_typhoon_impact",
+        "run_readonly_sql"
+      ]
+    }
+  }
+}
