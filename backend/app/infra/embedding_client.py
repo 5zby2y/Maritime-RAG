@@ -348,6 +348,7 @@ class RemoteEmbeddingBackend:
 
     def encode(self, texts: list[str]) -> np.ndarray:
         import time
+
         import requests
 
         payload = {

@@ -1,6 +1,6 @@
 """Compatibility launcher: python main.py or uvicorn main:app."""
 
-from backend.app.main import main, app
+from backend.app.main import app, main
 
 __all__ = ["app", "main"]
 

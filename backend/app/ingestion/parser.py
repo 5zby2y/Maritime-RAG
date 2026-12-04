@@ -1934,19 +1934,6 @@ def _decide_page_route(
     )
 
 
-def route_page(
-    config: ParserConfig,
-    pdf_page: pymupdf.Page,
-    parsed_page: ParsedPage,
-) -> RouteDecision:
-    """Keep native text and tables; preserve scans as images without recognition."""
-    native_tables, detected_table_count = extract_native_tables(pdf_page)
-    parsed_page.native_tables = native_tables
-    return _decide_page_route(
-        config, parsed_page, detected_table_count=detected_table_count
-    )
-
-
 def parse_pdf(
     pdf_path: str | Path,
     *,

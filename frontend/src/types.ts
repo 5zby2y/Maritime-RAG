@@ -1,5 +1,5 @@
 export interface AnswerOptions { model: string; thinking: boolean; web_search: boolean; skills: string[] }
-export interface SkillOption { name: string; description: string }
+interface SkillOption { name: string; description: string }
 export interface Session { id: string; title: string; updated?: string }
 export interface Source {
   id?: string; canonical_title?: string; title?: string; source_file?: string;
@@ -16,7 +16,7 @@ export interface Answer {
   tool_calls?: {tool?: string; error?: string; assessment?: string}[];
   service_warnings?: Record<string, string>;
 }
-export interface JobEvent { stage: string; tool?: string; skill?: string; error?: string; round?: number; pages?: number }
+interface JobEvent { stage: string; tool?: string; skill?: string; error?: string; round?: number; pages?: number }
 export interface Job {
   id: string | null; question: string; status: string; events: JobEvent[];
   request_id?: string; result?: Answer; error?: string;

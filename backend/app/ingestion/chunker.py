@@ -424,13 +424,16 @@ def document_units(
                 previous = units[-1]
                 last = previous.text.rstrip()
                 first = unit.text.lstrip()
-                han = lambda ch: "\u4e00" <= ch <= "\u9fff"
+
+                def _is_han(ch: str) -> bool:
+                    return "\u4e00" <= ch <= "\u9fff"
+
                 sep = (
                     ""
                     if last
                     and first
-                    and (han(last[-1]) or last[-1] in "，、")
-                    and han(first[0])
+                    and (_is_han(last[-1]) or last[-1] in "，、")
+                    and _is_han(first[0])
                     else " "
                 )
                 previous.text = last + sep + first
