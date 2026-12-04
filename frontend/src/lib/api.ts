@@ -11,7 +11,7 @@ export async function api<T>(path: string, data?: unknown): Promise<T> {
   const timeout = setTimeout(() => controller.abort(), 15000);
   try {
     const response = await fetch(apiURL(path), {
-      signal: controller.signal, cache: 'no-store',
+      signal: controller.signal, cache: 'no-store', credentials: 'include',
       ...(data === undefined ? {} : {
         method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(data),
       }),

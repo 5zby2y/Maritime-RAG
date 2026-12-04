@@ -280,6 +280,7 @@ class AgentLoop:
             primary_evidence: list[dict],
             artifacts: list[dict],
             summary: dict | None,
+            local_knowledge_documents: list | None = None,
     ) -> tuple[dict, str]:
         """Choose the cleanest final answer path without falsely marking unverified answers as evidence."""
         used_shell = any(obs.get("tool") == "native__shell" for obs in observations)
@@ -329,6 +330,7 @@ class AgentLoop:
             execution_summary=summary,
             generated_files=artifacts,
             evidence=primary_evidence or None,
+            local_knowledge_documents=local_knowledge_documents,
         )
         result["citations"] = []
         if evidence_issue is not None:
@@ -465,6 +467,7 @@ class AgentLoop:
             primary_evidence=primary_evidence,
             artifacts=artifacts,
             summary=summary,
+            local_knowledge_documents=compact_docs or None,
         )
         return self._finalize(
             result,

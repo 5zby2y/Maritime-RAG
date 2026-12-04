@@ -5,7 +5,7 @@ const paths: Record<string, string> = {
   chat: 'M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H8l-5 3V6a2 2 0 0 1 2-2Z',
   file: 'M14 3H5v18h14V8l-5-5Zm0 0v5h5M8 12h8m-8 4h6',
   tool: 'm14 6 4 4 3-3a6 6 0 0 1-8 7l-6 7-4-4 7-6a6 6 0 0 1 7-8l-3 3Z',
-  copy: 'M8 8h12v13H8zM16 8V3H3v13h5', search: 'M16 16l5 5',
+  copy: 'M8 8h12v13H8zM16 8V3H3v13h5', check: 'M5 13l4 4L19 7', search: 'M16 16l5 5',
 };
 export default function Icon({name}: {name: string}) {
   return <svg className="icon" viewBox="0 0 24 24" aria-hidden="true">

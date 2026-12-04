@@ -1,15 +1,92 @@
-import { useState, type MouseEvent, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import type { Answer, Artifact, Source } from '../types';
 import { apiURL } from '../lib/api';
 import Icon from './Icon';
 
-function inline(text: string, prefix: string) {
-  return text.split(/(\*\*[^*]+\*\*|`[^`]+`|\[S\d+\])/g).map((part, i) => {
-    if (part.startsWith('**') && part.endsWith('**')) return <strong key={i}>{part.slice(2, -2)}</strong>;
+async function copyText(text: string): Promise<void> {
+  if (navigator.clipboard?.writeText && window.isSecureContext) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return;
+    } catch {
+      // Fall through to execCommand fallback if clipboard permission was denied.
+    }
+  }
+  const textarea = document.createElement('textarea');
+  textarea.value = text;
+  textarea.setAttribute('readonly', '');
+  textarea.style.position = 'fixed';
+  textarea.style.top = '-9999px';
+  textarea.style.left = '-9999px';
+  textarea.style.opacity = '0';
+  document.body.appendChild(textarea);
+  try {
+    textarea.focus();
+    textarea.select();
+    textarea.setSelectionRange(0, text.length);
+    if (!document.execCommand('copy')) {
+      throw new Error('execCommand copy failed');
+    }
+  } finally {
+    textarea.remove();
+  }
+}
+
+function webURL(raw?: string) {
+  try { const url = new URL(raw || ''); return /^https?:$/.test(url.protocol) && !url.username && !url.password ? url.href : null; }
+  catch { return null; }
+}
+
+function inline(text: string, prefix: string): ReactNode[] {
+  return text.split(/(\*\*[^*]+\*\*|`[^`]+`|\[S\d+(?:\s*[,，、]\s*S\d+)*\]|\[[^\]]+\]\([^)\s]+\))/g).map((part, i) => {
+    if (part.startsWith('**') && part.endsWith('**')) return <strong key={i}>{inline(part.slice(2, -2), prefix)}</strong>;
     if (part.startsWith('`') && part.endsWith('`')) return <code key={i}>{part.slice(1, -1)}</code>;
-    if (/^\[S\d+\]$/.test(part)) return <a key={i} className="citation-ref" href={'#' + prefix + '-' + part.slice(1, -1)}>{part}</a>;
+    if (/^\[S\d+(?:\s*[,，、]\s*S\d+)*\]$/.test(part)) {
+      const refs = part.slice(1, -1).split(/\s*[,，、]\s*/);
+      return refs.map((ref, j) => <a key={i + '-' + j} className="citation-ref" href={'#' + prefix + '-' + ref}>[{ref}]</a>);
+    }
+    const link = /^\[([^\]]+)\]\(([^)\s]+)\)$/.exec(part);
+    if (link) {
+      const safe = webURL(link[2]);
+      return safe ? <a key={i} href={safe} target="_blank" rel="noopener noreferrer">{inline(link[1], prefix)}</a> : link[1];
+    }
     return part;
   });
+}
+
+interface ParsedListItem { indent: number; ordered: boolean; text: string }
+const parseListLine = (line: string): ParsedListItem | null => {
+  const m = /^(\s*)(?:([-*+])|(\d+)[.)])\s+(.*)$/.exec(line);
+  return m ? {indent: m[1].replace(/\t/g, '  ').length, ordered: !!m[3], text: m[4]} : null;
+};
+
+function renderNestedList(items: ParsedListItem[], start: number, prefix: string): [ReactNode, number] {
+  const baseIndent = items[start].indent;
+  const ordered = items[start].ordered;
+  const children: ReactNode[] = [];
+  let idx = start;
+  while (idx < items.length) {
+    const cur = items[idx];
+    if (cur.indent < baseIndent) break;
+    if (cur.indent === baseIndent && cur.ordered !== ordered) break;
+    if (cur.indent > baseIndent) {
+      const [sub, nextIdx] = renderNestedList(items, idx, prefix);
+      children.push(<li key={'sub-' + idx}>{sub}</li>);
+      idx = nextIdx;
+      continue;
+    }
+    const content = inline(cur.text, prefix);
+    idx++;
+    const subNodes: ReactNode[] = [];
+    while (idx < items.length && items[idx].indent > baseIndent) {
+      const [sub, nextIdx] = renderNestedList(items, idx, prefix);
+      subNodes.push(sub);
+      idx = nextIdx;
+    }
+    children.push(<li key={idx}>{content}{subNodes}</li>);
+  }
+  const Tag = ordered ? 'ol' : 'ul';
+  return [<Tag key={'list-' + start}>{children}</Tag>, idx];
 }
 
 // React escapes text; model HTML is never inserted into the document.
@@ -17,6 +94,10 @@ function Markdown({text, prefix}: {text: string; prefix: string}) {
   const lines = String(text || '').replace(/\r\n/g, '\n').split('\n');
   const blocks: ReactNode[] = [];
   const cells = (line: string) => line.trim().replace(/^\||\|$/g, '').split('|').map(s => s.trim());
+  const isBlockStart = (s: string, next = '') =>
+    /^\s*(?:```|#{1,6}\s|>\s?|(?:-{3,}|\*{3,}|_{3,})\s*$|[-*+]\s|\d+[.)]\s)/.test(s) ||
+    (s.includes('|') && /^\s*\|?\s*:?-{3,}/.test(next));
+
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i], key = i;
     if (!line.trim()) continue;
@@ -24,32 +105,47 @@ function Markdown({text, prefix}: {text: string; prefix: string}) {
       const code = [];
       while (++i < lines.length && !/^\s*```/.test(lines[i])) code.push(lines[i]);
       blocks.push(<pre key={key}><code>{code.join('\n')}</code></pre>);
+    } else if (/^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line)) {
+      blocks.push(<hr key={key}/>);
     } else if (line.includes('|') && /^\s*\|?\s*:?-{3,}/.test(lines[i + 1] || '')) {
       const rows = []; i++;
       while (i + 1 < lines.length && lines[i + 1].includes('|') && lines[i + 1].trim()) rows.push(cells(lines[++i]));
       blocks.push(<div className="table-scroll" key={key}><table><thead><tr>{cells(line).map((c, n) => <th key={n}>{inline(c, prefix)}</th>)}</tr></thead>
         <tbody>{rows.map((row, n) => <tr key={n}>{row.map((c, m) => <td key={m}>{inline(c, prefix)}</td>)}</tr>)}</tbody></table></div>);
-    } else if (/^#{1,4}\s+/.test(line)) blocks.push(<h3 key={key}>{inline(line.replace(/^#{1,4}\s+/, ''), prefix)}</h3>);
-    else if (/^\s*(?:[-*+]\s+|\d+[.)]\s+)/.test(line)) {
-      const ordered = /^\s*\d/.test(line);
-      const pattern = ordered ? /^\s*\d+[.)]\s+/ : /^\s*[-*+]\s+/;
-      const items = [line.replace(pattern, '')];
-      while (i + 1 < lines.length && pattern.test(lines[i + 1])) items.push(lines[++i].replace(pattern, ''));
-      const children = items.map((item, n) => <li key={n}>{inline(item, prefix)}</li>);
-      blocks.push(ordered ? <ol key={key}>{children}</ol> : <ul key={key}>{children}</ul>);
+    } else if (/^#{1,6}\s+/.test(line)) {
+      const hm = /^(#{1,6})\s+(.*)$/.exec(line)!;
+      const Tag = hm[1].length <= 2 ? 'h2' : hm[1].length === 3 ? 'h3' : 'h4';
+      blocks.push(<Tag key={key}>{inline(hm[2], prefix)}</Tag>);
+    } else if (/^\s*>\s?/.test(line)) {
+      const quoteLines = [line.replace(/^\s*>\s?/, '')];
+      while (i + 1 < lines.length && /^\s*>\s?/.test(lines[i + 1])) quoteLines.push(lines[++i].replace(/^\s*>\s?/, ''));
+      blocks.push(<blockquote key={key}>{inline(quoteLines.join('\n'), prefix)}</blockquote>);
+    } else if (parseListLine(line)) {
+      const items: ParsedListItem[] = [parseListLine(line)!];
+      while (i + 1 < lines.length) {
+        const direct = parseListLine(lines[i + 1]);
+        if (direct) { items.push(direct); i++; continue; }
+        if (!lines[i + 1].trim() && i + 2 < lines.length) {
+          const afterBlank = parseListLine(lines[i + 2]);
+          if (afterBlank) { items.push(afterBlank); i += 2; continue; }
+        }
+        break;
+      }
+      let pos = 0;
+      while (pos < items.length) {
+        const [node, nextPos] = renderNestedList(items, pos, prefix);
+        blocks.push(<div key={key + '-' + pos}>{node}</div>);
+        pos = nextPos;
+      }
     } else {
       const paragraph = [line];
-      while (i + 1 < lines.length && lines[i + 1].trim() && !/^\s*(?:```|#{1,4}\s|[-*+]\s|\d+[.)]\s)/.test(lines[i + 1]) &&
-        !(lines[i + 1].includes('|') && /^\s*\|?\s*:?-{3,}/.test(lines[i + 2] || ''))) paragraph.push(lines[++i]);
+      while (i + 1 < lines.length && lines[i + 1].trim() && !isBlockStart(lines[i + 1], lines[i + 2] || '')) {
+        paragraph.push(lines[++i]);
+      }
       blocks.push(<p key={key}>{inline(paragraph.join('\n'), prefix)}</p>);
     }
   }
   return <div className="answer-body">{blocks}</div>;
-}
-
-function webURL(raw?: string) {
-  try { const url = new URL(raw || ''); return /^https?:$/.test(url.protocol) && !url.username && !url.password ? url.href : null; }
-  catch { return null; }
 }
 
 function SourceCard({source, prefix}: {source: Source; prefix: string}) {
@@ -67,6 +163,9 @@ function SourceCard({source, prefix}: {source: Source; prefix: string}) {
 
 export default function AnswerMessage({answer, prefix, report}: {answer: Answer; prefix: string; report: (error: unknown) => void}) {
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+  const copyTimer = useRef<number | null>(null);
+  useEffect(() => () => { if (copyTimer.current) window.clearTimeout(copyTimer.current); }, []);
   let badge = '', warning = false;
   if (answer.validation === 'failed' || answer.status === 'invalid') { badge = '引用未通过校验'; warning = true; }
   else if (answer.validation === 'passed') badge = '引用原文已校验';
@@ -100,10 +199,16 @@ export default function AnswerMessage({answer, prefix, report}: {answer: Answer;
   return <article className="message assistant">
     <div className="message-head"><span className="avatar"><Icon name="ship"/></span><strong>海事知识助手</strong>
       {badge && <span className={'answer-badge' + (warning ? ' warning' : '')}>{badge}</span>}
-      <button type="button" className="icon-button copy-answer" aria-label="复制回答" title="复制回答" onClick={async () => {
-        try { await navigator.clipboard.writeText(answer.answer || ''); }
-        catch { report(new Error('复制不可用，请选中回答文字进行复制')); }
-      }}><Icon name="copy"/></button></div>
+      <button type="button" className="icon-button copy-answer" aria-label={copied ? '已复制' : '复制回答'} title={copied ? '已复制' : '复制回答'} onClick={async () => {
+        try {
+          await copyText(answer.answer || '');
+          setCopied(true);
+          if (copyTimer.current) window.clearTimeout(copyTimer.current);
+          copyTimer.current = window.setTimeout(() => setCopied(false), 1800);
+        } catch {
+          report(new Error('复制不可用，请选中回答文字进行复制'));
+        }
+      }}><Icon name={copied ? 'check' : 'copy'}/></button></div>
     <Markdown text={answer.answer} prefix={prefix}/>
     {!!answer.artifacts?.length && <section className="sources" aria-label="生成文件"><strong>生成文件</strong><div className="source-grid">
       {answer.artifacts.map(file => <a className="source-card" key={file.id} href={apiURL(file.download_url)} download={file.name} onClick={e => void downloadArtifact(e, file)}>

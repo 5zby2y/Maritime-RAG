@@ -84,6 +84,7 @@ def create_app(service=None, *, origins=None, frontend_dist: Path = FRONTEND_DIS
     api.add_middleware(
         CORSMiddleware,
         allow_origins=allowed,
+        allow_credentials=True,
         allow_methods=["GET", "POST"],
         allow_headers=["Content-Type"],
     )

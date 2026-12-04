@@ -651,6 +651,32 @@ button, textarea, input {
   margin: 18px 0 10px;
 }
 
+.answer-body h4 {
+  font-size: 14px;
+}
+
+.answer-body hr {
+  border: 0;
+  border-top: 1px solid var(--line);
+  margin: 16px 0;
+}
+
+.answer-body blockquote {
+  margin: 0 0 14px;
+  padding: 8px 14px;
+  border-left: 3px solid var(--teal);
+  background: #edf4ef;
+  border-radius: 0 6px 6px 0;
+  color: #466053;
+  white-space: pre-wrap;
+}
+
+.answer-body a:not(.citation-ref) {
+  color: var(--teal);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
 .answer-body ul, .answer-body ol {
   margin: 0 0 14px;
   padding-left: 23px;

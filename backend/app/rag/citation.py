@@ -4,9 +4,35 @@ from __future__ import annotations
 
 import re
 
-QUOTE_CHOICE_LEN = 120
+QUOTE_CHOICE_LEN = 180
 QUOTE_CHOICES_PER_SOURCE = 100
 QUOTE_CHOICES_TOTAL = 300
+_SENTENCE_SPLIT_RE = re.compile(
+    r"(?<=[。！？；;\n])\s*|(?<!\bReg)(?<!\bCh)(?<!\bNo)(?<!\bArt)(?<!\bSec)(?<!\bCirc)(?<!\bpara)(?<!\bFig)(?<=[.!?])\s+"
+)
+
+
+def _slice_span(span: str, max_len: int = QUOTE_CHOICE_LEN) -> list[str]:
+    if len(span) <= max_len:
+        return [span]
+    chunks: list[str] = []
+    pos = 0
+    n = len(span)
+    while pos < n:
+        if n - pos <= max_len:
+            tail = span[pos:].strip()
+            if tail:
+                chunks.append(tail)
+            break
+        end = pos + max_len
+        space = span.rfind(" ", pos + max_len // 2, end + 1)
+        if space > pos:
+            end = space
+        piece = span[pos:end].strip()
+        if piece:
+            chunks.append(piece)
+        pos = end + (1 if end < n and span[end] == " " else 0)
+    return chunks
 
 
 def prepare_evidence(results: list[dict], budget: int = 48000) -> list[dict]:
@@ -155,15 +181,17 @@ def quote_choices(evidence: list[dict]) -> list[dict]:
     choices = []
     for source in evidence:
         spans = [
-            s.strip() for s in re.split(r"(?<=[。；;\n])", source["text"]) if s.strip()
+            s.strip()
+            for s in _SENTENCE_SPLIT_RE.split(source["text"])
+            if s and s.strip()
         ]
         choices.append(
             {
                 "source": source["id"],
                 "quotes": [
-                    span[start : start + QUOTE_CHOICE_LEN]
+                    piece
                     for span in spans
-                    for start in range(0, len(span), QUOTE_CHOICE_LEN)
+                    for piece in _slice_span(span, QUOTE_CHOICE_LEN)
                 ][:per_source],
             }
         )

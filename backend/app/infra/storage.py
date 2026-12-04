@@ -85,8 +85,15 @@ def resolve_source(value, *, project_root: Path = PROJECT_ROOT):
 
 
 class LocalFileStorage:
-    def publish(self, source):
+    def publish(self, source, *, allowed_root: Path | None = None):
+        root = (
+            Path(allowed_root).resolve()
+            if allowed_root is not None
+            else (PROJECT_ROOT / "workspace").resolve()
+        )
         source = Path(source).resolve(strict=True)
+        if not source.is_relative_to(root):
+            raise ValueError("只能发布 workspace 工作区内的文件")
         if not source.is_file():
             raise ValueError("只能返回文件")
         artifact_id = uuid4().hex

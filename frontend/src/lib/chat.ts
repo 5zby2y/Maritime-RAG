@@ -23,7 +23,7 @@ export function jobLabel(job: Job) {
 
 function createChat() {
   let state: ChatState = {session: null, sessions: [], turns: [], job: null, phase: 'loading',
-    draft: '', options: {model: '', thinking: false, web_search: false, skills: []},
+    draft: '', options: {model: '', thinking: false, web_search: true, skills: []},
     models: [], skills: [], notice: '',
     status: '正在连接服务…', failedQuestion: ''};
   const listeners = new Set<() => void>();
@@ -119,7 +119,7 @@ function createChat() {
       patch({models: settings.models, skills: availableSkills, sessions, options: {
         model: settings.models.some(m => m.id === saved.model) ? saved.model! : '',
         thinking: saved.thinking === true,
-        web_search: saved.web_search === true,
+        web_search: saved.web_search !== undefined ? saved.web_search === true : true,
         skills: savedSkills,
       }});
       const selected = storage('maritime-session');
@@ -131,8 +131,13 @@ function createChat() {
     }
   }
   async function remove(session: string) {
-    if (state.phase !== 'ready') return;
-    patch({phase: 'mutating', status: '正在删除会话…'}); flow.invalidate(); ++listVersion;
+    if (state.phase !== 'ready' && state.phase !== 'error') return;
+    const prevPhase = state.phase;
+    const current = state.session === session;
+    patch({phase: 'mutating', status: '正在删除会话…'});
+    if (current) flow.invalidate();
+    ++listVersion;
+    let deleted = false;
     try {
       const jobs = await api<Job[]>('/api/jobs?session=' + encodeURIComponent(session));
       for (const job of jobs) {
@@ -143,14 +148,20 @@ function createChat() {
           await new Promise(resolve => setTimeout(resolve, 250));
         }
       }
-      await api('/api/delete', {session}); storage('maritime-draft-' + session, null);
-      const current = state.session === session;
+      await api('/api/delete', {session});
+      deleted = true;
+      storage('maritime-draft-' + session, null);
       const sessions = state.sessions.filter(s => s.id !== session);
-      patch({sessions, notice: '', phase: 'ready'});
-      if (current) { if (sessions.length) await select(sessions[0].id); else fresh(); }
-      else if (state.job) flow.resume(state.job);
+      if (current) {
+        patch({sessions, turns: [], job: null, failedQuestion: '', notice: '', phase: 'ready'});
+        if (sessions.length) await select(sessions[0].id); else fresh();
+      } else {
+        patch({sessions, notice: '', phase: prevPhase, status: state.job ? jobLabel(state.job) : '准备就绪'});
+      }
     } catch (error) {
-      patch({phase: 'ready'}); report(error); if (state.job?.id) flow.resume(state.job);
+      patch({phase: deleted ? 'error' : prevPhase});
+      report(error);
+      if (!deleted && current && state.job?.id) flow.resume(state.job);
     }
   }
   async function clear() {

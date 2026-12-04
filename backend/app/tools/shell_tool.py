@@ -122,10 +122,14 @@ class ShellArgs(BaseModel):
 
 
 async def execute_shell(arguments: ShellArgs) -> dict:
-    work_dir = Path(arguments.work_dir)
-    if not work_dir.is_absolute():
-        work_dir = SHELL_WORKSPACE / work_dir
-    SHELL_WORKSPACE.mkdir(parents=True, exist_ok=True)
+    workspace_root = SHELL_WORKSPACE.resolve()
+    workspace_root.mkdir(parents=True, exist_ok=True)
+    raw_dir = Path(arguments.work_dir)
+    work_dir = (
+        raw_dir if raw_dir.is_absolute() else workspace_root / raw_dir
+    ).resolve()
+    if not work_dir.is_relative_to(workspace_root):
+        raise ValueError("工作目录必须位于 workspace 工作区内")
     if not work_dir.is_dir():
         raise ValueError("工作目录不存在")
     if os.name == "nt":
@@ -147,7 +151,10 @@ async def execute_shell(arguments: ShellArgs) -> dict:
             path = Path(filename)
             try:
                 artifacts.append(
-                    storage.publish(path if path.is_absolute() else work_dir / path)
+                    storage.publish(
+                        path if path.is_absolute() else work_dir / path,
+                        allowed_root=workspace_root,
+                    )
                 )
             except (OSError, ValueError) as exc:
                 errors.append({"path": filename, "error": str(exc)})

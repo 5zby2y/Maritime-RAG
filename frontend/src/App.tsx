@@ -8,10 +8,10 @@ import ConfirmDialog, { type Confirmation } from './components/ConfirmDialog';
 import './App.css';
 
 const suggestions = [
-  ['法规与条款', 'Rule 5 对瞭望有哪些要求？', 'COLREGs Rule 5 对瞭望提出什么要求？'],
-  ['航行与计划', '如何理解全航程的航次计划？', '为什么航次计划应覆盖从离泊到靠泊的整个过程？'],
-  ['多来源比较', '比较两份指南的适用内容', '比较 A.893(21) 航次计划指南与 MSC.1/Circ.1228 的适用内容。'],
-  ['海事计算', '换算船速与常用单位', '10节等于多少公里每小时？'],
+  ['法规与条款', '狭水道航行有哪些避碰规定？', '《1972年国际海上避碰规则》第9条对狭水道航行提出了哪些具体要求？'],
+  ['安全管理', 'ISM 规则中指定人员（DPA）职责？', '根据《国际安全管理规则（ISM Code）》，指定人员（Designated Person）的职责与权限是什么？'],
+  ['多来源比较', '对比国际与内河避碰规则瞭望要求', '对比《1972年国际海上避碰规则》与《中华人民共和国内河避碰规则》关于正规瞭望的规定有何异同？'],
+  ['AIS 与海图', '查询台风船舶轨迹并绘制海图', '查询 typhoon 数据集中一艘船舶的轨迹统计，并导出 CSV 绘制带海岸线的航迹图。'],
 ];
 
 export default function App() {
@@ -59,7 +59,7 @@ export default function App() {
           <div className="welcome-symbol"><Icon name="ship"/></div><span className="eyebrow">让每一次提问，都有迹可循</span>
           <h2>从一个海事问题开始</h2><p>查找资料与条款，比较不同来源，或完成海事计算。</p>
           <div className="capabilities"><span><Icon name="file"/>知识库检索</span><span><Icon name="globe"/>联网补充</span><span><Icon name="tool"/>海事工具</span></div>
-          <div className="suggestions">{suggestions.map(([label, title, question]) => <button type="button" key={label} disabled={locked} onClick={() => { chat.setDraft(question); input.current?.focus(); }}><span>{label}</span><strong>{title}</strong><span className="suggestion-arrow">↗</span></button>)}</div>
+          <div className="suggestions">{suggestions.map(([label, title, question]) => <button type="button" key={label} disabled={locked || state.phase === 'error'} onClick={() => { chat.setDraft(question); input.current?.focus(); }}><span>{label}</span><strong>{title}</strong><span className="suggestion-arrow">↗</span></button>)}</div>
         </section>}
         <div className="thread">
           {state.turns.map((turn, i) => <Fragment key={state.session + '-' + i}><article className="message user">{turn.question}</article><AnswerMessage answer={turn} prefix={'turn-' + i} report={chat.report}/></Fragment>)}
