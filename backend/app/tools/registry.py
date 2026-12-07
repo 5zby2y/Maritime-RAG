@@ -33,14 +33,24 @@ class ToolSpec:
             else self.arguments.model_json_schema()
         )
 
+    def validate_arguments(self, arguments: Any) -> Any:
+        if self.arguments is not None:
+            try:
+                return self.arguments.model_validate(arguments)
+            except ValidationError as exc:
+                fields = [".".join(map(str, error["loc"])) for error in exc.errors()]
+                raise ValueError("工具参数无效：" + ", ".join(fields)) from None
+        validate(arguments, self.input_schema())
+        return arguments
+
+    async def invoke(self, arguments: Any) -> Any:
+        parsed = self.validate_arguments(arguments)
+        return await self.handler(parsed)
+
     def to_langchain_tool(self) -> StructuredTool:
         """Wrap this ToolSpec as a LangChain StructuredTool for bind_tools()."""
         async def _invoke(**kwargs: Any) -> Any:
-            if self.arguments is not None:
-                parsed = self.arguments.model_validate(kwargs)
-                return await self.handler(parsed)
-            validate(kwargs, self.input_schema())
-            return await self.handler(kwargs)
+            return await self.invoke(kwargs)
 
         return StructuredTool.from_function(
             coroutine=_invoke,
@@ -72,7 +82,7 @@ class ToolRegistry:
                 "input_schema": tool.input_schema(),
                 "source": tool.source,
             }
-            for tool in self.tools.values()
+            for tool in sorted(self.tools.values(), key=lambda t: t.name)
         ]
 
     def as_langchain_tools(
@@ -81,7 +91,7 @@ class ToolRegistry:
         """Return LangChain StructuredTool objects for ChatOpenAI.bind_tools()."""
         return [
             tool.to_langchain_tool()
-            for name, tool in self.tools.items()
+            for name, tool in sorted(self.tools.items(), key=lambda item: item[0])
             if allowed_names is None or name in allowed_names
         ]
 
@@ -89,16 +99,7 @@ class ToolRegistry:
         tool = self.tools.get(name)
         if tool is None:
             raise ValueError("工具不存在或未被允许")
-        if tool.arguments is not None:
-            try:
-                parsed = tool.arguments.model_validate(arguments)
-            except ValidationError as exc:
-                fields = [".".join(map(str, error["loc"])) for error in exc.errors()]
-                raise ValueError("工具参数无效：" + ", ".join(fields)) from None
-        else:
-            validate(arguments, tool.input_schema())
-            parsed = arguments
-        return await tool.handler(parsed)
+        return await tool.invoke(arguments)
 
 
 class MCPToolAdapter:
@@ -132,7 +133,7 @@ class MCPToolAdapter:
 def tool_sources(output, name: str) -> list[dict]:
     """Normalize tool output into source records used by RAG citation validation."""
     if isinstance(output, dict) and isinstance(output.get("sources"), list):
-        return [dict(source) for source in output["sources"]]
+        return [dict(source) for source in output["sources"] if isinstance(source, dict)]
     if name.startswith("ais__"):
         return [
             {

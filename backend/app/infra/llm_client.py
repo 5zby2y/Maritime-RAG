@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
 import threading
+import weakref
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+import httpx
+import openai
 from langchain_core.messages import (
     AIMessage,
     BaseMessage,
@@ -18,6 +22,7 @@ from langchain_core.messages import (
     ToolMessage,
 )
 from langchain_openai import ChatOpenAI
+from pydantic import ValidationError as PydanticValidationError
 
 from ..core.config import ENV_FILE, read_env
 
@@ -149,11 +154,21 @@ def to_langchain_messages(messages: list[dict | BaseMessage]) -> list[BaseMessag
                         }
                     )
                 elif isinstance(raw, dict) and "name" in raw:
+                    raw_args = raw.get("args")
+                    if raw_args is None:
+                        raw_args = raw.get("arguments")
+                    if isinstance(raw_args, str):
+                        try:
+                            parsed_args = json.loads(raw_args)
+                        except ValueError:
+                            parsed_args = {}
+                    else:
+                        parsed_args = raw_args
                     lc_tool_calls.append(
                         {
                             "id": str(raw.get("id") or ""),
                             "name": str(raw["name"]),
-                            "args": raw.get("args") or raw.get("arguments") or {},
+                            "args": parsed_args if isinstance(parsed_args, dict) else {},
                             "type": "tool_call",
                         }
                     )
@@ -203,26 +218,85 @@ def _parse_ai_tool_response(message: AIMessage, fallback_model: str) -> dict[str
     meta = message.response_metadata if isinstance(message.response_metadata, dict) else {}
     parsed_calls: list[dict[str, Any]] = []
     raw_calls: list[dict[str, Any]] = []
-    for call in message.tool_calls or []:
-        call_id = str(call.get("id") or "")
+    invalid_calls: list[dict[str, Any]] = []
+
+    for idx, call in enumerate(message.tool_calls or []):
+        call_id = str(call.get("id") or f"call_{idx}")
         name = str(call.get("name") or "")
         args = call.get("args")
-        args_dict = args if isinstance(args, dict) else {}
-        parsed_calls.append({"id": call_id, "name": name, "arguments": args_dict})
+        if isinstance(args, dict):
+            parsed_calls.append({"id": call_id, "name": name, "arguments": args})
+            raw_args_str = json.dumps(args, ensure_ascii=False)
+        else:
+            err = "工具参数必须为 JSON 对象"
+            parsed_calls.append(
+                {
+                    "id": call_id,
+                    "name": name,
+                    "arguments": args,
+                    "invalid_error": f"工具调用参数解析失败：{err}",
+                }
+            )
+            invalid_calls.append(
+                {"id": call_id, "name": name, "args": args, "error": err}
+            )
+            raw_args_str = (
+                args
+                if isinstance(args, str)
+                else json.dumps(args if args is not None else {}, ensure_ascii=False)
+            )
         raw_calls.append(
             {
                 "id": call_id,
                 "type": "function",
                 "function": {
-                    "name": name,
-                    "arguments": json.dumps(args_dict, ensure_ascii=False),
+                    "name": name or "invalid_tool",
+                    "arguments": raw_args_str,
                 },
             }
         )
+
+    for idx, inv in enumerate(getattr(message, "invalid_tool_calls", None) or []):
+        if not isinstance(inv, dict):
+            continue
+        call_id = str(inv.get("id") or f"invalid_call_{len(parsed_calls) + idx}")
+        name = str(inv.get("name") or "")
+        raw_args = inv.get("args")
+        err = str(inv.get("error") or "工具调用参数 JSON 格式无效")
+        parsed_calls.append(
+            {
+                "id": call_id,
+                "name": name,
+                "arguments": raw_args,
+                "invalid_error": f"工具调用参数解析失败：{err}",
+            }
+        )
+        invalid_calls.append(
+            {"id": call_id, "name": name, "args": raw_args, "error": err}
+        )
+        raw_calls.append(
+            {
+                "id": call_id,
+                "type": "function",
+                "function": {
+                    "name": name or "invalid_tool",
+                    "arguments": (
+                        raw_args
+                        if isinstance(raw_args, str)
+                        else json.dumps(
+                            raw_args if raw_args is not None else {},
+                            ensure_ascii=False,
+                        )
+                    ),
+                },
+            }
+        )
+
     return {
         "content": _extract_content_text(message),
         "tool_calls": parsed_calls,
         "raw_tool_calls": raw_calls,
+        "invalid_tool_calls": invalid_calls,
         "finish_reason": meta.get("finish_reason"),
         "model": meta.get("model_name") or fallback_model,
         "usage": _extract_usage(message),
@@ -251,42 +325,123 @@ def _parse_json_response(message: AIMessage, fallback_model: str) -> dict[str, A
 def _wrap_llm_error(exc: Exception) -> RuntimeError:
     status = getattr(exc, "status_code", None)
     if isinstance(status, int):
+        logger.warning(
+            "DeepSeek API request failed: status=%s error=%s",
+            status,
+            type(exc).__name__,
+        )
         return RuntimeError(f"DeepSeek HTTP {status}；请检查密钥、余额和模型权限")
+    logger.warning(
+        "DeepSeek API request failed or timed out: error=%s",
+        type(exc).__name__,
+    )
     return RuntimeError("DeepSeek 请求失败或超时；请检查网络")
+
+
+def _running_loop() -> tuple[int, asyncio.AbstractEventLoop | None]:
+    try:
+        loop = asyncio.get_running_loop()
+        return id(loop), loop
+    except RuntimeError:
+        return 0, None
 
 
 class DeepSeekClient:
     """DeepSeek LLM adapter backed by LangChain ChatOpenAI (sync + native async)."""
 
-    def __init__(self, config: DeepSeekConfig):
+    def __init__(
+        self,
+        config: DeepSeekConfig,
+        *,
+        http_client: httpx.Client | None = None,
+        http_async_client: httpx.AsyncClient | None = None,
+    ):
         self.config = config
-        self._models: dict[tuple[bool, bool], ChatOpenAI] = {}
+        self._http_client = http_client
+        self._http_async_client = http_async_client
+        self._models: dict[
+            tuple[bool, bool, int],
+            tuple[ChatOpenAI, weakref.ref[asyncio.AbstractEventLoop] | None],
+        ] = {}
 
     def as_chat_model(
         self, *, thinking: bool = False, json_mode: bool = False
     ) -> ChatOpenAI:
-        key = (bool(thinking), bool(json_mode))
-        model = self._models.get(key)
-        if model is None:
-            kwargs: dict[str, Any] = {
-                "model": self.config.model,
-                "api_key": self.config.api_key,
-                "base_url": API_BASE_URL,
-                "temperature": 0.1,
-                "max_tokens": (
-                    self.config.thinking_max_tokens
-                    if thinking
-                    else self.config.max_tokens
-                ),
-                "timeout": self.config.timeout,
-                "max_retries": RETRY_ATTEMPTS,
-                "extra_body": {"thinking": {"type": "enabled" if thinking else "disabled"}},
-            }
-            if json_mode:
-                kwargs["model_kwargs"] = {"response_format": {"type": "json_object"}}
-            model = ChatOpenAI(**kwargs)
-            self._models[key] = model
+        loop_id, loop = _running_loop()
+        key = (bool(thinking), bool(json_mode), loop_id)
+        entry = self._models.get(key)
+        if entry is not None:
+            cached_model, loop_ref = entry
+            if loop is None and loop_ref is None:
+                return cached_model
+            if (
+                loop is not None
+                and loop_ref is not None
+                and loop_ref() is loop
+                and not loop.is_closed()
+            ):
+                return cached_model
+            # Loop was closed or its memory address was reused; evict stale client.
+            self._models.pop(key, None)
+            root_sync = getattr(cached_model, "root_client", None)
+            if root_sync is not None and self._http_client is None:
+                try:
+                    root_sync.close()
+                except Exception:
+                    pass
+
+        extra_body: dict[str, Any] = {
+            "thinking": {"type": "enabled" if thinking else "disabled"},
+            "max_tokens": (
+                self.config.thinking_max_tokens
+                if thinking
+                else self.config.max_tokens
+            ),
+        }
+        kwargs: dict[str, Any] = {
+            "model": self.config.model,
+            "api_key": self.config.api_key,
+            "base_url": API_BASE_URL,
+            "temperature": 0.1,
+            "timeout": self.config.timeout,
+            "max_retries": RETRY_ATTEMPTS,
+            "extra_body": extra_body,
+        }
+        if json_mode:
+            kwargs["model_kwargs"] = {"response_format": {"type": "json_object"}}
+        if self._http_client is not None:
+            kwargs["http_client"] = self._http_client
+        if self._http_async_client is not None:
+            kwargs["http_async_client"] = self._http_async_client
+        model = ChatOpenAI(**kwargs)
+        self._models[key] = (
+            model,
+            weakref.ref(loop) if loop is not None else None,
+        )
         return model
+
+    async def aclose(self) -> None:
+        """Close cached sync/async OpenAI/httpx connection pools safely."""
+        entries = list(self._models.values())
+        self._models.clear()
+        _, current_loop = _running_loop()
+        for model, loop_ref in entries:
+            root_async = getattr(model, "root_async_client", None)
+            if root_async is not None:
+                cached_loop = loop_ref() if loop_ref is not None else None
+                if cached_loop is None or (
+                    cached_loop is current_loop and not cached_loop.is_closed()
+                ):
+                    try:
+                        await root_async.close()
+                    except Exception:
+                        logger.debug("关闭 DeepSeek 异步客户端失败", exc_info=True)
+            root_sync = getattr(model, "root_client", None)
+            if root_sync is not None:
+                try:
+                    root_sync.close()
+                except Exception:
+                    logger.debug("关闭 DeepSeek 同步客户端失败", exc_info=True)
 
     def complete_json(
         self, system: str, inputs: dict, *, thinking: bool | None = None
@@ -299,8 +454,11 @@ class DeepSeekClient:
         ]
         try:
             response = model.invoke(messages)
-        except Exception as exc:
+        except (openai.APIError, httpx.HTTPError, TimeoutError) as exc:
             raise _wrap_llm_error(exc) from None
+        except PydanticValidationError as exc:
+            logger.warning("DeepSeek JSON response validation failed: %s", type(exc).__name__)
+            raise RuntimeError("DeepSeek 工具调用返回格式无效") from None
         return _parse_json_response(response, self.config.model)
 
     async def ainvoke_json(
@@ -315,8 +473,11 @@ class DeepSeekClient:
         ]
         try:
             response = await model.ainvoke(messages)
-        except Exception as exc:
+        except (openai.APIError, httpx.HTTPError, TimeoutError) as exc:
             raise _wrap_llm_error(exc) from None
+        except PydanticValidationError as exc:
+            logger.warning("DeepSeek async JSON response validation failed: %s", type(exc).__name__)
+            raise RuntimeError("DeepSeek 工具调用返回格式无效") from None
         return _parse_json_response(response, self.config.model)
 
     def complete_planning_json(self, system: str, inputs: dict) -> dict:
@@ -340,8 +501,11 @@ class DeepSeekClient:
         lc_messages = to_langchain_messages(messages)
         try:
             response = runnable.invoke(lc_messages)
-        except Exception as exc:
+        except (openai.APIError, httpx.HTTPError, TimeoutError) as exc:
             raise _wrap_llm_error(exc) from None
+        except PydanticValidationError as exc:
+            logger.warning("DeepSeek tool response validation failed: %s", type(exc).__name__)
+            raise RuntimeError("DeepSeek 工具调用返回格式无效") from None
         return _parse_ai_tool_response(response, self.config.model)
 
     async def ainvoke_with_tools(
@@ -357,8 +521,11 @@ class DeepSeekClient:
         lc_messages = to_langchain_messages(messages)
         try:
             response = await runnable.ainvoke(lc_messages)
-        except Exception as exc:
+        except (openai.APIError, httpx.HTTPError, TimeoutError) as exc:
             raise _wrap_llm_error(exc) from None
+        except PydanticValidationError as exc:
+            logger.warning("DeepSeek async tool response validation failed: %s", type(exc).__name__)
+            raise RuntimeError("DeepSeek 工具调用返回格式无效") from None
         return _parse_ai_tool_response(response, self.config.model)
 
 

@@ -25,7 +25,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, TypedDict
 
-from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 
 from ..core.exceptions import error_message
@@ -40,6 +39,8 @@ from .skills import SkillLoader
 
 MAX_PLANNER_ROUNDS = 16
 MAX_PLANNER_SECONDS = 240.0
+MAX_PARALLEL_TOOLS = 5
+TOOL_TIMEOUT_SECONDS = 180.0
 
 PLAN_PROMPT = """你是全能海事智能助手，配备本地海事资料库、AIS 数据库、联网搜索与本地 Shell 工具。请通过工具调用获取信息；无需工具或任务完成时，直接用中文 Markdown 回复。
 
@@ -86,6 +87,9 @@ class MaritimeAgentState(TypedDict, total=False):
 
     raw_question: str
     effective_question: str
+    loaded_skills: list[str]
+    skill_instructions: str
+    context_state: dict[str, Any]
     is_greeting_shortcut: bool
     catalog: list[dict]
     allowed_names: list[str]
@@ -132,13 +136,9 @@ class MaritimeLangGraphAgent:
         self.web_search = web_search
         self.requested_skills = list(skills or [])
         self.skill_loader = skill_loader if skill_loader is not None else SkillLoader()
-        self.skill_instructions = ""
-        self.loaded_skills: list[str] = []
         self.writer = AnswerWriter(client, history=self.history, on_event=self.event)
-        self.checkpointer = checkpointer if checkpointer is not None else MemorySaver()
+        self.checkpointer = checkpointer
         self.thread_id = thread_id
-        self._ctx: AgentContextManager | None = None
-        self._bound_tools: list[Any] = []
         self.graph = self._compile_graph()
 
     def event(self, stage: str, **data: Any) -> None:
@@ -221,28 +221,32 @@ class MaritimeLangGraphAgent:
         )
         requested = [*self.requested_skills, *slash_names]
         if not requested:
-            self.skill_instructions = ""
-            self.loaded_skills = []
-            self.writer.set_skill_instructions("")
+            loaded_skills: list[str] = []
+            skill_instructions = ""
         else:
             selected = self.skill_loader.load_selected(requested)
-            self.loaded_skills = [skill.name for skill, _ in selected]
-            self.skill_instructions = "\n\n".join(
+            loaded_skills = [skill.name for skill, _ in selected]
+            skill_instructions = "\n\n".join(
                 f"[{skill.name}]\n{instructions}" for skill, instructions in selected
             )
-            self.writer.set_skill_instructions(self.skill_instructions)
-            for name in self.loaded_skills:
+            for name in loaded_skills:
                 self.event("skill_loaded", skill=name)
 
-        self._ctx = AgentContextManager(cleaned_question, self.history)
+        ctx = AgentContextManager.create(cleaned_question, self.history)
         return {
             "effective_question": cleaned_question,
-            "is_greeting_shortcut": not self.loaded_skills
+            "loaded_skills": loaded_skills,
+            "skill_instructions": skill_instructions,
+            "context_state": ctx.to_state(),
+            "is_greeting_shortcut": not loaded_skills
             and is_greeting(cleaned_question),
             "observations": [],
             "evidence": [],
             "halted": False,
             "direct_reply": "",
+            "pending_content": "",
+            "pending_tool_calls": [],
+            "pending_raw_tool_calls": [],
         }
 
     # ── Node 2: Greeting Fast-Path ───────────────────────────────────────────
@@ -250,13 +254,19 @@ class MaritimeLangGraphAgent:
     async def _node_direct_reply(
         self, state: MaritimeAgentState
     ) -> MaritimeAgentState:
-        result = await self.writer.reply(state["effective_question"])
+        ctx = AgentContextManager.from_state(state["context_state"])
+        result = await self.writer.reply(
+            state["effective_question"],
+            skill_instructions=state.get("skill_instructions") or "",
+        )
         final = self._finalize(
             result,
             question=state["raw_question"],
             route="direct",
             observations=state.get("observations") or [],
             evidence=state.get("evidence") or [],
+            ctx=ctx,
+            loaded_skills=state.get("loaded_skills") or [],
         )
         return {"route": "direct", "final_result": final}
 
@@ -276,22 +286,15 @@ class MaritimeLangGraphAgent:
             if self.web_search or not is_web_tool(item["name"])
         ]
         allowed_names = [item["name"] for item in catalog]
-        allowed_set = set(allowed_names)
-
-        # Keep live StructuredTool runnables off msgpack-serialized graph state.
-        as_lc = getattr(self.tools, "as_langchain_tools", None)
-        if callable(as_lc) and callable(getattr(self.client, "ainvoke_with_tools", None)):
-            self._bound_tools = as_lc(allowed_names=allowed_set)
-        else:
-            self._bound_tools = to_openai_tools(catalog)
 
         local_docs = await asyncio.to_thread(self.list_documents)
         docs = compact_local_docs(local_docs)
         planner_prompt = PLAN_PROMPT
-        if self.skill_instructions:
+        skill_instructions = state.get("skill_instructions") or ""
+        if skill_instructions:
             planner_prompt += (
                 "\n\nSelected workflow skills (follow when applicable):\n"
-                + self.skill_instructions
+                + skill_instructions
             )
 
         return {
@@ -301,7 +304,7 @@ class MaritimeLangGraphAgent:
             "planner_prompt": planner_prompt,
             "extra_planner_ctx": {"local_knowledge_documents": docs} if docs else None,
             "request_time": datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC"),
-            "loop_started": time.monotonic(),
+            "loop_started": time.time(),
         }
 
     # ── Node 4: Loop Guard & Real-Token Rolling Compaction ───────────────────
@@ -309,8 +312,7 @@ class MaritimeLangGraphAgent:
     async def _node_guard_and_compact(
         self, state: MaritimeAgentState
     ) -> MaritimeAgentState:
-        assert self._ctx is not None
-        ctx = self._ctx
+        ctx = AgentContextManager.from_state(state["context_state"])
         observations = list(state.get("observations") or [])
 
         if ctx.should_halt_for_stagnation():
@@ -318,26 +320,46 @@ class MaritimeLangGraphAgent:
             observations.append(
                 {"assessment": "连续多次调用失败或重复，已自动停止循环并整理现有结果"}
             )
-            return {"halted": True, "direct_reply": "", "observations": observations}
+            return {
+                "halted": True,
+                "direct_reply": "",
+                "observations": observations,
+                "context_state": ctx.to_state(),
+            }
 
         if (
             len(ctx.tool_turns) >= MAX_PLANNER_ROUNDS
-            or (time.monotonic() - state["loop_started"]) >= MAX_PLANNER_SECONDS
+            or (time.time() - state["loop_started"]) >= MAX_PLANNER_SECONDS
         ):
             self.event("loop_guard", failures=ctx.consecutive_failures)
             observations.append(
                 {"assessment": "已达到单次任务最大轮次或时长上限，已自动停止循环并整理现有结果"}
             )
-            return {"halted": True, "direct_reply": "", "observations": observations}
+            return {
+                "halted": True,
+                "direct_reply": "",
+                "observations": observations,
+                "context_state": ctx.to_state(),
+            }
 
         await ctx.maybe_compact(self.client, state["catalog"], on_event=self.event)
-        return {"halted": False, "observations": observations}
+        return {
+            "halted": False,
+            "observations": observations,
+            "context_state": ctx.to_state(),
+        }
 
     # ── Node 5: LangChain ChatOpenAI Tool-Calling Planning Step ──────────────
 
+    def _resolve_bound_tools(self, state: MaritimeAgentState) -> list[Any]:
+        allowed_set = set(state.get("allowed_names") or [])
+        as_lc = getattr(self.tools, "as_langchain_tools", None)
+        if callable(as_lc) and callable(getattr(self.client, "ainvoke_with_tools", None)):
+            return as_lc(allowed_names=allowed_set)
+        return to_openai_tools(state.get("catalog") or [])
+
     async def _node_plan_step(self, state: MaritimeAgentState) -> MaritimeAgentState:
-        assert self._ctx is not None
-        ctx = self._ctx
+        ctx = AgentContextManager.from_state(state["context_state"])
         self.event("planning", round=len(ctx.tool_turns) + 1)
         messages = ctx.build_tool_messages(
             state["planner_prompt"],
@@ -348,7 +370,7 @@ class MaritimeLangGraphAgent:
         if callable(async_fn):
             turn = await async_fn(
                 to_langchain_messages(messages),
-                self._bound_tools,
+                self._resolve_bound_tools(state),
                 thinking=False,
             )
         else:
@@ -359,28 +381,93 @@ class MaritimeLangGraphAgent:
                 thinking=False,
             )
         ctx.record_usage(turn.get("usage"))
-        calls = turn.get("tool_calls") or []
+        calls = list(turn.get("tool_calls") or [])
+        raw_calls = list(turn.get("raw_tool_calls") or [])
+        existing_ids = {c.get("id") for c in calls if isinstance(c, dict) and c.get("id")}
+        for idx, inv in enumerate(turn.get("invalid_tool_calls") or []):
+            if not isinstance(inv, dict):
+                continue
+            inv_id = str(inv.get("id") or f"invalid_call_{len(calls) + idx}")
+            if inv_id in existing_ids:
+                continue
+            existing_ids.add(inv_id)
+            inv_name = str(inv.get("name") or "")
+            inv_args = inv.get("args") if "args" in inv else inv.get("arguments")
+            inv_err = str(
+                inv.get("error") or inv.get("invalid_error") or "工具调用参数格式无效"
+            )
+            calls.append(
+                {
+                    "id": inv_id,
+                    "name": inv_name,
+                    "arguments": inv_args,
+                    "invalid_error": f"工具调用参数解析失败：{inv_err}",
+                }
+            )
+            raw_calls.append(
+                {
+                    "id": inv_id,
+                    "type": "function",
+                    "function": {
+                        "name": inv_name or "invalid_tool",
+                        "arguments": (
+                            inv_args
+                            if isinstance(inv_args, str)
+                            else json.dumps(
+                                inv_args if inv_args is not None else {},
+                                ensure_ascii=False,
+                            )
+                        ),
+                    },
+                }
+            )
+
         content = (turn.get("content") or "").strip()
         if not calls:
+            if turn.get("finish_reason") not in (None, "stop"):
+                content = ""
             return {
                 "direct_reply": content,
                 "pending_content": "",
                 "pending_tool_calls": [],
                 "pending_raw_tool_calls": [],
+                "context_state": ctx.to_state(),
             }
         return {
             "pending_content": turn.get("content") or "",
             "pending_tool_calls": calls,
-            "pending_raw_tool_calls": turn.get("raw_tool_calls") or [],
+            "pending_raw_tool_calls": raw_calls,
+            "context_state": ctx.to_state(),
         }
 
     # ── Node 6: Parallel Read-Only / Serial Shell Tool Execution ─────────────
 
-    async def _invoke_one(self, name: str, arguments: dict):
+    async def _invoke_one(
+        self,
+        name: str,
+        arguments: dict,
+        semaphore: asyncio.Semaphore | None = None,
+    ):
         self.event("tool_running", tool=name)
         try:
-            output = await self.tools.call(name, arguments)
+            if semaphore is not None:
+                async with semaphore:
+                    output = await asyncio.wait_for(
+                        self.tools.call(name, arguments),
+                        timeout=TOOL_TIMEOUT_SECONDS,
+                    )
+            else:
+                output = await asyncio.wait_for(
+                    self.tools.call(name, arguments),
+                    timeout=TOOL_TIMEOUT_SECONDS,
+                )
             return output, tool_sources(output, name), None
+        except TimeoutError:
+            return (
+                None,
+                [],
+                f"工具 {name} 执行超时（超过 {int(TOOL_TIMEOUT_SECONDS)} 秒）",
+            )
         except Exception as exc:
             return None, [], error_message(exc)
 
@@ -417,21 +504,53 @@ class MaritimeLangGraphAgent:
     async def _node_execute_tools(
         self, state: MaritimeAgentState
     ) -> MaritimeAgentState:
-        assert self._ctx is not None
-        ctx = self._ctx
+        ctx = AgentContextManager.from_state(state["context_state"])
         calls = state.get("pending_tool_calls") or []
         allowed_names = set(state.get("allowed_names") or [])
         observations = list(state.get("observations") or [])
         evidence = list(state.get("evidence") or [])
+
+        raw_tool_calls = list(state.get("pending_raw_tool_calls") or [])
+        if len(raw_tool_calls) != len(calls):
+            raw_tool_calls = []
+            for idx, call in enumerate(calls):
+                cid = str(call.get("id") or f"call_{idx}")
+                cname = str(call.get("name") or "invalid_tool")
+                cargs = call.get("arguments")
+                raw_tool_calls.append(
+                    {
+                        "id": cid,
+                        "type": "function",
+                        "function": {
+                            "name": cname,
+                            "arguments": (
+                                cargs
+                                if isinstance(cargs, str)
+                                else json.dumps(
+                                    cargs if cargs is not None else {},
+                                    ensure_ascii=False,
+                                )
+                            ),
+                        },
+                    }
+                )
+        else:
+            normalized_raw: list[dict] = []
+            for idx, (call, raw) in enumerate(zip(calls, raw_tool_calls, strict=True)):
+                cid = str(call.get("id") or raw.get("id") or f"call_{idx}")
+                normalized_raw.append({**raw, "id": cid})
+            raw_tool_calls = normalized_raw
 
         preflight: list[tuple[dict, str | None]] = []
         runnable_indices: list[int] = []
         batch_seen: set[str] = set()
 
         for idx, call in enumerate(calls):
-            name = call.get("name", "")
+            name = str(call.get("name") or "")
             arguments = call.get("arguments")
-            if name not in allowed_names or not isinstance(arguments, dict):
+            if call.get("invalid_error"):
+                preflight.append((call, str(call["invalid_error"])))
+            elif name not in allowed_names or not isinstance(arguments, dict):
                 preflight.append((call, "工具不存在、未被允许或参数格式无效"))
             elif not self.web_search and is_web_tool(name):
                 preflight.append((call, "联网搜索已关闭"))
@@ -454,9 +573,14 @@ class MaritimeLangGraphAgent:
         outcomes: dict[int, tuple[object | None, list[dict], str | None]] = {}
 
         if len(runnable_indices) > 1 and not has_shell:
+            semaphore = asyncio.Semaphore(MAX_PARALLEL_TOOLS)
             results = await asyncio.gather(
                 *(
-                    self._invoke_one(calls[i]["name"], calls[i]["arguments"])
+                    self._invoke_one(
+                        calls[i]["name"],
+                        calls[i]["arguments"],
+                        semaphore=semaphore,
+                    )
                     for i in runnable_indices
                 )
             )
@@ -469,8 +593,8 @@ class MaritimeLangGraphAgent:
 
         tool_cards: list[tuple[str, dict]] = []
         for idx, (call, pre_error) in enumerate(preflight):
-            call_id = call["id"]
-            name = call.get("name", "")
+            call_id = raw_tool_calls[idx]["id"]
+            name = str(call.get("name") or "")
             arguments = (
                 call.get("arguments") if isinstance(call.get("arguments"), dict) else {}
             )
@@ -518,7 +642,7 @@ class MaritimeLangGraphAgent:
 
         ctx.append_tool_turn(
             state.get("pending_content") or "",
-            state.get("pending_raw_tool_calls") or [],
+            raw_tool_calls,
             tool_cards,
         )
         return {
@@ -527,6 +651,7 @@ class MaritimeLangGraphAgent:
             "pending_content": "",
             "pending_tool_calls": [],
             "pending_raw_tool_calls": [],
+            "context_state": ctx.to_state(),
         }
 
     # ── Node 7: Verbatim Citation Synthesis & Fallback ───────────────────────
@@ -543,18 +668,21 @@ class MaritimeLangGraphAgent:
         return artifacts
 
     async def _node_synthesize(self, state: MaritimeAgentState) -> MaritimeAgentState:
-        assert self._ctx is not None
-        ctx = self._ctx
+        ctx = AgentContextManager.from_state(state["context_state"])
         question = state["effective_question"]
         observations = state.get("observations") or []
         evidence = state.get("evidence") or []
         direct_reply = state.get("direct_reply") or ""
+        skill_instructions = state.get("skill_instructions") or ""
         artifacts = self._collect_artifacts(observations)
         primary_evidence = [s for s in evidence if source_is_primary_enough(s)]
         summary = ctx.synthesis_summary() if ctx.step_count > 0 else None
         local_docs = state.get("compact_docs") or None
 
-        used_shell = any(obs.get("tool") == "native__shell" for obs in observations)
+        used_shell = any(
+            obs.get("tool") == "native__shell" and "error" not in obs
+            for obs in observations
+        )
         thinking_enabled = getattr(getattr(self.client, "config", None), "thinking", False)
         evidence_issue: tuple[str, str, list[str]] | None = None
 
@@ -567,6 +695,7 @@ class MaritimeLangGraphAgent:
                 primary_evidence,
                 generated_files=artifacts,
                 execution_summary=summary,
+                skill_instructions=skill_instructions,
             )
             if produced is not None:
                 data, ids = produced
@@ -604,6 +733,7 @@ class MaritimeLangGraphAgent:
                 generated_files=artifacts,
                 evidence=primary_evidence or None,
                 local_knowledge_documents=local_docs,
+                skill_instructions=skill_instructions,
             )
             result["citations"] = []
             if evidence_issue is not None:
@@ -620,6 +750,8 @@ class MaritimeLangGraphAgent:
             route=route,
             observations=observations,
             evidence=evidence,
+            ctx=ctx,
+            loaded_skills=state.get("loaded_skills") or [],
         )
         return {"route": route, "final_result": final}
 
@@ -631,9 +763,9 @@ class MaritimeLangGraphAgent:
         route: str,
         observations: list[dict],
         evidence: list[dict],
+        ctx: AgentContextManager,
+        loaded_skills: list[str],
     ) -> dict[str, Any]:
-        assert self._ctx is not None
-        ctx = self._ctx
         if result.get("validation") == "passed" and result.get("citations"):
             mode = "evidence"
         elif observations:
@@ -641,6 +773,11 @@ class MaritimeLangGraphAgent:
         else:
             mode = "general_knowledge"
         cfg = getattr(self.client, "config", None)
+        prompt_tokens = ctx.total_prompt_tokens
+        cache_hit_tokens = ctx.total_cache_hit_tokens
+        cache_hit_rate = (
+            round(cache_hit_tokens / prompt_tokens, 4) if prompt_tokens > 0 else 0.0
+        )
         result.update(
             question=question,
             route=route,
@@ -652,24 +789,33 @@ class MaritimeLangGraphAgent:
                 "total_steps": ctx.step_count,
                 "compaction_count": ctx.compaction_count,
                 "orchestrator": "langgraph",
+                "prompt_tokens": prompt_tokens,
+                "cache_hit_tokens": cache_hit_tokens,
+                "cache_hit_rate": cache_hit_rate,
             },
             request_options={
                 "model": getattr(cfg, "model", ""),
                 "thinking": getattr(cfg, "thinking", False),
                 "web_search": self.web_search,
-                "skills": list(self.loaded_skills),
+                "skills": list(loaded_skills),
             },
         )
         return result
 
-    async def answer(self, question: str) -> dict[str, Any]:
+    async def answer(
+        self, question: str, *, thread_id: str | None = None
+    ) -> dict[str, Any]:
         """Run one question through the compiled LangGraph StateGraph."""
-        run_thread_id = f"{self.thread_id or 'ephemeral'}:{uuid.uuid4().hex[:8]}"
+        config: dict[str, Any] = {
+            "recursion_limit": MAX_PLANNER_ROUNDS * 4 + 16,
+        }
+        if self.checkpointer is not None:
+            effective_thread_id = (
+                thread_id or self.thread_id or f"ephemeral:{uuid.uuid4().hex[:8]}"
+            )
+            config["configurable"] = {"thread_id": effective_thread_id}
         final_state = await self.graph.ainvoke(
             {"raw_question": question},
-            config={
-                "configurable": {"thread_id": run_thread_id},
-                "recursion_limit": MAX_PLANNER_ROUNDS * 4 + 16,
-            },
+            config=config,
         )
         return final_state["final_result"]

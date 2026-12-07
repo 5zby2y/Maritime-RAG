@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 
 from .citation import (
     general_answer_text,
@@ -52,13 +53,20 @@ class AnswerWriter:
     def set_skill_instructions(self, instructions: str) -> None:
         self.skill_instructions = instructions
 
-    def _with_skills(self, prompt: str) -> str:
-        if not self.skill_instructions:
+    def _with_skills(
+        self, prompt: str, skill_instructions: str | None = None
+    ) -> str:
+        instructions = (
+            self.skill_instructions
+            if skill_instructions is None
+            else skill_instructions
+        )
+        if not instructions:
             return prompt
         return (
             prompt
             + "\n\nSelected workflow skills (follow when applicable):\n"
-            + self.skill_instructions
+            + instructions
         )
 
     async def _invoke_json(self, prompt: str, inputs: dict) -> dict:
@@ -68,11 +76,17 @@ class AnswerWriter:
         return await asyncio.to_thread(self.client.complete_json, prompt, inputs)
 
     async def generate(
-        self, question, evidence, *, generated_files=None, execution_summary=None
+        self,
+        question,
+        evidence,
+        *,
+        generated_files=None,
+        execution_summary=None,
+        skill_instructions: str | None = None,
     ):
         """基于证据生成带逐字 quote 的结构化回答；校验失败时最多自动修复 2 次（保持前缀不变以复用 KV 缓存）。"""
         self.event("generating")
-        prompt = self._with_skills(SYSTEM_PROMPT)
+        prompt = self._with_skills(SYSTEM_PROMPT, skill_instructions)
         inputs = {"question": question, "history": self.history, "evidence": evidence}
         if execution_summary:
             inputs["execution_summary"] = execution_summary
@@ -103,7 +117,11 @@ class AnswerWriter:
                     "previous_answer": response["data"],
                     "validation_error": str(exc),
                 }
-                response = await self._invoke_json(prompt, repair_inputs)
+                try:
+                    response = await self._invoke_json(prompt, repair_inputs)
+                except RuntimeError as repair_exc:
+                    validation_errors.append(str(repair_exc))
+                    break
                 response["data"] = restore_selected_quotes(response["data"], choices)
         return None, validation_errors
 
@@ -115,10 +133,11 @@ class AnswerWriter:
         generated_files: list[dict] | None = None,
         evidence: list[dict] | None = None,
         local_knowledge_documents: list | None = None,
+        skill_instructions: str | None = None,
     ) -> dict:
         """Produce a natural ChatGPT-style Markdown answer for direct chat or tool-execution results."""
         self.event("generating")
-        prompt = self._with_skills(REPLY_PROMPT)
+        prompt = self._with_skills(REPLY_PROMPT, skill_instructions)
         inputs: dict = {"question": question, "history": self.history}
         if local_knowledge_documents:
             inputs["local_knowledge_documents"] = local_knowledge_documents
@@ -127,7 +146,6 @@ class AnswerWriter:
         if evidence:
             inputs["evidence_excerpts"] = [
                 {
-                    "id": s.get("id"),
                     "title": s.get("title") or s.get("source_file"),
                     "text": (s.get("text") or "")[:3000],
                 }
@@ -140,7 +158,22 @@ class AnswerWriter:
                 if isinstance(item, dict)
             ]
         response = await self._invoke_json(prompt, inputs)
-        answer = general_answer_text(response["data"])
+        try:
+            answer = general_answer_text(response["data"])
+        except ValueError:
+            raw_answer = (
+                response["data"].get("answer")
+                if isinstance(response.get("data"), dict)
+                else None
+            )
+            if isinstance(raw_answer, str):
+                cleaned = re.sub(r"[ \t]*\[S[^\]]*\]", "", raw_answer).strip()
+                if cleaned:
+                    answer = cleaned
+                else:
+                    raise
+            else:
+                raise
         return {
             "answer": answer,
             "status": "answered",

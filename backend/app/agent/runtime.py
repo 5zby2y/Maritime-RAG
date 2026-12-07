@@ -49,21 +49,26 @@ class AgentHarness:
                 register_native_tools(tools)
                 mcp = MCPToolAdapter(tools, mcp_tools)
                 client = self.client_factory(self.models.select(options))
-                agent = AgentLoop(
-                    tools,
-                    client,
-                    history=history,
-                    on_event=emit,
-                    web_search=options["web_search"],
-                    skills=options["skills"],
-                    discover_tools=mcp.discover,
-                    thread_id=sid,
-                )
-                result = await agent.answer(question)
-                result["service_warnings"] = dict(mcp_tools.errors)
-                self.repository.append(sid, question, result)
-                saved = True
-                emit({"stage": "complete"})
+                try:
+                    agent = AgentLoop(
+                        tools,
+                        client,
+                        history=history,
+                        on_event=emit,
+                        web_search=options["web_search"],
+                        skills=options["skills"],
+                        discover_tools=mcp.discover,
+                        thread_id=sid,
+                    )
+                    result = await agent.answer(question)
+                    result["service_warnings"] = dict(mcp_tools.errors)
+                    self.repository.append(sid, question, result)
+                    saved = True
+                    emit({"stage": "complete"})
+                finally:
+                    aclose = getattr(client, "aclose", None)
+                    if callable(aclose):
+                        await aclose()
         except asyncio.CancelledError:
             if not saved:
                 raise

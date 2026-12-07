@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 from psycopg.rows import dict_row
 
 from .query_rewrite import is_comparison_question
+
+logger = logging.getLogger(__name__)
 
 RERANK_PROMPT = """你是检索证据重排器，请从 candidates 中挑选与 question 最直接相关的证据（最多 top_k 条），按相关性从高到低排序。
 规则：
@@ -61,10 +64,14 @@ def _llm_rerank(
         }
         for i, row in enumerate(results)
     ]
-    response = _fast_json(client)(
-        RERANK_PROMPT,
-        {"question": question, "top_k": top_k, "candidates": payload},
-    )
+    try:
+        response = _fast_json(client)(
+            RERANK_PROMPT,
+            {"question": question, "top_k": top_k, "candidates": payload},
+        )
+    except RuntimeError as exc:
+        logger.warning("LLM rerank degraded to baseline: %s", exc)
+        return results[:top_k], False
     ids = response["data"].get("ids")
     lookup = {f"C{i + 1}": row for i, row in enumerate(results)}
     if (
@@ -109,10 +116,14 @@ def _plan_comparison_queries(engine, client, question: str, run_id: str) -> list
         )
         documents = cur.fetchall()
 
-    response = _fast_json(client)(
-        COMPARE_PLAN_PROMPT,
-        {"question": question, "documents": _compact_documents(documents)},
-    )
+    try:
+        response = _fast_json(client)(
+            COMPARE_PLAN_PROMPT,
+            {"question": question, "documents": _compact_documents(documents)},
+        )
+    except RuntimeError as exc:
+        logger.warning("Comparison query planning degraded to baseline: %s", exc)
+        return None
     queries = response["data"].get("queries")
     allowed = {d["source_file"] for d in documents}
     if not isinstance(queries, list) or not 2 <= len(queries) <= 3:
@@ -141,23 +152,27 @@ def _rerank_comparison_candidates(
     top_k: int,
 ) -> tuple[list[str], bool]:
     """用轻量 LLM 对多文档 RRF 合并结果做精排，并强制校验结果必须覆盖被比较的每一份资料。"""
-    rerank_response = _fast_json(client)(
-        COMPARE_RERANK_PROMPT,
-        {
-            "question": question,
-            "top_k": top_k,
-            "candidates": [
-                {
-                    "id": f"C{i + 1}",
-                    "source_file": candidates[cid]["row"]["source_file"],
-                    "text": "\n".join(candidates[cid]["row"]["section_path"])
-                    + "\n"
-                    + candidates[cid]["row"]["text"],
-                }
-                for i, cid in enumerate(ordered)
-            ],
-        },
-    )
+    try:
+        rerank_response = _fast_json(client)(
+            COMPARE_RERANK_PROMPT,
+            {
+                "question": question,
+                "top_k": top_k,
+                "candidates": [
+                    {
+                        "id": f"C{i + 1}",
+                        "source_file": candidates[cid]["row"]["source_file"],
+                        "text": "\n".join(candidates[cid]["row"].get("section_path") or [])
+                        + "\n"
+                        + candidates[cid]["row"]["text"],
+                    }
+                    for i, cid in enumerate(ordered)
+                ],
+            },
+        )
+    except RuntimeError as exc:
+        logger.warning("Comparison rerank degraded to RRF order: %s", exc)
+        return ordered, False
     ids = rerank_response["data"].get("ids")
     lookup = {f"C{i + 1}": cid for i, cid in enumerate(ordered)}
     if (
@@ -216,11 +231,19 @@ def retrieve_evidence(
     # 2. 跨文档比较：拆解为单文档子查询；拆不出有效方案时优雅退回基线/单路精排
     queries = _plan_comparison_queries(engine, client, question, baseline["run_id"])
     if not queries or requested_top_k < len(queries):
-        return (
-            _reranked_response(client, question, baseline, requested_top_k)
-            if rerank and not queries
-            else baseline
-        )
+        if rerank and not queries:
+            target_candidates = rerank_candidates or min(
+                100, max(12, requested_top_k * 3)
+            )
+            if (
+                len(baseline["results"]) <= requested_top_k
+                and target_candidates > requested_top_k
+            ):
+                baseline = engine.search(
+                    question, **{**options, "top_k": target_candidates}
+                )
+            return _reranked_response(client, question, baseline, requested_top_k)
+        return baseline
 
     # 3. 逐文档做双路检索并用 RRF 融合，每份资料至少保留第 1 名作为保底候选
     candidates: dict = {}

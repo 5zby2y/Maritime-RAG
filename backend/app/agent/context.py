@@ -176,6 +176,9 @@ class AgentContextManager:
     step_count: int = 0
     consecutive_failures: int = 0
     last_prompt_tokens: int = 0
+    total_prompt_tokens: int = 0
+    total_cache_hit_tokens: int = 0
+    total_completion_tokens: int = 0
     last_call_key: str | None = None
     readonly_called: set[str] = field(default_factory=set)
 
@@ -194,6 +197,63 @@ class AgentContextManager:
             history=trimmed_history,
             compact_trigger_tokens=compact_trigger_tokens,
             recent_window=recent_window,
+        )
+
+    def to_state(self) -> dict[str, Any]:
+        """Serialize full context state into a JSON/msgpack-safe dict for LangGraph checkpoints."""
+        return {
+            "question": self.question,
+            "history": [dict(m) for m in self.history],
+            "compact_trigger_tokens": self.compact_trigger_tokens,
+            "compact_trigger_steps": self.compact_trigger_steps,
+            "recent_window": self.recent_window,
+            "compacted_memory": (
+                dict(self.compacted_memory)
+                if isinstance(self.compacted_memory, dict)
+                else None
+            ),
+            "working_steps": list(self.working_steps),
+            "tool_turns": [list(turn) for turn in self.tool_turns],
+            "compaction_count": self.compaction_count,
+            "step_count": self.step_count,
+            "consecutive_failures": self.consecutive_failures,
+            "last_prompt_tokens": self.last_prompt_tokens,
+            "total_prompt_tokens": self.total_prompt_tokens,
+            "total_cache_hit_tokens": self.total_cache_hit_tokens,
+            "total_completion_tokens": self.total_completion_tokens,
+            "last_call_key": self.last_call_key,
+            "readonly_called": sorted(self.readonly_called),
+        }
+
+    @classmethod
+    def from_state(cls, data: dict[str, Any]) -> AgentContextManager:
+        """Restore an AgentContextManager instance from serialized LangGraph state."""
+        return cls(
+            question=str(data.get("question") or ""),
+            history=[dict(m) for m in (data.get("history") or [])],
+            compact_trigger_tokens=int(
+                data.get("compact_trigger_tokens", COMPACT_TRIGGER_TOKENS)
+            ),
+            compact_trigger_steps=int(
+                data.get("compact_trigger_steps", COMPACT_TRIGGER_STEPS)
+            ),
+            recent_window=int(data.get("recent_window", RECENT_RAW_WINDOW)),
+            compacted_memory=(
+                dict(data["compacted_memory"])
+                if isinstance(data.get("compacted_memory"), dict)
+                else None
+            ),
+            working_steps=list(data.get("working_steps") or []),
+            tool_turns=[list(turn) for turn in (data.get("tool_turns") or [])],
+            compaction_count=int(data.get("compaction_count", 0)),
+            step_count=int(data.get("step_count", 0)),
+            consecutive_failures=int(data.get("consecutive_failures", 0)),
+            last_prompt_tokens=int(data.get("last_prompt_tokens", 0)),
+            total_prompt_tokens=int(data.get("total_prompt_tokens", 0)),
+            total_cache_hit_tokens=int(data.get("total_cache_hit_tokens", 0)),
+            total_completion_tokens=int(data.get("total_completion_tokens", 0)),
+            last_call_key=data.get("last_call_key"),
+            readonly_called=set(data.get("readonly_called") or []),
         )
 
     def check_duplicate(self, name: str, arguments: dict) -> str | None:
@@ -280,10 +340,18 @@ class AgentContextManager:
         self.tool_turns.append(turn)
 
     def record_usage(self, usage: dict | None) -> None:
-        if isinstance(usage, dict):
-            prompt_tokens = usage.get("prompt_tokens")
-            if isinstance(prompt_tokens, int) and prompt_tokens > 0:
-                self.last_prompt_tokens = prompt_tokens
+        if not isinstance(usage, dict):
+            return
+        prompt_tokens = usage.get("prompt_tokens")
+        if isinstance(prompt_tokens, int) and prompt_tokens > 0:
+            self.last_prompt_tokens = prompt_tokens
+            self.total_prompt_tokens += prompt_tokens
+        cache_hit = usage.get("prompt_cache_hit_tokens")
+        if isinstance(cache_hit, int) and cache_hit > 0:
+            self.total_cache_hit_tokens += cache_hit
+        completion_tokens = usage.get("completion_tokens")
+        if isinstance(completion_tokens, int) and completion_tokens > 0:
+            self.total_completion_tokens += completion_tokens
 
     def build_tool_messages(
         self,
