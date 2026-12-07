@@ -428,16 +428,27 @@ class AgentContextManager:
                 kept_steps=len(recent),
             )
         try:
-            planner = getattr(client, "complete_planning_json", None) or client.complete_json
-            response = await asyncio.to_thread(
-                planner,
-                COMPACT_PROMPT,
-                {
-                    "question": self.question,
-                    "previous_memory": self.compacted_memory,
-                    "older_steps": older,
-                },
-            )
+            async_planner = getattr(client, "ainvoke_planning_json", None)
+            if callable(async_planner):
+                response = await async_planner(
+                    COMPACT_PROMPT,
+                    {
+                        "question": self.question,
+                        "previous_memory": self.compacted_memory,
+                        "older_steps": older,
+                    },
+                )
+            else:
+                planner = getattr(client, "complete_planning_json", None) or client.complete_json
+                response = await asyncio.to_thread(
+                    planner,
+                    COMPACT_PROMPT,
+                    {
+                        "question": self.question,
+                        "previous_memory": self.compacted_memory,
+                        "older_steps": older,
+                    },
+                )
             data = response["data"]
             if not any(
                 k in data for k in ("goal_progress", "verified_facts", "open_items")

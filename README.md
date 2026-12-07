@@ -1,6 +1,21 @@
-# Maritime-RAG
+# Maritime-RAG (LangChain + LangGraph Branch)
 
-海事知识检索与问答系统（React + TypeScript + Vite 前端 / FastAPI + PostgreSQL pgvector + DeepSeek 后端）。
+海事知识检索与多工具协同智能体系统（React + TypeScript + Vite 前端 / FastAPI + PostgreSQL pgvector + DeepSeek + **LangChain + LangGraph StateGraph** 后端）。
+
+> 本分支（`feat/langgraph-refactor`）使用 **LangChain (`ChatOpenAI` / `StructuredTool` / `BaseMessage`)** 与 **LangGraph (`StateGraph` / `MemorySaver`)** 重构了 Agent 编排层与异步 LLM 客户端；轻量级手写原生 Function Calling 版本保留在 `main` 分支。
+
+## LangGraph 状态图拓扑
+
+```mermaid
+flowchart TD
+    START --> load_skills_and_route
+    load_skills_and_route -->|寒暄直答| direct_reply --> END
+    load_skills_and_route -->|需要工具/检索| discover_context --> guard_and_compact
+    guard_and_compact -->|熔断/达上限| synthesize --> END
+    guard_and_compact -->|继续| plan_step
+    plan_step -->|有 tool_calls| execute_tools --> guard_and_compact
+    plan_step -->|无 tool_calls| synthesize
+```
 
 ## 快速启动
 
@@ -64,7 +79,7 @@ Maritime-RAG/
         ├── api/                 # chat_router、knowledge_router、schemas、middleware、exception_handlers
         ├── services/            # chat_service、job_manager、knowledge_service
         ├── rag/                 # channels、neighbors、retriever、query_rewrite、comparison、citation、writer
-        ├── agent/               # runtime、loop（完成驱动循环）、context（长任务压缩与熔断）、routing、skills
+        ├── agent/               # runtime、graph（LangGraph StateGraph 编排）、loop（兼容门面）、context（长任务压缩与熔断）、routing、skills
         ├── tools/               # registry、native_tools、knowledge_tool、shell_tool、deepseek_mcp、ais_mcp
         ├── infra/               # db、ais_db、conversation_repo、document_repo、llm_client、mcp_client、embedding_client、model_cache、token_counter、storage、deepseek_web
         └── ingestion/           # models、cleaner、assets、parser、chunker、embedder、indexer、pipeline

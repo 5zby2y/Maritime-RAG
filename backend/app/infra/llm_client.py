@@ -1,25 +1,31 @@
-"""DeepSeek chat completions HTTP client and model configuration."""
+"""LangChain ChatOpenAI-backed DeepSeek client and model configuration."""
+
+from __future__ import annotations
 
 import json
 import logging
-import math
 import os
 import threading
-import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import Any
 
-import requests
+from langchain_core.messages import (
+    AIMessage,
+    BaseMessage,
+    HumanMessage,
+    SystemMessage,
+    ToolMessage,
+)
+from langchain_openai import ChatOpenAI
 
 from ..core.config import ENV_FILE, read_env
 
 logger = logging.getLogger(__name__)
 
-API_URL = "https://api.deepseek.com/chat/completions"
-RETRY_STATUS = frozenset((429, 500, 502, 503, 504))
+API_BASE_URL = "https://api.deepseek.com"
+API_URL = f"{API_BASE_URL}/chat/completions"
 RETRY_ATTEMPTS = 2
-RETRY_BASE_DELAY = 1.5
-RETRY_MAX_DELAY = 30.0
 DEFAULT_MAX_TOKENS = 8192
 DEFAULT_THINKING_MAX_TOKENS = 32768
 MAX_OUTPUT_TOKENS_LIMIT = 393216
@@ -107,148 +113,253 @@ class DeepSeekConfig:
         )
 
 
-def _retry_after(response) -> float | None:
-    value = response.headers.get("Retry-After", "")
-    try:
-        seconds = float(value)
-        return (
-            min(max(seconds, 0.0), RETRY_MAX_DELAY) if math.isfinite(seconds) else None
+def to_langchain_messages(messages: list[dict | BaseMessage]) -> list[BaseMessage]:
+    """Convert OpenAI-style dict messages into LangChain BaseMessage objects preserving tool_call_ids."""
+    result: list[BaseMessage] = []
+    for item in messages:
+        if isinstance(item, BaseMessage):
+            result.append(item)
+            continue
+        role = item.get("role")
+        content = str(item.get("content") or "")
+        if role == "system":
+            result.append(SystemMessage(content=content))
+        elif role == "user":
+            result.append(HumanMessage(content=content))
+        elif role == "assistant":
+            lc_tool_calls = []
+            for raw in item.get("tool_calls") or []:
+                if isinstance(raw, dict) and "function" in raw:
+                    fn = raw["function"]
+                    raw_args = fn.get("arguments") or "{}"
+                    try:
+                        parsed_args = (
+                            json.loads(raw_args)
+                            if isinstance(raw_args, str)
+                            else raw_args
+                        )
+                    except ValueError:
+                        parsed_args = {}
+                    lc_tool_calls.append(
+                        {
+                            "id": str(raw.get("id") or ""),
+                            "name": str(fn.get("name") or ""),
+                            "args": parsed_args if isinstance(parsed_args, dict) else {},
+                            "type": "tool_call",
+                        }
+                    )
+                elif isinstance(raw, dict) and "name" in raw:
+                    lc_tool_calls.append(
+                        {
+                            "id": str(raw.get("id") or ""),
+                            "name": str(raw["name"]),
+                            "args": raw.get("args") or raw.get("arguments") or {},
+                            "type": "tool_call",
+                        }
+                    )
+            result.append(AIMessage(content=content, tool_calls=lc_tool_calls))
+        elif role == "tool":
+            result.append(
+                ToolMessage(
+                    content=content,
+                    tool_call_id=str(item.get("tool_call_id") or ""),
+                )
+            )
+    return result
+
+
+def _extract_usage(message: AIMessage) -> dict[str, Any]:
+    """Normalize LangChain usage_metadata & DeepSeek token_usage (including KV cache hit tokens)."""
+    meta = message.response_metadata if isinstance(message.response_metadata, dict) else {}
+    token_usage = meta.get("token_usage") if isinstance(meta.get("token_usage"), dict) else {}
+    usage: dict[str, Any] = dict(token_usage)
+    um = getattr(message, "usage_metadata", None)
+    if isinstance(um, dict):
+        usage.setdefault("prompt_tokens", um.get("input_tokens", 0))
+        usage.setdefault("completion_tokens", um.get("output_tokens", 0))
+        usage.setdefault("total_tokens", um.get("total_tokens", 0))
+        details = um.get("input_token_details")
+        if isinstance(details, dict) and "cache_read" in details:
+            usage.setdefault("prompt_cache_hit_tokens", details["cache_read"])
+    return usage
+
+
+def _extract_content_text(message: AIMessage) -> str:
+    content = message.content
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+        return "".join(parts)
+    return str(content or "")
+
+
+def _parse_ai_tool_response(message: AIMessage, fallback_model: str) -> dict[str, Any]:
+    meta = message.response_metadata if isinstance(message.response_metadata, dict) else {}
+    parsed_calls: list[dict[str, Any]] = []
+    raw_calls: list[dict[str, Any]] = []
+    for call in message.tool_calls or []:
+        call_id = str(call.get("id") or "")
+        name = str(call.get("name") or "")
+        args = call.get("args")
+        args_dict = args if isinstance(args, dict) else {}
+        parsed_calls.append({"id": call_id, "name": name, "arguments": args_dict})
+        raw_calls.append(
+            {
+                "id": call_id,
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "arguments": json.dumps(args_dict, ensure_ascii=False),
+                },
+            }
         )
-    except (TypeError, ValueError):
-        return None
+    return {
+        "content": _extract_content_text(message),
+        "tool_calls": parsed_calls,
+        "raw_tool_calls": raw_calls,
+        "finish_reason": meta.get("finish_reason"),
+        "model": meta.get("model_name") or fallback_model,
+        "usage": _extract_usage(message),
+        "ai_message": message,
+    }
+
+
+def _parse_json_response(message: AIMessage, fallback_model: str) -> dict[str, Any]:
+    meta = message.response_metadata if isinstance(message.response_metadata, dict) else {}
+    finish_reason = meta.get("finish_reason")
+    if finish_reason not in (None, "stop"):
+        raise RuntimeError("DeepSeek 返回了不完整或无效的 JSON 回答")
+    try:
+        data = json.loads(_extract_content_text(message))
+        if not isinstance(data, dict):
+            raise TypeError("object expected")
+    except (ValueError, TypeError):
+        raise RuntimeError("DeepSeek 返回了不完整或无效的 JSON 回答") from None
+    return {
+        "data": data,
+        "model": meta.get("model_name") or fallback_model,
+        "usage": _extract_usage(message),
+    }
+
+
+def _wrap_llm_error(exc: Exception) -> RuntimeError:
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int):
+        return RuntimeError(f"DeepSeek HTTP {status}；请检查密钥、余额和模型权限")
+    return RuntimeError("DeepSeek 请求失败或超时；请检查网络")
 
 
 class DeepSeekClient:
+    """DeepSeek LLM adapter backed by LangChain ChatOpenAI (sync + native async)."""
+
     def __init__(self, config: DeepSeekConfig):
         self.config = config
+        self._models: dict[tuple[bool, bool], ChatOpenAI] = {}
 
-    def _post(self, payload: dict):
-        delay = RETRY_BASE_DELAY
-        for attempt in range(RETRY_ATTEMPTS + 1):
-            try:
-                response = requests.post(
-                    API_URL,
-                    json=payload,
-                    headers={"Authorization": "Bearer " + self.config.api_key},
-                    timeout=(15, self.config.timeout),
-                )
-            except requests.RequestException:
-                if attempt == RETRY_ATTEMPTS:
-                    raise RuntimeError("DeepSeek 请求失败或超时；请检查网络") from None
-                logger.warning(
-                    "DeepSeek 请求失败，%.1f 秒后重试（第 %d 次）", delay, attempt + 1
-                )
-                time.sleep(delay)
-                delay = min(delay * 2, RETRY_MAX_DELAY)
-                continue
-            if response.status_code == 200:
-                return response
-            if response.status_code not in RETRY_STATUS or attempt == RETRY_ATTEMPTS:
-                raise RuntimeError(
-                    f"DeepSeek HTTP {response.status_code}；请检查密钥、余额和模型权限"
-                )
-            instructed = _retry_after(response)
-            wait = delay if instructed is None else instructed
-            logger.warning(
-                "DeepSeek HTTP %d，%.1f 秒后重试（第 %d 次）",
-                response.status_code,
-                wait,
-                attempt + 1,
-            )
-            time.sleep(wait)
-            delay = min(max(delay, wait) * 2, RETRY_MAX_DELAY)
-        raise RuntimeError("DeepSeek 请求失败或超时；请检查网络")
+    def as_chat_model(
+        self, *, thinking: bool = False, json_mode: bool = False
+    ) -> ChatOpenAI:
+        key = (bool(thinking), bool(json_mode))
+        model = self._models.get(key)
+        if model is None:
+            kwargs: dict[str, Any] = {
+                "model": self.config.model,
+                "api_key": self.config.api_key,
+                "base_url": API_BASE_URL,
+                "temperature": 0.1,
+                "max_tokens": (
+                    self.config.thinking_max_tokens
+                    if thinking
+                    else self.config.max_tokens
+                ),
+                "timeout": self.config.timeout,
+                "max_retries": RETRY_ATTEMPTS,
+                "extra_body": {"thinking": {"type": "enabled" if thinking else "disabled"}},
+            }
+            if json_mode:
+                kwargs["model_kwargs"] = {"response_format": {"type": "json_object"}}
+            model = ChatOpenAI(**kwargs)
+            self._models[key] = model
+        return model
 
     def complete_json(
         self, system: str, inputs: dict, *, thinking: bool | None = None
     ) -> dict:
         use_thinking = self.config.thinking if thinking is None else thinking
-        payload = {
-            "model": self.config.model,
-            "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": json.dumps(inputs, ensure_ascii=False)},
-            ],
-            "response_format": {"type": "json_object"},
-            "stream": False,
-            "max_tokens": (
-                self.config.thinking_max_tokens
-                if use_thinking
-                else self.config.max_tokens
-            ),
-            "thinking": {"type": "enabled" if use_thinking else "disabled"},
-            "temperature": 0.1,
-        }
-        response = self._post(payload)
+        model = self.as_chat_model(thinking=use_thinking, json_mode=True)
+        messages = [
+            SystemMessage(content=system),
+            HumanMessage(content=json.dumps(inputs, ensure_ascii=False)),
+        ]
         try:
-            raw = response.json()
-            choice = raw["choices"][0]
-            if choice.get("finish_reason") != "stop":
-                raise ValueError("incomplete")
-            data = json.loads(choice["message"]["content"])
-            if not isinstance(data, dict):
-                raise TypeError("object expected")
-        except (ValueError, KeyError, IndexError, TypeError):
-            raise RuntimeError("DeepSeek 返回了不完整或无效的 JSON 回答") from None
-        return {
-            "data": data,
-            "model": raw.get("model", self.config.model),
-            "usage": raw.get("usage", {}),
-        }
+            response = model.invoke(messages)
+        except Exception as exc:
+            raise _wrap_llm_error(exc) from None
+        return _parse_json_response(response, self.config.model)
+
+    async def ainvoke_json(
+        self, system: str, inputs: dict, *, thinking: bool | None = None
+    ) -> dict:
+        """True async LangChain JSON completion (supports cooperative asyncio cancellation)."""
+        use_thinking = self.config.thinking if thinking is None else thinking
+        model = self.as_chat_model(thinking=use_thinking, json_mode=True)
+        messages = [
+            SystemMessage(content=system),
+            HumanMessage(content=json.dumps(inputs, ensure_ascii=False)),
+        ]
+        try:
+            response = await model.ainvoke(messages)
+        except Exception as exc:
+            raise _wrap_llm_error(exc) from None
+        return _parse_json_response(response, self.config.model)
 
     def complete_planning_json(self, system: str, inputs: dict) -> dict:
         """Keep short tool-routing JSON independent of answer thinking mode."""
         return self.complete_json(system, inputs, thinking=False)
 
+    async def ainvoke_planning_json(self, system: str, inputs: dict) -> dict:
+        """Async non-thinking JSON completion for context compaction and lightweight routing."""
+        return await self.ainvoke_json(system, inputs, thinking=False)
+
     def complete_with_tools(
         self,
-        messages: list[dict],
-        tools: list[dict],
+        messages: list[dict | BaseMessage],
+        tools: list[Any],
         *,
         thinking: bool = False,
     ) -> dict:
-        """Native OpenAI/DeepSeek Function Calling with parallel tool_calls support."""
-        payload: dict = {
-            "model": self.config.model,
-            "messages": messages,
-            "stream": False,
-            "max_tokens": (
-                self.config.thinking_max_tokens if thinking else self.config.max_tokens
-            ),
-            "thinking": {"type": "enabled" if thinking else "disabled"},
-            "temperature": 0.1,
-        }
-        if tools:
-            payload["tools"] = tools
-            payload["tool_choice"] = "auto"
-        response = self._post(payload)
+        """LangChain ChatOpenAI.bind_tools() synchronous tool-calling invocation."""
+        model = self.as_chat_model(thinking=thinking, json_mode=False)
+        runnable = model.bind_tools(tools, tool_choice="auto") if tools else model
+        lc_messages = to_langchain_messages(messages)
         try:
-            raw = response.json()
-            choice = raw["choices"][0]
-            message = choice["message"]
-            raw_calls = message.get("tool_calls") or []
-            parsed_calls = []
-            for item in raw_calls:
-                fn = item["function"]
-                args_raw = fn.get("arguments") or "{}"
-                args = json.loads(args_raw) if isinstance(args_raw, str) else args_raw
-                parsed_calls.append(
-                    {
-                        "id": item["id"],
-                        "name": fn["name"],
-                        "arguments": args if isinstance(args, dict) else {},
-                    }
-                )
-        except (ValueError, KeyError, IndexError, TypeError):
-            raise RuntimeError("DeepSeek 工具调用返回格式无效") from None
-        return {
-            "content": message.get("content") or "",
-            "tool_calls": parsed_calls,
-            "raw_tool_calls": raw_calls,
-            "finish_reason": choice.get("finish_reason"),
-            "model": raw.get("model", self.config.model),
-            "usage": raw.get("usage", {}),
-        }
+            response = runnable.invoke(lc_messages)
+        except Exception as exc:
+            raise _wrap_llm_error(exc) from None
+        return _parse_ai_tool_response(response, self.config.model)
+
+    async def ainvoke_with_tools(
+        self,
+        messages: list[dict | BaseMessage],
+        tools: list[Any],
+        *,
+        thinking: bool = False,
+    ) -> dict:
+        """LangChain ChatOpenAI.bind_tools() async tool-calling invocation."""
+        model = self.as_chat_model(thinking=thinking, json_mode=False)
+        runnable = model.bind_tools(tools, tool_choice="auto") if tools else model
+        lc_messages = to_langchain_messages(messages)
+        try:
+            response = await runnable.ainvoke(lc_messages)
+        except Exception as exc:
+            raise _wrap_llm_error(exc) from None
+        return _parse_ai_tool_response(response, self.config.model)
 
 
 class ModelProvider:

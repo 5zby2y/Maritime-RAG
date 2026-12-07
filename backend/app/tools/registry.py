@@ -7,6 +7,7 @@ from functools import partial
 from typing import Any, Literal
 
 from jsonschema import validate
+from langchain_core.tools import StructuredTool
 from pydantic import BaseModel, ValidationError
 
 ToolHandler = Callable[[Any], Awaitable[Any]]
@@ -30,6 +31,22 @@ class ToolSpec:
             self.schema
             if self.schema is not None
             else self.arguments.model_json_schema()
+        )
+
+    def to_langchain_tool(self) -> StructuredTool:
+        """Wrap this ToolSpec as a LangChain StructuredTool for bind_tools()."""
+        async def _invoke(**kwargs: Any) -> Any:
+            if self.arguments is not None:
+                parsed = self.arguments.model_validate(kwargs)
+                return await self.handler(parsed)
+            validate(kwargs, self.input_schema())
+            return await self.handler(kwargs)
+
+        return StructuredTool.from_function(
+            coroutine=_invoke,
+            name=self.name,
+            description=self.description,
+            args_schema=self.arguments if self.arguments is not None else self.schema,
         )
 
 
@@ -56,6 +73,16 @@ class ToolRegistry:
                 "source": tool.source,
             }
             for tool in self.tools.values()
+        ]
+
+    def as_langchain_tools(
+        self, *, allowed_names: set[str] | None = None
+    ) -> list[StructuredTool]:
+        """Return LangChain StructuredTool objects for ChatOpenAI.bind_tools()."""
+        return [
+            tool.to_langchain_tool()
+            for name, tool in self.tools.items()
+            if allowed_names is None or name in allowed_names
         ]
 
     async def call(self, name, arguments):

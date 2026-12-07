@@ -57,6 +57,7 @@ class AgentHarness:
                     web_search=options["web_search"],
                     skills=options["skills"],
                     discover_tools=mcp.discover,
+                    thread_id=sid,
                 )
                 result = await agent.answer(question)
                 result["service_warnings"] = dict(mcp_tools.errors)

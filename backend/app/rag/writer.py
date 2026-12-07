@@ -61,6 +61,12 @@ class AnswerWriter:
             + self.skill_instructions
         )
 
+    async def _invoke_json(self, prompt: str, inputs: dict) -> dict:
+        async_fn = getattr(self.client, "ainvoke_json", None)
+        if callable(async_fn):
+            return await async_fn(prompt, inputs)
+        return await asyncio.to_thread(self.client.complete_json, prompt, inputs)
+
     async def generate(
         self, question, evidence, *, generated_files=None, execution_summary=None
     ):
@@ -78,7 +84,7 @@ class AnswerWriter:
                     if isinstance(item, dict)
                 ]
             }
-        response = await asyncio.to_thread(self.client.complete_json, prompt, inputs)
+        response = await self._invoke_json(prompt, inputs)
         validation_errors = []
         for attempt in range(3):
             try:
@@ -97,11 +103,7 @@ class AnswerWriter:
                     "previous_answer": response["data"],
                     "validation_error": str(exc),
                 }
-                response = await asyncio.to_thread(
-                    self.client.complete_json,
-                    prompt,
-                    repair_inputs,
-                )
+                response = await self._invoke_json(prompt, repair_inputs)
                 response["data"] = restore_selected_quotes(response["data"], choices)
         return None, validation_errors
 
@@ -137,7 +139,7 @@ class AnswerWriter:
                 for item in generated_files
                 if isinstance(item, dict)
             ]
-        response = await asyncio.to_thread(self.client.complete_json, prompt, inputs)
+        response = await self._invoke_json(prompt, inputs)
         answer = general_answer_text(response["data"])
         return {
             "answer": answer,
