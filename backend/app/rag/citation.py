@@ -10,6 +10,7 @@ QUOTE_CHOICES_TOTAL = 300
 _SENTENCE_SPLIT_RE = re.compile(
     r"(?<=[。！？；;\n])\s*|(?<!\bReg)(?<!\bCh)(?<!\bNo)(?<!\bArt)(?<!\bSec)(?<!\bCirc)(?<!\bpara)(?<!\bFig)(?<=[.!?])\s+"
 )
+CITATION_TAG_RE = re.compile(r"\[S\d+(?:\s*[,，、]\s*S\d+)*\]")
 
 
 def _slice_span(span: str, max_len: int = QUOTE_CHOICE_LEN) -> list[str]:
@@ -103,7 +104,7 @@ def validate_answer(data: dict, evidence: list[dict]) -> tuple[dict, list[str]]:
         or not isinstance(limitations, str)
     ):
         raise ValueError("回答结构不符合约定")
-    if re.search(r"\[S[^\]]*\]", limitations):
+    if CITATION_TAG_RE.search(limitations):
         raise ValueError("不足说明不得自行插入引用编号")
     if status == "insufficient" and (claims or not limitations.strip()):
         raise ValueError("证据不足回答必须说明不足且不得附带事实结论")
@@ -119,7 +120,7 @@ def validate_answer(data: dict, evidence: list[dict]) -> tuple[dict, list[str]]:
         text = claim.get("text") if isinstance(claim, dict) else None
         if not isinstance(text, str) or not text.strip():
             raise ValueError("事实文本为空")
-        if re.search(r"\[S[^\]]*\]", text):
+        if CITATION_TAG_RE.search(text):
             raise ValueError("事实文本不得自行插入引用编号")
         citations, support = claim.get("citations"), claim.get("support")
         if (
@@ -168,7 +169,7 @@ def general_answer_text(data: dict) -> str:
     if (
         not isinstance(answer, str)
         or not answer.strip()
-        or re.search(r"\[S[^\]]*\]", answer)
+        or CITATION_TAG_RE.search(answer)
     ):
         raise ValueError("通用知识回答为空或包含不适用的资料引用")
     return answer.strip()

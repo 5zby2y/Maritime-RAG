@@ -12,6 +12,21 @@ from ..core.config import PROJECT_ROOT
 from ..infra.storage import LocalFileStorage
 
 SHELL_WORKSPACE = PROJECT_ROOT / "workspace"
+_SENSITIVE_ENV_PREFIXES = ("DEEPSEEK_", "EMBEDDING_", "PG", "DATABASE_", "DB_")
+_SENSITIVE_ENV_SUBSTRINGS = ("KEY", "SECRET", "TOKEN", "PASSWORD")
+
+
+def _sanitized_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
+    source = os.environ if base_env is None else base_env
+    cleaned: dict[str, str] = {}
+    for name, value in source.items():
+        upper = name.upper()
+        if upper.startswith(_SENSITIVE_ENV_PREFIXES) or any(
+            marker in upper for marker in _SENSITIVE_ENV_SUBSTRINGS
+        ):
+            continue
+        cleaned[name] = value
+    return cleaned
 
 
 class ShellExecutor:
@@ -22,7 +37,7 @@ class ShellExecutor:
         self.work_dir.mkdir(parents=True, exist_ok=True)
 
     async def run(self, argv: list[str], *, timeout: int = 30) -> dict:
-        if not argv or not 1 <= timeout <= 3600:
+        if not argv or not 1 <= timeout <= 180:
             raise ValueError("Shell 执行参数无效")
         self.work_dir.mkdir(parents=True, exist_ok=True)
         options = (
@@ -36,6 +51,7 @@ class ShellExecutor:
         process = await asyncio.create_subprocess_exec(
             *argv,
             cwd=self.work_dir,
+            env=_sanitized_env(),
             stdin=subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -62,9 +78,16 @@ class ShellExecutor:
         except TimeoutError:
             timed_out = True
             await self._terminate(process)
-            stdout, _ = await out_task
-            stderr, _ = await err_task
-            out_truncated = err_truncated = False
+            try:
+                (stdout, out_truncated), (stderr, err_truncated) = await asyncio.wait_for(
+                    asyncio.gather(out_task, err_task), timeout=2.0
+                )
+            except TimeoutError:
+                out_task.cancel()
+                err_task.cancel()
+                await asyncio.gather(out_task, err_task, return_exceptions=True)
+                stdout, stderr = "", ""
+                out_truncated = err_truncated = False
         except asyncio.CancelledError:
             await self._terminate(process)
             out_task.cancel()
@@ -113,7 +136,7 @@ class ShellArgs(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     command: str = Field(min_length=1)
     work_dir: str = Field(default=str(SHELL_WORKSPACE))
-    timeout: int = Field(default=60, ge=1, le=3600)
+    timeout: int = Field(default=60, ge=1, le=180)
     return_files: list[str] = Field(
         default_factory=list,
         max_length=10,

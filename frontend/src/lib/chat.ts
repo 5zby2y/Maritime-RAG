@@ -58,18 +58,18 @@ function createChat() {
     onCancelError: report,
     onMissingJob: async error => { const sid = state.session; if (sid) await select(sid); report(error); },
     onFinished: async (job, isCurrent) => {
-      if (!isCurrent()) return;
+      if (!isCurrent() || state.phase === 'mutating') return;
       patch({phase: 'loading'});
       try {
         const turns = await api<Answer[]>('/api/sessions/' + encodeURIComponent(state.session!));
-        if (!isCurrent()) return;
+        if (!isCurrent() || state.phase === 'mutating') return;
         patch({turns});
       } catch (error) {
-        if (!isCurrent()) return;
+        if (!isCurrent() || state.phase === 'mutating') return;
         if (job.result) patch({turns: [...state.turns, {...job.result, question: job.question}]});
         report(error);
       }
-      if (!isCurrent()) return;
+      if (!isCurrent() || state.phase === 'mutating') return;
       patch({job: null, phase: 'ready', status: jobLabel(job),
         failedQuestion: job.status === 'complete' ? '' : job.question});
       if (job.status !== 'complete' && !state.draft) setDraft(job.question);
@@ -127,7 +127,7 @@ function createChat() {
       else fresh();
     } catch (error) {
       if (generation !== view) return;
-      patch({phase: 'ready', status: '连接失败，请重新连接'}); report(error);
+      patch({phase: 'error', status: '连接失败，请重新连接'}); report(error);
     }
   }
   async function remove(session: string) {
@@ -141,9 +141,23 @@ function createChat() {
     try {
       const jobs = await api<Job[]>('/api/jobs?session=' + encodeURIComponent(session));
       for (const job of jobs) {
-        await api('/api/cancel', {job: job.id});
+        if (!job.id) continue;
+        try {
+          await api('/api/cancel', {job: job.id});
+        } catch (cancelErr) {
+          if ((cancelErr as {status?: number})?.status === 404) continue;
+          throw cancelErr;
+        }
         const deadline = Date.now() + 20000;
-        while (!terminal.has((await api<Job>('/api/jobs/' + job.id)).status)) {
+        let done = false;
+        while (!done) {
+          try {
+            const latest = await api<Job>('/api/jobs/' + encodeURIComponent(job.id));
+            if (terminal.has(latest.status)) { done = true; break; }
+          } catch (pollErr) {
+            if ((pollErr as {status?: number})?.status === 404) { done = true; break; }
+            throw pollErr;
+          }
           if (Date.now() > deadline) throw new Error('任务还在停止中，会话尚未删除，请稍后重试');
           await new Promise(resolve => setTimeout(resolve, 250));
         }

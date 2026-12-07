@@ -19,7 +19,7 @@ export async function api<T>(path: string, data?: unknown): Promise<T> {
     const value = await response.json().catch(() => {
       throw new ApiError('服务返回了无法读取的数据，请重新连接', response.status);
     });
-    if (!response.ok) throw new ApiError(value.error || '请求失败，请重试', response.status);
+    if (!response.ok) throw new ApiError(value?.error || '请求失败，请重试', response.status);
     return value as T;
   } catch (error) {
     if (error instanceof ApiError) throw error;

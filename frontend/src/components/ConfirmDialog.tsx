@@ -7,7 +7,13 @@ export default function ConfirmDialog({confirmation, onClose}: {
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
-    if (confirmation) dialog.current?.showModal(); else dialog.current?.close();
+    const el = dialog.current;
+    if (!el) return;
+    if (confirmation) {
+      if (!el.open) el.showModal();
+    } else if (el.open) {
+      el.close();
+    }
   }, [confirmation]);
   return (
     <dialog ref={dialog} className="confirm-dialog" onCancel={e => { e.preventDefault(); onClose(); }} onClick={e => { if (e.target === dialog.current) onClose(); }}>

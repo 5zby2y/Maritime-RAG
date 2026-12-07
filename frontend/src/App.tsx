@@ -22,7 +22,7 @@ export default function App() {
   const input = useRef<HTMLTextAreaElement>(null);
   const stick = useRef(true);
   const [showBottom, setShowBottom] = useState(false);
-  const locked = state.phase === 'loading' || state.phase === 'mutating';
+  const locked = state.phase === 'loading' || state.phase === 'mutating' || state.phase === 'sending';
   const selected = state.sessions.find(s => s.id === state.session);
   const active = !!state.job;
   useEffect(() => {
@@ -36,7 +36,7 @@ export default function App() {
   function select(id: string) { setSidebar(false); stick.current = true; void chat.select(id); }
   function remove(id: string) {
     const session = state.sessions.find(s => s.id === id);
-    setConfirmation({title: '删除这个会话？', description: '“' + session?.title + '”中的所有消息将被永久删除。如果正在生成回答，将先停止任务。此操作无法撤销。', run: () => chat.remove(id)});
+    setConfirmation({title: '删除这个会话？', description: '“' + (session?.title || '此会话') + '”中的所有消息将被永久删除。如果正在生成回答，将先停止任务。此操作无法撤销。', run: () => chat.remove(id)});
   }
   return <div className={'app-shell' + (sidebar ? ' sidebar-expanded' : '')}>
     <button className="sidebar-overlay" aria-label="关闭会话栏" tabIndex={-1} onClick={() => setSidebar(false)}/>
@@ -72,7 +72,7 @@ export default function App() {
       </div>
       <Composer state={state} chat={chat} input={input} showBottom={showBottom}
         onSend={() => { stick.current = true; chat.submit(); }}
-        onBottom={() => { stick.current = true; messages.current!.scrollTop = messages.current!.scrollHeight; }}/>
+        onBottom={() => { stick.current = true; messages.current!.scrollTo({top: messages.current!.scrollHeight, behavior: 'auto'}); }}/>
 
     </main>
     <ConfirmDialog confirmation={confirmation} onClose={() => setConfirmation(null)}/>

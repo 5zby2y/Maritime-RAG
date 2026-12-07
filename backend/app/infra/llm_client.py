@@ -4,6 +4,7 @@ import json
 import logging
 import math
 import os
+import random
 import threading
 import time
 from dataclasses import dataclass, field, replace
@@ -121,12 +122,13 @@ def _retry_after(response) -> float | None:
 class DeepSeekClient:
     def __init__(self, config: DeepSeekConfig):
         self.config = config
+        self.session = requests.Session()
 
     def _post(self, payload: dict):
         delay = RETRY_BASE_DELAY
         for attempt in range(RETRY_ATTEMPTS + 1):
             try:
-                response = requests.post(
+                response = self.session.post(
                     API_URL,
                     json=payload,
                     headers={"Authorization": "Bearer " + self.config.api_key},
@@ -135,10 +137,11 @@ class DeepSeekClient:
             except requests.RequestException:
                 if attempt == RETRY_ATTEMPTS:
                     raise RuntimeError("DeepSeek 请求失败或超时；请检查网络") from None
+                wait = delay * random.uniform(0.5, 1.0)
                 logger.warning(
-                    "DeepSeek 请求失败，%.1f 秒后重试（第 %d 次）", delay, attempt + 1
+                    "DeepSeek 请求失败，%.1f 秒后重试（第 %d 次）", wait, attempt + 1
                 )
-                time.sleep(delay)
+                time.sleep(wait)
                 delay = min(delay * 2, RETRY_MAX_DELAY)
                 continue
             if response.status_code == 200:
@@ -148,7 +151,9 @@ class DeepSeekClient:
                     f"DeepSeek HTTP {response.status_code}；请检查密钥、余额和模型权限"
                 )
             instructed = _retry_after(response)
-            wait = delay if instructed is None else instructed
+            wait = (
+                delay * random.uniform(0.5, 1.0) if instructed is None else instructed
+            )
             logger.warning(
                 "DeepSeek HTTP %d，%.1f 秒后重试（第 %d 次）",
                 response.status_code,
@@ -228,17 +233,31 @@ class DeepSeekClient:
             message = choice["message"]
             raw_calls = message.get("tool_calls") or []
             parsed_calls = []
-            for item in raw_calls:
+            for idx, item in enumerate(raw_calls):
                 fn = item["function"]
-                args_raw = fn.get("arguments") or "{}"
-                args = json.loads(args_raw) if isinstance(args_raw, str) else args_raw
-                parsed_calls.append(
-                    {
-                        "id": item["id"],
-                        "name": fn["name"],
-                        "arguments": args if isinstance(args, dict) else {},
-                    }
-                )
+                args_raw = fn.get("arguments")
+                call_id = str(item.get("id") or f"call_{idx}")
+                invalid_error: str | None = None
+                if args_raw is None or args_raw == "":
+                    args: object = {}
+                elif isinstance(args_raw, str):
+                    try:
+                        args = json.loads(args_raw)
+                    except ValueError:
+                        args = None
+                        invalid_error = "工具参数不是合法的 JSON 对象，请检查参数格式后重试"
+                else:
+                    args = args_raw
+                if invalid_error is None and not isinstance(args, dict):
+                    invalid_error = "工具参数必须是 JSON 对象（字典），请修正参数后重试"
+                entry: dict = {
+                    "id": call_id,
+                    "name": fn["name"],
+                    "arguments": args,
+                }
+                if invalid_error is not None:
+                    entry["invalid_error"] = invalid_error
+                parsed_calls.append(entry)
         except (ValueError, KeyError, IndexError, TypeError):
             raise RuntimeError("DeepSeek 工具调用返回格式无效") from None
         return {

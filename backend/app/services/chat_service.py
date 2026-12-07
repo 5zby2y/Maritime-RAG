@@ -2,7 +2,7 @@
 
 from ..agent.runtime import AgentHarness
 from ..core.config import CONFIG_DIR
-from ..core.exceptions import AppError
+from ..core.exceptions import AppError, NotFoundError
 from ..infra.conversation_repo import ConversationRepository
 from ..infra.llm_client import CHAT_MODELS
 from .job_manager import ChatWorker
@@ -62,7 +62,8 @@ class ChatService:
     def ask(self, sid, question, request_id=None, *, options=None):
         options = answer_options(options)
         with self.jobs.lock:
-            self.repository.turns(sid)
+            if not self.repository.exists(sid):
+                raise NotFoundError("会话不存在")
             return self.jobs.start(sid, question, request_id, options=options)
 
     def get_job(self, jid):
@@ -73,7 +74,8 @@ class ChatService:
             job = self.jobs.find_job_by_request(sid, request_id)
             return [job] if job else []
         with self.jobs.lock:
-            self.repository.turns(sid)
+            if not self.repository.exists(sid):
+                raise NotFoundError("会话不存在")
             return self.jobs.active_jobs(sid)
 
     def cancel_job(self, jid):

@@ -83,14 +83,18 @@ _TABLE_CATALOG = [
 
 _FORBIDDEN_SQL_RE = re.compile(
     r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|CREATE|GRANT|REVOKE|"
-    r"COPY|CALL|DO|EXECUTE|MERGE|VACUUM|ANALYZE|LOCK|SET\s+ROLE|RESET\s+ROLE)\b",
+    r"COPY|CALL|DO|EXECUTE|MERGE|VACUUM|ANALYZE|LOCK|SET\s+ROLE|RESET\s+ROLE|"
+    r"pg_read_file|pg_ls_dir|pg_stat_file|pg_sleep|lo_get|lo_export|dblink|"
+    r"pg_shadow|pg_authid)\b",
     re.IGNORECASE,
 )
 
 
 def _serialize(value: Any) -> Any:
-    if isinstance(value, (datetime, date)):
+    if isinstance(value, datetime):
         return value.isoformat(sep=" ")
+    if isinstance(value, date):
+        return value.isoformat()
     if isinstance(value, Decimal):
         return float(value)
     if isinstance(value, dict):
@@ -143,7 +147,13 @@ def _export_csv_file(filename: str, rows: list[dict]) -> dict[str, Any]:
     if not name or name in (".", "..") or not name.lower().endswith(".csv"):
         raise ValueError("export_csv 必须是以 .csv 结尾的文件名（如 track_212654000.csv）")
     WORKSPACE_DIR.mkdir(parents=True, exist_ok=True)
-    path = (WORKSPACE_DIR / name).resolve()
+    workspace_root = WORKSPACE_DIR.resolve()
+    target = WORKSPACE_DIR / name
+    if target.is_symlink():
+        raise ValueError("export_csv 不允许写入符号链接文件")
+    path = target.resolve()
+    if not path.is_relative_to(workspace_root):
+        raise ValueError("export_csv 路径超出 workspace 工作区")
     columns = list(rows[0].keys()) if rows else []
     with path.open("w", encoding="utf-8-sig", newline="") as stream:
         if columns:
@@ -462,7 +472,7 @@ class AISDatabase:
 
         if export_csv:
             full_rows = self._run_query(
-                f"SELECT * FROM ({cleaned}) AS _ais_q LIMIT {MAX_EXPORT_ROWS}"
+                f"SELECT * FROM (\n{cleaned}\n) AS _ais_q LIMIT {MAX_EXPORT_ROWS}"
             )
             return {
                 "database": AIS_DATABASE,
@@ -470,7 +480,9 @@ class AISDatabase:
                 "preview_rows": full_rows[: min(10, limit)],
             }
 
-        rows = self._run_query(f"SELECT * FROM ({cleaned}) AS _ais_q LIMIT {limit}")
+        rows = self._run_query(
+            f"SELECT * FROM (\n{cleaned}\n) AS _ais_q LIMIT {limit}"
+        )
         return {
             "database": AIS_DATABASE,
             "row_count": len(rows),

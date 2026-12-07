@@ -38,6 +38,7 @@ def download_artifact(artifact_id: str):
         path,
         media_type=mimetypes.guess_type(path.name)[0] or "application/octet-stream",
         filename=path.name,
+        headers={"X-Content-Type-Options": "nosniff"},
     )
 
 

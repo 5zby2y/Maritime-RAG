@@ -57,28 +57,45 @@ class ConversationRepository:
                 )
             ]
 
+    def exists(self, sid) -> bool:
+        with self.connect() as conn:
+            return (
+                conn.execute("SELECT 1 FROM sessions WHERE id=?", (sid,)).fetchone()
+                is not None
+            )
+
     def turns(self, sid):
         with self.connect() as conn:
             if not conn.execute(
                 "SELECT id FROM sessions WHERE id=?", (sid,)
             ).fetchone():
                 raise NotFoundError("会话不存在")
-            return [
-                dict(question=r["question"], **json.loads(r["result"]))
-                for r in conn.execute(
-                    "SELECT question,result FROM turns WHERE session_id=? ORDER BY id",
-                    (sid,),
-                )
-            ]
+            rows = []
+            for r in conn.execute(
+                "SELECT question,result FROM turns WHERE session_id=? ORDER BY id",
+                (sid,),
+            ):
+                try:
+                    parsed = json.loads(r["result"])
+                except (TypeError, ValueError):
+                    parsed = {}
+                if not isinstance(parsed, dict):
+                    parsed = {}
+                rows.append({**parsed, "question": r["question"]})
+            return rows
 
     def history(self, sid):
         history = []
         turns = [t for t in self.turns(sid) if t.get("status") != "invalid"]
         for turn in turns[-6:]:
+            question = str(turn.get("question") or "")[:2000]
+            answer = str(turn.get("answer") or "")[:4000]
+            if not question and not answer:
+                continue
             history.extend(
                 [
-                    {"role": "user", "content": turn["question"][:2000]},
-                    {"role": "assistant", "content": turn["answer"][:4000]},
+                    {"role": "user", "content": question},
+                    {"role": "assistant", "content": answer},
                 ]
             )
         return history

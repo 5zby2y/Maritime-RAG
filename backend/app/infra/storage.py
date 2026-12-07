@@ -12,6 +12,8 @@ from uuid import uuid4
 
 from ..core.config import DATA_DIR, GENERATED_DIR, PROJECT_ROOT
 
+MAX_ARTIFACT_BYTES = 50 * 1024 * 1024
+
 
 def sha256_file(path: Path, block_size: int = 4 * 1024 * 1024) -> str:
     digest = hashlib.sha256()
@@ -62,6 +64,8 @@ def resolve_source(value, *, project_root: Path = PROJECT_ROOT):
         return None
     root = Path(project_root).resolve()
     raw = str(value)
+    if raw.startswith(("\\\\", "//")):
+        raise ValueError("不支持网络共享路径")
     parts = (
         PureWindowsPath(raw).parts
         if "\\" in raw or PureWindowsPath(raw).drive
@@ -96,6 +100,8 @@ class LocalFileStorage:
             raise ValueError("只能发布 workspace 工作区内的文件")
         if not source.is_file():
             raise ValueError("只能返回文件")
+        if source.stat().st_size > MAX_ARTIFACT_BYTES:
+            raise ValueError("单个附件文件不能超过 50MB")
         artifact_id = uuid4().hex
         folder = GENERATED_DIR / artifact_id
         folder.mkdir(parents=True)

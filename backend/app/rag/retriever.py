@@ -14,7 +14,7 @@ from psycopg import sql
 from psycopg.rows import dict_row
 
 from ..infra.db import DatabaseConfig
-from ..infra.embedding_client import QueryEncoder
+from ..infra.embedding_client import QueryEncoder, RemoteEmbeddingBackend
 from ..infra.storage import resolve_source
 from .channels import (
     DEFAULT_RRF_K,
@@ -167,7 +167,13 @@ class SearchEngine:
     def _encode_query(self, run: dict, manifest: dict, query: str) -> str:
         with self._lock:
             self._ensure_encoder(run, manifest)
-            return _vector_literal(self._encoder.encode(query))
+            encoder = self._encoder
+            is_remote = isinstance(
+                getattr(encoder, "backend", None), RemoteEmbeddingBackend
+            )
+            if not is_remote:
+                return _vector_literal(encoder.encode(query))
+        return _vector_literal(encoder.encode(query))
 
     def _ensure_encoder(self, run: dict, manifest: dict) -> None:
         if (

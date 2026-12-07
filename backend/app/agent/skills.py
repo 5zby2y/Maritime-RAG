@@ -31,7 +31,7 @@ class SkillLoader:
                 continue
             try:
                 with path.open("rb") as stream:
-                    prefix = stream.read(8192).decode("utf-8")
+                    prefix = stream.read(8192).decode("utf-8", errors="ignore")
             except (OSError, UnicodeError):
                 continue
             name_match = re.search(

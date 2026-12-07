@@ -60,7 +60,7 @@ class ChatWorker:
             finished = [
                 k for k, j in self.jobs.items() if j["status"] not in ACTIVE_STATUSES
             ]
-            for key in finished[:-50]:
+            for key in finished[:-15]:
                 del self.jobs[key]
         threading.Thread(target=self.execute, args=(job, question), daemon=True).start()
         return jid
@@ -116,9 +116,12 @@ class ChatWorker:
             asyncio.run(work())
         except Exception as exc:
             with self.lock:
-                job.update(
-                    status="failed", error=error_message(exc), loop=None, task=None
-                )
+                if job["status"] in ACTIVE_STATUSES:
+                    job.update(
+                        status="failed", error=error_message(exc), loop=None, task=None
+                    )
+                else:
+                    job["loop"] = job["task"] = None
 
     def _snapshot(self, jid, job):
         return {"id": jid, **deepcopy({k: job[k] for k in PUBLIC_JOB_FIELDS})}

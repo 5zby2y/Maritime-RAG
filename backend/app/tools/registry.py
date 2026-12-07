@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from functools import partial
 from typing import Any, Literal
 
+from jsonschema import ValidationError as JsonSchemaValidationError
 from jsonschema import validate
 from pydantic import BaseModel, ValidationError
 
@@ -55,7 +56,7 @@ class ToolRegistry:
                 "input_schema": tool.input_schema(),
                 "source": tool.source,
             }
-            for tool in self.tools.values()
+            for tool in sorted(self.tools.values(), key=lambda item: item.name)
         ]
 
     async def call(self, name, arguments):
@@ -69,7 +70,12 @@ class ToolRegistry:
                 fields = [".".join(map(str, error["loc"])) for error in exc.errors()]
                 raise ValueError("工具参数无效：" + ", ".join(fields)) from None
         else:
-            validate(arguments, tool.input_schema())
+            try:
+                validate(arguments, tool.input_schema())
+            except JsonSchemaValidationError as exc:
+                path = ".".join(map(str, exc.absolute_path))
+                detail = f"{path}: {exc.message}" if path else exc.message
+                raise ValueError(f"工具参数无效：{detail[:240]}") from None
             parsed = arguments
         return await tool.handler(parsed)
 
@@ -105,18 +111,20 @@ class MCPToolAdapter:
 def tool_sources(output, name: str) -> list[dict]:
     """Normalize tool output into source records used by RAG citation validation."""
     if isinstance(output, dict) and isinstance(output.get("sources"), list):
-        return [dict(source) for source in output["sources"]]
+        return [
+            dict(source) for source in output["sources"] if isinstance(source, dict)
+        ]
     if name.startswith("ais__"):
         return [
             {
-                "text": json.dumps(output, ensure_ascii=False)[:14000],
+                "text": json.dumps(output, ensure_ascii=False, default=str)[:14000],
                 "title": f"AIS 数据库查询 ({name.removeprefix('ais__')})",
                 "source_type": "ais_database",
             }
         ]
     return [
         {
-            "text": json.dumps(output, ensure_ascii=False)[:12000],
+            "text": json.dumps(output, ensure_ascii=False, default=str)[:12000],
             "title": name,
             "source_type": "tool_result",
         }

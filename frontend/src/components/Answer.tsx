@@ -37,18 +37,20 @@ function webURL(raw?: string) {
   catch { return null; }
 }
 
-function inline(text: string, prefix: string): ReactNode[] {
-  return text.split(/(\*\*[^*]+\*\*|`[^`]+`|\[S\d+(?:\s*[,，、]\s*S\d+)*\]|\[[^\]]+\]\([^)\s]+\))/g).map((part, i) => {
-    if (part.startsWith('**') && part.endsWith('**')) return <strong key={i}>{inline(part.slice(2, -2), prefix)}</strong>;
+function inline(text: string, prefix: string, inLink = false): ReactNode[] {
+  return text.split(/(\*\*(?:(?!\*\*).)+\*\*|`[^`]+`|\[S\d+(?:\s*[,，、]\s*S\d+)*\]|\[[^\]]+\]\([^)\s]+\))/g).map((part, i) => {
+    if (part.startsWith('**') && part.endsWith('**')) return <strong key={i}>{inline(part.slice(2, -2), prefix, inLink)}</strong>;
     if (part.startsWith('`') && part.endsWith('`')) return <code key={i}>{part.slice(1, -1)}</code>;
     if (/^\[S\d+(?:\s*[,，、]\s*S\d+)*\]$/.test(part)) {
+      if (inLink) return part;
       const refs = part.slice(1, -1).split(/\s*[,，、]\s*/);
       return refs.map((ref, j) => <a key={i + '-' + j} className="citation-ref" href={'#' + prefix + '-' + ref}>[{ref}]</a>);
     }
     const link = /^\[([^\]]+)\]\(([^)\s]+)\)$/.exec(part);
     if (link) {
+      if (inLink) return link[1];
       const safe = webURL(link[2]);
-      return safe ? <a key={i} href={safe} target="_blank" rel="noopener noreferrer">{inline(link[1], prefix)}</a> : link[1];
+      return safe ? <a key={i} href={safe} target="_blank" rel="noopener noreferrer">{inline(link[1], prefix, true)}</a> : link[1];
     }
     return part;
   });
@@ -90,13 +92,15 @@ function renderNestedList(items: ParsedListItem[], start: number, prefix: string
 }
 
 // React escapes text; model HTML is never inserted into the document.
+const TABLE_SEP_RE = /^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$/;
+
 function Markdown({text, prefix}: {text: string; prefix: string}) {
   const lines = String(text || '').replace(/\r\n/g, '\n').split('\n');
   const blocks: ReactNode[] = [];
   const cells = (line: string) => line.trim().replace(/^\||\|$/g, '').split('|').map(s => s.trim());
   const isBlockStart = (s: string, next = '') =>
     /^\s*(?:```|#{1,6}\s|>\s?|(?:-{3,}|\*{3,}|_{3,})\s*$|[-*+]\s|\d+[.)]\s)/.test(s) ||
-    (s.includes('|') && /^\s*\|?\s*:?-{3,}/.test(next));
+    (s.includes('|') && TABLE_SEP_RE.test(next));
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i], key = i;
@@ -107,7 +111,7 @@ function Markdown({text, prefix}: {text: string; prefix: string}) {
       blocks.push(<pre key={key}><code>{code.join('\n')}</code></pre>);
     } else if (/^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line)) {
       blocks.push(<hr key={key}/>);
-    } else if (line.includes('|') && /^\s*\|?\s*:?-{3,}/.test(lines[i + 1] || '')) {
+    } else if (line.includes('|') && TABLE_SEP_RE.test(lines[i + 1] || '')) {
       const rows = []; i++;
       while (i + 1 < lines.length && lines[i + 1].includes('|') && lines[i + 1].trim()) rows.push(cells(lines[++i]));
       blocks.push(<div className="table-scroll" key={key}><table><thead><tr>{cells(line).map((c, n) => <th key={n}>{inline(c, prefix)}</th>)}</tr></thead>
@@ -196,6 +200,10 @@ export default function AnswerMessage({answer, prefix, report}: {answer: Answer;
     }
   }
 
+  const safeArtifacts = (answer.artifacts || []).filter(
+    file => typeof file?.download_url === 'string' && file.download_url.startsWith('/api/artifacts/'),
+  );
+
   return <article className="message assistant">
     <div className="message-head"><span className="avatar"><Icon name="ship"/></span><strong>海事知识助手</strong>
       {badge && <span className={'answer-badge' + (warning ? ' warning' : '')}>{badge}</span>}
@@ -210,8 +218,8 @@ export default function AnswerMessage({answer, prefix, report}: {answer: Answer;
         }
       }}><Icon name={copied ? 'check' : 'copy'}/></button></div>
     <Markdown text={answer.answer} prefix={prefix}/>
-    {!!answer.artifacts?.length && <section className="sources" aria-label="生成文件"><strong>生成文件</strong><div className="source-grid">
-      {answer.artifacts.map(file => <a className="source-card" key={file.id} href={apiURL(file.download_url)} download={file.name} onClick={e => void downloadArtifact(e, file)}>
+    {!!safeArtifacts.length && <section className="sources" aria-label="生成文件"><strong>生成文件</strong><div className="source-grid">
+      {safeArtifacts.map(file => <a className="source-card" key={file.id} href={apiURL(file.download_url)} download={file.name} onClick={e => void downloadArtifact(e, file)}>
         <div className="source-title"><Icon name="file"/><strong>{file.name}</strong></div>
         <div className="source-meta">{downloadingId === file.id ? '正在下载...' : '附件 · 点击下载'}</div>
       </a>)}

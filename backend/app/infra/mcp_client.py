@@ -102,8 +102,12 @@ class MCPManager:
             )
             self.workers[server_name] = (worker, queue)
             try:
-                discovered = await asyncio.shield(ready)
+                discovered = await asyncio.wait_for(
+                    asyncio.shield(ready), timeout=CONNECT_TIMEOUT_SECONDS + 5
+                )
             except Exception as exc:
+                if not worker.done():
+                    worker.cancel()
                 self.errors[server_name] = error_message(exc)
                 if on_event:
                     on_event(
@@ -161,6 +165,8 @@ class MCPManager:
                         if not pending.done():
                             pending.set_result(result)
                     pending = None
+        except asyncio.CancelledError:
+            raise
         except BaseException as exc:
             failure = RuntimeError("MCP服务异常中断：" + error_message(exc))
             self.errors[server_name] = str(failure)
@@ -182,7 +188,18 @@ class MCPManager:
                 worker.cancel()
             else:
                 queue.put_nowait(None)
-            await asyncio.gather(worker, return_exceptions=True)
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(worker, return_exceptions=True), timeout=3.0
+                )
+            except TimeoutError:
+                worker.cancel()
+                try:
+                    await asyncio.wait_for(
+                        asyncio.gather(worker, return_exceptions=True), timeout=1.0
+                    )
+                except TimeoutError:
+                    pass
 
     async def _request(self, item, arguments):
         worker, queue = self.workers[item["server"]]

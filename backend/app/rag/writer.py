@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import re
 
 from .citation import (
+    CITATION_TAG_RE,
     general_answer_text,
     quote_choices,
     restore_selected_quotes,
@@ -78,8 +80,12 @@ class AnswerWriter:
                     if isinstance(item, dict)
                 ]
             }
-        response = await asyncio.to_thread(self.client.complete_json, prompt, inputs)
-        validation_errors = []
+        validation_errors: list[str] = []
+        try:
+            response = await asyncio.to_thread(self.client.complete_json, prompt, inputs)
+        except RuntimeError as exc:
+            validation_errors.append(str(exc))
+            return None, validation_errors
         for attempt in range(3):
             try:
                 return validate_answer(response["data"], evidence), validation_errors
@@ -97,11 +103,15 @@ class AnswerWriter:
                     "previous_answer": response["data"],
                     "validation_error": str(exc),
                 }
-                response = await asyncio.to_thread(
-                    self.client.complete_json,
-                    prompt,
-                    repair_inputs,
-                )
+                try:
+                    response = await asyncio.to_thread(
+                        self.client.complete_json,
+                        prompt,
+                        repair_inputs,
+                    )
+                except RuntimeError as exc:
+                    validation_errors.append(str(exc))
+                    break
                 response["data"] = restore_selected_quotes(response["data"], choices)
         return None, validation_errors
 
@@ -125,7 +135,6 @@ class AnswerWriter:
         if evidence:
             inputs["evidence_excerpts"] = [
                 {
-                    "id": s.get("id"),
                     "title": s.get("title") or s.get("source_file"),
                     "text": (s.get("text") or "")[:3000],
                 }
@@ -138,7 +147,18 @@ class AnswerWriter:
                 if isinstance(item, dict)
             ]
         response = await asyncio.to_thread(self.client.complete_json, prompt, inputs)
-        answer = general_answer_text(response["data"])
+        try:
+            answer = general_answer_text(response["data"])
+        except ValueError:
+            raw = response["data"].get("answer") if isinstance(response["data"], dict) else None
+            if not isinstance(raw, str):
+                raise
+            cleaned = re.sub(
+                r"[ \t]*" + CITATION_TAG_RE.pattern, "", raw
+            ).strip()
+            if not cleaned:
+                raise
+            answer = cleaned
         return {
             "answer": answer,
             "status": "answered",

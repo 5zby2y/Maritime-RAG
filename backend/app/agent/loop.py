@@ -101,11 +101,24 @@ class AgentLoop:
         ]
 
     async def _invoke_one(
-            self, name: str, arguments: dict
+            self,
+            name: str,
+            arguments: dict,
+            *,
+            timeout: float = 180.0,
+            semaphore: asyncio.Semaphore | None = None,
     ) -> tuple[object | None, list[dict], str | None]:
         self.event("tool_running", tool=name, arguments=arguments)
         try:
-            output = await self.tools.call(name, arguments)
+            if semaphore is not None:
+                async with semaphore:
+                    output = await asyncio.wait_for(
+                        self.tools.call(name, arguments), timeout=timeout
+                    )
+            else:
+                output = await asyncio.wait_for(
+                    self.tools.call(name, arguments), timeout=timeout
+                )
             return output, tool_sources(output, name), None
         except Exception as exc:
             return None, [], error_message(exc)
@@ -117,6 +130,8 @@ class AgentLoop:
             ctx: AgentContextManager,
             observations: list[dict],
             evidence: list[dict],
+            *,
+            remaining_seconds: float = MAX_PLANNER_SECONDS,
     ) -> list[tuple[str, dict]]:
         """Validate a batch of tool calls, execute read-only calls in parallel, and record cards."""
         preflight: list[tuple[dict, str | None]] = []
@@ -126,7 +141,10 @@ class AgentLoop:
         for idx, call in enumerate(calls):
             name = call.get("name", "")
             arguments = call.get("arguments")
-            if name not in allowed_names or not isinstance(arguments, dict):
+            invalid_error = call.get("invalid_error")
+            if invalid_error:
+                preflight.append((call, str(invalid_error)))
+            elif name not in allowed_names or not isinstance(arguments, dict):
                 preflight.append((call, "工具不存在、未被允许或参数格式无效"))
             elif not self.web_search and is_web_tool(name):
                 preflight.append((call, "联网搜索已关闭"))
@@ -144,12 +162,19 @@ class AgentLoop:
         has_shell = any(
             calls[i]["name"] == "native__shell" for i in runnable_indices
         )
+        per_call_timeout = min(180.0, max(5.0, remaining_seconds))
         outcomes: dict[int, tuple[object | None, list[dict], str | None]] = {}
 
         if len(runnable_indices) > 1 and not has_shell:
+            semaphore = asyncio.Semaphore(4)
             results = await asyncio.gather(
                 *(
-                    self._invoke_one(calls[i]["name"], calls[i]["arguments"])
+                    self._invoke_one(
+                        calls[i]["name"],
+                        calls[i]["arguments"],
+                        timeout=per_call_timeout,
+                        semaphore=semaphore,
+                    )
                     for i in runnable_indices
                 )
             )
@@ -157,23 +182,30 @@ class AgentLoop:
         else:
             for i in runnable_indices:
                 outcomes[i] = await self._invoke_one(
-                    calls[i]["name"], calls[i]["arguments"]
+                    calls[i]["name"],
+                    calls[i]["arguments"],
+                    timeout=per_call_timeout,
                 )
 
         tool_cards: list[tuple[str, dict]] = []
+        had_success = False
         for idx, (call, pre_error) in enumerate(preflight):
-            call_id = call["id"]
+            call_id = str(call.get("id") or f"call_{idx}")
             name = call.get("name", "")
             arguments = call.get("arguments") if isinstance(call.get("arguments"), dict) else {}
             if pre_error is not None:
-                card = ctx.record_step(name, arguments, error=pre_error)
+                card = ctx.record_step(
+                    name, arguments, error=pre_error, track_failure=False
+                )
                 observations.append({"tool": name, "error": pre_error})
                 tool_cards.append((call_id, card))
                 continue
 
             output, sources, run_error = outcomes[idx]
             if run_error is not None:
-                card = ctx.record_step(name, arguments, error=run_error)
+                card = ctx.record_step(
+                    name, arguments, error=run_error, track_failure=False
+                )
                 observations.append({"tool": name, "error": run_error})
                 self.event("tool_failed", tool=name, error=run_error)
                 tool_cards.append((call_id, card))
@@ -181,6 +213,11 @@ class AgentLoop:
 
             # 仅在工具成功执行后记录去重签名，瞬时报错允许下一轮重试
             ctx.mark_called(name, arguments)
+            if name == "native__shell" and isinstance(output, dict):
+                if output.get("exit_code") == 0 and not output.get("timed_out"):
+                    had_success = True
+            else:
+                had_success = True
 
             added = (
                 self._append_evidence(evidence, sources, name)
@@ -198,6 +235,7 @@ class AgentLoop:
                 output=output,
                 sources=added,
                 artifacts=artifacts,
+                track_failure=False,
             )
             observation: dict = {"tool": name, "arguments": arguments}
             if added:
@@ -208,6 +246,7 @@ class AgentLoop:
             self.event("tool_complete", tool=name, sources=len(added))
             tool_cards.append((call_id, card))
 
+        ctx.record_round_outcome(had_success=had_success)
         return tool_cards
 
     @staticmethod
@@ -283,7 +322,10 @@ class AgentLoop:
             local_knowledge_documents: list | None = None,
     ) -> tuple[dict, str]:
         """Choose the cleanest final answer path without falsely marking unverified answers as evidence."""
-        used_shell = any(obs.get("tool") == "native__shell" for obs in observations)
+        used_shell = any(
+            obs.get("tool") == "native__shell" and not obs.get("error")
+            for obs in observations
+        )
         thinking_enabled = getattr(getattr(self.client, "config", None), "thinking", False)
         evidence_issue: tuple[str, str, list[str]] | None = None
 
@@ -308,7 +350,17 @@ class AgentLoop:
                         "agent_evidence",
                     )
                 limitations = str(data.get("limitations") or "").strip()
-                evidence_issue = ("insufficient", "insufficient", [limitations] if limitations else [])
+                if limitations:
+                    return (
+                        {
+                            "answer": f"现有证据不足以回答该问题。\n\n{limitations}",
+                            "status": "insufficient",
+                            "validation": "insufficient",
+                            "citations": [],
+                        },
+                        "agent_evidence",
+                    )
+                evidence_issue = ("insufficient", "insufficient", [])
             else:
                 evidence_issue = ("invalid", "failed", validation_errors)
 
@@ -359,17 +411,15 @@ class AgentLoop:
         loop_started = time.monotonic()
 
         while True:
-            # 守卫1：连续失败熔断（>= 5 次）与总轮数/总时长硬封顶
+            elapsed = time.monotonic() - loop_started
+            # 守卫1：连续失败熔断（>= 5 轮）与总轮数/总时长硬封顶
             if ctx.should_halt_for_stagnation():
                 self.event("loop_guard", failures=ctx.consecutive_failures)
                 observations.append(
                     {"assessment": "连续多次调用失败或重复，已自动停止循环并整理现有结果"}
                 )
                 return ""
-            if (
-                len(ctx.tool_turns) >= MAX_PLANNER_ROUNDS
-                or (time.monotonic() - loop_started) >= MAX_PLANNER_SECONDS
-            ):
+            if len(ctx.tool_turns) >= MAX_PLANNER_ROUNDS or elapsed >= MAX_PLANNER_SECONDS:
                 self.event("loop_guard", failures=ctx.consecutive_failures)
                 observations.append(
                     {"assessment": "已达到单次任务最大轮次或时长上限，已自动停止循环并整理现有结果"}
@@ -402,15 +452,50 @@ class AgentLoop:
             ctx.record_usage(response.get("usage"))
             calls = response.get("tool_calls") or []
             if not calls:
+                if response.get("finish_reason") == "length":
+                    observations.append(
+                        {"assessment": "规划回复因长度截断，转为完整回答生成"}
+                    )
+                    return ""
                 # 正常退出：模型不再发起工具调用，直接返回本轮回复文本
                 return (response.get("content") or "").strip()
 
+            remaining_seconds = max(0.0, MAX_PLANNER_SECONDS - (time.monotonic() - loop_started))
             tool_cards = await self._execute_batch(
-                calls, allowed_names, ctx, observations, evidence
+                calls,
+                allowed_names,
+                ctx,
+                observations,
+                evidence,
+                remaining_seconds=remaining_seconds,
             )
+            raw_tool_calls = response.get("raw_tool_calls") or []
+            if len(raw_tool_calls) != len(calls):
+                raw_tool_calls = [
+                    {
+                        "id": str(c.get("id") or f"call_{idx}"),
+                        "type": "function",
+                        "function": {
+                            "name": str(c.get("name") or ""),
+                            "arguments": (
+                                json.dumps(c.get("arguments"), ensure_ascii=False)
+                                if isinstance(c.get("arguments"), dict)
+                                else str(c.get("arguments") or "{}")
+                            ),
+                        },
+                    }
+                    for idx, c in enumerate(calls)
+                ]
+            else:
+                raw_tool_calls = [
+                    {**item, "id": str(item.get("id") or f"call_{idx}")}
+                    if isinstance(item, dict)
+                    else item
+                    for idx, item in enumerate(raw_tool_calls)
+                ]
             ctx.append_tool_turn(
                 response.get("content") or "",
-                response.get("raw_tool_calls") or [],
+                raw_tool_calls,
                 tool_cards,
             )
 
@@ -505,6 +590,13 @@ class AgentLoop:
             context_stats={
                 "total_steps": ctx.step_count,
                 "compaction_count": ctx.compaction_count,
+                "prompt_tokens": ctx.total_prompt_tokens,
+                "cache_hit_tokens": ctx.total_cache_hit_tokens,
+                "cache_hit_rate": (
+                    round(ctx.total_cache_hit_tokens / ctx.total_prompt_tokens, 4)
+                    if ctx.total_prompt_tokens > 0
+                    else 0.0
+                ),
             },
             request_options={
                 "model": getattr(cfg, "model", ""),

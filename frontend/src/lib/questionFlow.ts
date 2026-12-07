@@ -70,6 +70,7 @@ export function createQuestionFlow({
   async function submit({question, options}: {question: string; options: AnswerOptions}) {
     if (submitting || getJob()) return false;
     submitting = true;
+    const gen = ++pollGeneration;
     const request_id = requestId();
     let session = getSession();
     const payload = {session, question, request_id, options: {...options}};
@@ -79,6 +80,7 @@ export function createQuestionFlow({
     try {
       if (!session) {
         const created = await api<{id: string}>('/api/sessions', {});
+        if (gen !== pollGeneration) return false;
         if (!created.id) throw new Error('无法创建会话，请重试');
         session = created.id;
         payload.session = session;
@@ -86,20 +88,28 @@ export function createQuestionFlow({
         onSessionCreated(session);
       }
       let response: {job: string; snapshot?: Job};
-      try { response = await api('/api/ask', payload); }
-      catch (error) {
+      try {
+        response = await api('/api/ask', payload);
+        if (gen !== pollGeneration) return false;
+      } catch (error) {
+        if (gen !== pollGeneration) return false;
         if (flowError(error).status !== 0) throw error;
-        try { response = await api('/api/ask', payload); }
-        catch (retryError) {
+        try {
+          response = await api('/api/ask', payload);
+          if (gen !== pollGeneration) return false;
+        } catch (retryError) {
+          if (gen !== pollGeneration) return false;
           try {
             const jobs = await api<Job[]>('/api/jobs?session=' + encodeURIComponent(session) +
               '&request_id=' + encodeURIComponent(request_id));
+            if (gen !== pollGeneration) return false;
             const match = jobs.find(job => job.request_id === request_id);
             if (!match?.id) throw retryError;
             response = {job: match.id, snapshot: match};
           } catch { throw retryError; }
         }
       }
+      if (gen !== pollGeneration) return false;
       if (typeof response?.job !== 'string' || !response.job) throw new Error('服务没有返回任务编号，请重试');
       onAccepted(question, session);
       publishJob(response.snapshot || {id: response.job, question, status: 'running', events: []});
@@ -107,6 +117,7 @@ export function createQuestionFlow({
       void watch(response.job);
       return true;
     } catch (error) {
+      if (gen !== pollGeneration) return false;
       pollGeneration++;
       publishJob(null);
       setPhase('ready');

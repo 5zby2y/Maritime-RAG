@@ -52,7 +52,9 @@ def list_local_knowledge_documents() -> list[dict[str, str]]:
     try:
         import psycopg
         from psycopg.rows import dict_row
-
+    except ImportError:
+        return []
+    try:
         from ..infra.db import DatabaseConfig
 
         cfg = DatabaseConfig.load()
@@ -73,5 +75,5 @@ def list_local_knowledge_documents() -> list[dict[str, str]]:
                 {"source_file": row["source_file"], "title": row["title"]}
                 for row in cur.fetchall()
             ]
-    except (ImportError, OSError, RuntimeError, ValueError, psycopg.Error):
+    except (OSError, RuntimeError, ValueError, psycopg.Error):
         return []

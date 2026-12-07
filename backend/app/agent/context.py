@@ -151,7 +151,7 @@ def build_observation_card(
 
     if is_ais or not sources:
         preview_obj = _compact_ais_output(output) if is_ais else output
-        raw_preview = json.dumps(preview_obj, ensure_ascii=False)
+        raw_preview = json.dumps(preview_obj, ensure_ascii=False, default=str)
         preview, cut = _head_tail(raw_preview, MAX_DATA_PREVIEW_CHARS)
         card["result_preview"] = preview
         if cut:
@@ -176,6 +176,11 @@ class AgentContextManager:
     step_count: int = 0
     consecutive_failures: int = 0
     last_prompt_tokens: int = 0
+    total_prompt_tokens: int = 0
+    total_cache_hit_tokens: int = 0
+    total_completion_tokens: int = 0
+    current_turn_index: int = 0
+    _tool_turn_ids: list[int] = field(default_factory=list)
     last_call_key: str | None = None
     readonly_called: set[str] = field(default_factory=set)
 
@@ -222,6 +227,7 @@ class AgentContextManager:
         sources: list[dict] | None = None,
         artifacts: list[dict] | None = None,
         error: str | None = None,
+        track_failure: bool = True,
     ) -> dict:
         self.step_count += 1
         card = build_observation_card(
@@ -233,21 +239,31 @@ class AgentContextManager:
             artifacts=artifacts,
             error=error,
         )
+        card["turn_index"] = self.current_turn_index
         self.working_steps.append(card)
-        if error:
-            self.consecutive_failures += 1
-        elif name == "native__shell" and isinstance(output, dict):
-            if output.get("exit_code") == 0 and not output.get("timed_out"):
-                self.consecutive_failures = 0
-            else:
+        if track_failure:
+            if error:
                 self.consecutive_failures += 1
-        else:
-            self.consecutive_failures = 0
+            elif name == "native__shell" and isinstance(output, dict):
+                if output.get("exit_code") == 0 and not output.get("timed_out"):
+                    self.consecutive_failures = 0
+                else:
+                    self.consecutive_failures += 1
+            else:
+                self.consecutive_failures = 0
         return card
+
+    def record_round_outcome(self, *, had_success: bool) -> None:
+        if had_success:
+            self.consecutive_failures = 0
+        else:
+            self.consecutive_failures += 1
 
     def record_note(self, note: str, *, is_failure: bool = True) -> None:
         self.step_count += 1
-        self.working_steps.append({"step": self.step_count, "note": note})
+        self.working_steps.append(
+            {"step": self.step_count, "note": note, "turn_index": None}
+        )
         if is_failure:
             self.consecutive_failures += 1
 
@@ -269,21 +285,37 @@ class AgentContextManager:
         ]
         for call_id, card in tool_cards:
             # assistant.tool_calls directly above already holds full arguments linked by tool_call_id.
-            tool_payload = {k: v for k, v in card.items() if k != "arguments"}
+            tool_payload = {
+                k: v for k, v in card.items() if k not in ("arguments", "turn_index")
+            }
             turn.append(
                 {
                     "role": "tool",
                     "tool_call_id": call_id,
-                    "content": json.dumps(tool_payload, ensure_ascii=False),
+                    "content": json.dumps(tool_payload, ensure_ascii=False, default=str),
                 }
             )
         self.tool_turns.append(turn)
+        self._tool_turn_ids.append(self.current_turn_index)
+        self.current_turn_index += 1
 
     def record_usage(self, usage: dict | None) -> None:
         if isinstance(usage, dict):
             prompt_tokens = usage.get("prompt_tokens")
             if isinstance(prompt_tokens, int) and prompt_tokens > 0:
                 self.last_prompt_tokens = prompt_tokens
+                self.total_prompt_tokens += prompt_tokens
+            completion_tokens = usage.get("completion_tokens")
+            if isinstance(completion_tokens, int) and completion_tokens > 0:
+                self.total_completion_tokens += completion_tokens
+            cache_hit = usage.get("prompt_cache_hit_tokens")
+            if not isinstance(cache_hit, int):
+                details = usage.get("prompt_tokens_details")
+                cache_hit = (
+                    details.get("cached_tokens") if isinstance(details, dict) else 0
+                )
+            if isinstance(cache_hit, int) and cache_hit > 0:
+                self.total_cache_hit_tokens += cache_hit
 
     def build_tool_messages(
         self,
@@ -385,20 +417,26 @@ class AgentContextManager:
                 memory[key] = items[-8:]
         return memory
 
-    def _select_recent_turns(self) -> tuple[list[list[dict]], int]:
+    def _select_recent_turns(self) -> tuple[list[list[dict]], list[int], int]:
         """Keep trailing whole tool turns up to recent_window tool calls (never splitting a parallel turn)."""
         if not self.tool_turns:
-            return [], self.recent_window
+            return [], [], self.recent_window
+        has_ids = len(self._tool_turn_ids) == len(self.tool_turns)
         kept_turns: list[list[dict]] = []
+        kept_ids: list[int] = []
         kept_calls = 0
-        for turn in reversed(self.tool_turns):
+        for idx in range(len(self.tool_turns) - 1, -1, -1):
+            turn = self.tool_turns[idx]
             calls_in_turn = max(1, sum(1 for msg in turn if msg.get("role") == "tool"))
             if kept_turns and kept_calls + calls_in_turn > self.recent_window:
                 break
             kept_turns.append(turn)
+            if has_ids:
+                kept_ids.append(self._tool_turn_ids[idx])
             kept_calls += calls_in_turn
         kept_turns.reverse()
-        return kept_turns, kept_calls
+        kept_ids.reverse()
+        return kept_turns, kept_ids, kept_calls
 
     async def maybe_compact(
         self, client, catalog: list[dict], *, on_event=None
@@ -413,11 +451,23 @@ class AgentContextManager:
         ):
             return False
 
-        kept_turns, keep_steps = self._select_recent_turns()
-        if keep_steps >= len(self.working_steps):
+        kept_turns, kept_ids, keep_steps = self._select_recent_turns()
+        split_idx: int | None = None
+        if kept_ids:
+            cutoff_turn = kept_ids[0]
+            for idx, step in enumerate(self.working_steps):
+                t_idx = step.get("turn_index")
+                if t_idx is not None and t_idx >= cutoff_turn:
+                    split_idx = idx
+                    break
+        if split_idx is None:
+            if keep_steps >= len(self.working_steps):
+                return False
+            split_idx = len(self.working_steps) - keep_steps
+        if split_idx <= 0:
             return False
-        older = self.working_steps[:-keep_steps]
-        recent = self.working_steps[-keep_steps:]
+        older = self.working_steps[:split_idx]
+        recent = self.working_steps[split_idx:]
         if not older:
             return False
         if on_event:
@@ -465,6 +515,7 @@ class AgentContextManager:
 
         self.working_steps = recent
         self.tool_turns = kept_turns
+        self._tool_turn_ids = kept_ids
         self.last_prompt_tokens = 0
         self.compaction_count += 1
         return True
