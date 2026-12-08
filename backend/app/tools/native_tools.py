@@ -1,36 +1,96 @@
-"""Register built-in native tools on a ToolRegistry."""
+"""Register built-in native tools on a ToolRegistry with enterprise metadata and policy guards."""
+
+from __future__ import annotations
+
+from langchain_core.tools import StructuredTool
 
 from ..core.config import shell_enabled
-from .knowledge_tool import KnowledgeSearchArgs, knowledge_search
+from .knowledge_tool import (
+    KNOWLEDGE_SEARCH_DESCRIPTION,
+    KNOWLEDGE_SEARCH_METADATA,
+    KnowledgeSearchInput,
+    create_knowledge_search_tool,
+    knowledge_search,
+)
+from .policy import ToolPolicyGuard
 from .registry import ToolRegistry, ToolSpec
-from .shell_tool import ShellArgs, execute_shell
+from .shell_tool import (
+    SHELL_TOOL_DESCRIPTION,
+    SHELL_TOOL_METADATA,
+    ShellRunInput,
+    create_shell_tool,
+    execute_shell,
+)
 
 
-def register_native_tools(registry: ToolRegistry) -> None:
-    """向工具注册表注册进程内原生工具；公网共享部署可通过 MARITIME_ENABLE_SHELL=false 关闭 Shell。"""
+def create_native_langchain_tools(
+    *,
+    policy_guard: ToolPolicyGuard | None = None,
+    include_shell: bool | None = None,
+) -> list[StructuredTool]:
+    """Build built-in LangChain StructuredTool instances with enterprise metadata."""
+    tools: list[StructuredTool] = [create_knowledge_search_tool()]
+    allow_shell = (
+        include_shell
+        if include_shell is not None
+        else (
+            policy_guard.is_visible("native__shell", metadata=SHELL_TOOL_METADATA)
+            if policy_guard is not None
+            else shell_enabled()
+        )
+    )
+    if allow_shell:
+        tools.append(create_shell_tool())
+    return tools
+
+
+def register_native_tools(
+    registry: ToolRegistry,
+    *,
+    policy_guard: ToolPolicyGuard | None = None,
+    include_shell: bool | None = None,
+) -> None:
+    """向工具注册表注册进程内原生工具；公网共享部署可通过 MARITIME_ENABLE_SHELL=false 或 ToolPolicyGuard 关闭 Shell。"""
     registry.register(
         ToolSpec(
             name="native__knowledge_search",
-            description=(
-                "检索本地海事知识库（支持中英文 BM25 词法 + BGE-M3 语义混合检索与邻块扩展）；"
-                "可结合 local_knowledge_documents 传入 source_file 精准限定单份文档，"
-                "复杂/多条件问题可设 rerank=true 启用精排。"
-            ),
-            arguments=KnowledgeSearchArgs,
+            description=KNOWLEDGE_SEARCH_DESCRIPTION,
+            arguments=KnowledgeSearchInput,
             handler=knowledge_search,
+            source="native",
+            risk_level="low",
+            read_only=True,
+            metadata=dict(KNOWLEDGE_SEARCH_METADATA),
         )
     )
-    if not shell_enabled():
+    effective_guard = policy_guard or registry.policy_guard
+    if include_shell is not None:
+        allow_shell = include_shell
+    elif effective_guard is not None:
+        allow_shell = effective_guard.is_visible(
+            "native__shell", metadata=SHELL_TOOL_METADATA
+        )
+    else:
+        allow_shell = shell_enabled()
+
+    if not allow_shell:
         return
+
     registry.register(
         ToolSpec(
             name="native__shell",
-            description=(
-                "执行本地 Shell 命令（Windows PowerShell / Unix sh）。可读写文件、执行代码、运行测试和系统命令。"
-                "以服务进程账号权限执行，无命令白名单；默认工作目录为项目的 workspace 文件夹，生成文件放在该目录，"
-                "除非用户指定其他位置。根据退出码及输出判断结果。"
-            ),
-            arguments=ShellArgs,
+            description=SHELL_TOOL_DESCRIPTION,
+            arguments=ShellRunInput,
             handler=execute_shell,
+            source="native",
+            risk_level="high",
+            read_only=False,
+            metadata=dict(SHELL_TOOL_METADATA),
         )
     )
+
+
+__all__ = [
+    "create_native_langchain_tools",
+    "register_native_tools",
+]

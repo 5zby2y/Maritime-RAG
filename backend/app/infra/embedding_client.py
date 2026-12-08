@@ -10,9 +10,10 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from time import perf_counter
-from typing import Any, Protocol
+from typing import Any, Protocol, Self
 
 import numpy as np
+from langchain_core.embeddings import Embeddings
 
 from ..core.config import PROJECT_ROOT, read_settings
 from .model_cache import CACHE_HUB, local_model_path, missing_model_files
@@ -103,8 +104,8 @@ def read_chunks(path: str | Path) -> Iterator[dict[str, Any]]:
             yield row
 
 
-def _batches(rows: Iterable[dict], size: int) -> Iterator[list[dict]]:
-    batch = []
+def _batches(rows: Iterable[Any], size: int) -> Iterator[list[Any]]:
+    batch: list[Any] = []
     for row in rows:
         batch.append(row)
         if len(batch) == size:
@@ -501,4 +502,103 @@ class QueryEncoder:
         return self
 
     def __exit__(self, *_):
+        self.close()
+
+
+class MaritimeEmbeddings(Embeddings):
+    """LangChain Embeddings adapter over Maritime-RAG's BGE-M3 / remote backends.
+
+    Supports dependency-injected `EmbeddingBackend` instances for offline unit
+    testing, and lazily resolves either `RemoteEmbeddingBackend` or local
+    `BGEBackend` according to `EmbeddingConfig`.
+    """
+
+    def __init__(
+        self,
+        config: EmbeddingConfig | None = None,
+        *,
+        backend: EmbeddingBackend | None = None,
+        model_path: str | Path | None = None,
+        prefer_remote: bool = True,
+    ):
+        self.config = config or EmbeddingConfig()
+        self.config.validate()
+        self._backend: EmbeddingBackend | None = backend
+        self._owns_backend = False
+        self.model_path = model_path
+        self.prefer_remote = prefer_remote
+        self._closed = False
+
+    def _ensure_backend(self) -> EmbeddingBackend:
+        if self._closed:
+            raise RuntimeError("Embedding 客户端已经关闭")
+        if self._backend is not None:
+            return self._backend
+        remote = (
+            _remote_embedding_settings()
+            if self.prefer_remote and self.model_path is None
+            else None
+        )
+        if remote is not None:
+            api_url, api_key, api_model = remote
+            self._backend = RemoteEmbeddingBackend(
+                api_url, api_key, api_model, self.config.dimension
+            )
+            self._owns_backend = True
+            logger.info(
+                "MaritimeEmbeddings 已启用云端 Embedding API: %s (%s)",
+                api_url,
+                api_model,
+            )
+            return self._backend
+        if self.model_path is not None:
+            resolved = Path(self.model_path).expanduser().resolve()
+            if not resolved.is_dir():
+                raise ValueError("指定的本地模型目录不存在")
+        else:
+            resolved = resolve_model(self.config)
+        self._backend = BGEBackend(resolved, self.config)
+        self._owns_backend = True
+        return self._backend
+
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        """Embed a sequence of texts in configured batches into normalized dense vectors."""
+        if self._closed:
+            raise RuntimeError("Embedding 客户端已经关闭")
+        values = list(texts)
+        if not values:
+            return []
+        for text in values:
+            if not isinstance(text, str) or not text.strip():
+                raise ValueError("待编码文本为空或不是字符串")
+        backend = self._ensure_backend()
+        vectors: list[list[float]] = []
+        for batch in _batches(values, self.config.batch_size):
+            normalized = normalize_vectors(
+                backend.encode(batch), len(batch), self.config.dimension
+            )
+            vectors.extend(row.tolist() for row in normalized)
+        return vectors
+
+    def embed_query(self, text: str) -> list[float]:
+        """Embed a single query string into a normalized dense vector."""
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("查询为空或不是字符串")
+        return self.embed_documents([text])[0]
+
+    def close(self) -> None:
+        if self._backend is not None and self._owns_backend:
+            close_fn = getattr(self._backend, "close", None)
+            if callable(close_fn):
+                close_fn()
+            self._backend = None
+            self._owns_backend = False
+        self._closed = True
+
+    def __enter__(self) -> Self:
+        if self._closed:
+            raise RuntimeError("Embedding 客户端已经关闭")
+        return self
+
+    def __exit__(self, *_: object) -> None:
         self.close()

@@ -5,7 +5,8 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from .assets import ImageAsset, NativeTable
+from .assets import ImageAsset
+from .tables import NativeTable
 
 
 @dataclass

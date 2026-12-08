@@ -14,6 +14,7 @@ from psycopg import sql
 from psycopg.rows import dict_row
 
 from ..infra.db import DatabaseConfig
+from ..infra.document_repo import catalog_fingerprint
 from ..infra.embedding_client import QueryEncoder
 from ..infra.storage import resolve_source
 from .channels import (
@@ -136,12 +137,14 @@ class SearchEngine:
         self._encoding_config = None
         self._closed = False
         self._lock = threading.Lock()
-        self._catalog_run = None
+        self._catalog_key: tuple[Any, tuple] | None = None
         self._catalog: list[dict] = []
 
     def _documents(self, cursor, run: dict) -> list[dict]:
+        fingerprint = catalog_fingerprint(cursor)
+        cache_key = (run["run_id"], fingerprint) if fingerprint is not None else None
         with self._lock:
-            if self._catalog_run != run["run_id"]:
+            if cache_key is None or self._catalog_key != cache_key:
                 cursor.execute(
                     """SELECT v.version_id AS document_id, v.version_id,
                         d.document_id::text AS logical_document_id,
@@ -160,8 +163,11 @@ class SearchEngine:
                     ORDER BY v.version_id""",
                     (run["run_id"],),
                 )
-                self._catalog = cursor.fetchall()
-                self._catalog_run = run["run_id"]
+                catalog = cursor.fetchall()
+                if cache_key is not None:
+                    self._catalog = catalog
+                    self._catalog_key = cache_key
+                return catalog
             return self._catalog
 
     def _encode_query(self, run: dict, manifest: dict, query: str) -> str:
@@ -511,3 +517,23 @@ def close_shared_engine() -> None:
         if _shared_engine is not None:
             _shared_engine.close()
             _shared_engine = None
+
+
+from .langchain_retriever import (
+    MaritimeHybridRetriever,
+    document_to_hit,
+    hit_to_document,
+)
+
+__all__ = [
+    "CONTENT_TYPES",
+    "RETRIEVAL_VERSION",
+    "STRATEGIES",
+    "VECTOR_MODES",
+    "MaritimeHybridRetriever",
+    "SearchEngine",
+    "close_shared_engine",
+    "document_to_hit",
+    "get_shared_engine",
+    "hit_to_document",
+]

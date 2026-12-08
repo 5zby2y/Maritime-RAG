@@ -15,6 +15,7 @@ import os
 import re
 import tempfile
 from collections import Counter
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -958,24 +959,25 @@ def chunk_document(
     return chunks, report
 
 
-def chunk_directory(
-    input_dir: str | Path,
+def chunk_files(
+    json_paths: Iterable[str | Path],
     output_jsonl: str | Path,
     *,
     config: ChunkerConfig | None = None,
     counter: TokenCounter | None = None,
 ) -> dict:
+    """Chunk an explicit list of parser sidecar JSON files atomically into JSONL."""
     config = config or ChunkerConfig()
     config.validate()
     counter = counter or TokenCounter.load(
         config.tokenizer_model,
         require_exact=config.require_exact_tokens,
     )
-    root = Path(input_dir).resolve()
-    output = Path(output_jsonl).resolve()
-    if not root.exists():
-        raise FileNotFoundError(f"解析结果不存在：{root}")
-    paths = [root] if root.is_file() else sorted(root.rglob("*.json"))
+    paths = [Path(item).expanduser().resolve() for item in json_paths]
+    for path in paths:
+        if not path.is_file():
+            raise FileNotFoundError(f"解析结果不存在：{path}")
+    output = Path(output_jsonl).expanduser().resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
     reports = []
     seen = set()
@@ -1044,6 +1046,20 @@ def chunk_directory(
             temp.unlink(missing_ok=True)
     logger.info("切块完成：%s chunks → %s", total, output)
     return summary
+
+
+def chunk_directory(
+    input_dir: str | Path,
+    output_jsonl: str | Path,
+    *,
+    config: ChunkerConfig | None = None,
+    counter: TokenCounter | None = None,
+) -> dict:
+    root = Path(input_dir).expanduser().resolve()
+    if not root.exists():
+        raise FileNotFoundError(f"解析结果不存在：{root}")
+    paths = [root] if root.is_file() else sorted(root.rglob("*.json"))
+    return chunk_files(paths, output_jsonl, config=config, counter=counter)
 
 
 def main():

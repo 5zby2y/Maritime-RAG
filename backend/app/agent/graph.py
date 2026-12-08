@@ -25,22 +25,61 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, TypedDict
 
+from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
+from langgraph.types import Command, interrupt
 
 from ..core.exceptions import error_message
+from ..infra.checkpointer import create_checkpointer
 from ..infra.llm_client import to_langchain_messages
-from ..rag.citation import render_answer
 from ..rag.writer import AnswerWriter
 from ..tools.knowledge_tool import list_local_knowledge_documents
+from ..tools.policy import ToolPolicyGuard
 from ..tools.registry import tool_sources
 from .context import AgentContextManager
 from .routing import is_greeting, is_web_tool, source_is_primary_enough
 from .skills import SkillLoader
 
 MAX_PLANNER_ROUNDS = 16
+MAX_TOTAL_TOOL_CALLS = 32
 MAX_PLANNER_SECONDS = 240.0
 MAX_PARALLEL_TOOLS = 5
 TOOL_TIMEOUT_SECONDS = 180.0
+
+
+def build_runnable_config(
+    *,
+    thread_id: str | None = None,
+    session_id: str | None = None,
+    run_id: str | None = None,
+    tags: list[str] | None = None,
+    metadata: dict[str, Any] | None = None,
+    recursion_limit: int | None = None,
+    extra_configurable: dict[str, Any] | None = None,
+) -> RunnableConfig:
+    """Build a standard LangGraph RunnableConfig carrying thread_id, tags, and metadata."""
+    effective_thread_id = (
+        thread_id or session_id or run_id or f"ephemeral:{uuid.uuid4().hex[:8]}"
+    )
+    configurable: dict[str, Any] = {
+        "thread_id": effective_thread_id,
+        **(extra_configurable or {}),
+    }
+    if session_id:
+        configurable.setdefault("session_id", session_id)
+    if run_id:
+        configurable.setdefault("run_id", run_id)
+    config: RunnableConfig = {
+        "configurable": configurable,
+        "recursion_limit": recursion_limit or (MAX_PLANNER_ROUNDS * 4 + 16),
+        "tags": list(tags or ["maritime-rag", "langgraph-agent"]),
+        "metadata": {
+            "orchestrator": "langgraph",
+            "thread_id": effective_thread_id,
+            **(metadata or {}),
+        },
+    }
+    return config
 
 PLAN_PROMPT = """你是全能海事智能助手，配备本地海事资料库、AIS 数据库、联网搜索与本地 Shell 工具。请通过工具调用获取信息；无需工具或任务完成时，直接用中文 Markdown 回复。
 
@@ -126,6 +165,9 @@ class MaritimeLangGraphAgent:
         list_documents: Callable[[], list[dict]] | None = None,
         checkpointer=None,
         thread_id: str | None = None,
+        policy_guard: ToolPolicyGuard | None = None,
+        max_total_tool_calls: int = MAX_TOTAL_TOOL_CALLS,
+        max_planner_rounds: int = MAX_PLANNER_ROUNDS,
     ):
         self.tools = tools
         self.client = client
@@ -139,6 +181,9 @@ class MaritimeLangGraphAgent:
         self.writer = AnswerWriter(client, history=self.history, on_event=self.event)
         self.checkpointer = checkpointer
         self.thread_id = thread_id
+        self.policy_guard = policy_guard
+        self.max_total_tool_calls = max(1, int(max_total_tool_calls))
+        self.max_planner_rounds = max(1, int(max_planner_rounds))
         self.graph = self._compile_graph()
 
     def event(self, stage: str, **data: Any) -> None:
@@ -327,8 +372,31 @@ class MaritimeLangGraphAgent:
                 "context_state": ctx.to_state(),
             }
 
+        if ctx.step_count >= self.max_total_tool_calls:
+            self.event(
+                "loop_guard",
+                failures=ctx.consecutive_failures,
+                reason="max_total_tool_calls",
+                total_steps=ctx.step_count,
+                max_total_tool_calls=self.max_total_tool_calls,
+            )
+            observations.append(
+                {
+                    "assessment": (
+                        f"已达到单次任务最大工具调用总步数上限（{self.max_total_tool_calls} 步），"
+                        "已自动停止循环并整理现有结果"
+                    )
+                }
+            )
+            return {
+                "halted": True,
+                "direct_reply": "",
+                "observations": observations,
+                "context_state": ctx.to_state(),
+            }
+
         if (
-            len(ctx.tool_turns) >= MAX_PLANNER_ROUNDS
+            len(ctx.tool_turns) >= self.max_planner_rounds
             or (time.time() - state["loop_started"]) >= MAX_PLANNER_SECONDS
         ):
             self.event("loop_guard", failures=ctx.consecutive_failures)
@@ -353,9 +421,13 @@ class MaritimeLangGraphAgent:
 
     def _resolve_bound_tools(self, state: MaritimeAgentState) -> list[Any]:
         allowed_set = set(state.get("allowed_names") or [])
-        as_lc = getattr(self.tools, "as_langchain_tools", None)
-        if callable(as_lc) and callable(getattr(self.client, "ainvoke_with_tools", None)):
-            return as_lc(allowed_names=allowed_set)
+        list_lc = getattr(self.tools, "list_langchain_tools", None) or getattr(
+            self.tools, "as_langchain_tools", None
+        )
+        if callable(list_lc) and callable(
+            getattr(self.client, "ainvoke_with_tools", None)
+        ):
+            return list_lc(allowed_names=allowed_set)
         return to_openai_tools(state.get("catalog") or [])
 
     async def _node_plan_step(self, state: MaritimeAgentState) -> MaritimeAgentState:
@@ -468,7 +540,7 @@ class MaritimeLangGraphAgent:
                 [],
                 f"工具 {name} 执行超时（超过 {int(TOOL_TIMEOUT_SECONDS)} 秒）",
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             return None, [], error_message(exc)
 
     @staticmethod
@@ -500,6 +572,23 @@ class MaritimeLangGraphAgent:
             evidence.append(item)
             added.append(item)
         return added
+
+    def _requires_tool_approval(self, name: str) -> tuple[bool, str]:
+        guard = self.policy_guard or getattr(self.tools, "policy_guard", None)
+        if guard is None:
+            return False, "low"
+        meta: dict[str, Any] | None = None
+        tools_map = getattr(self.tools, "tools", None)
+        if isinstance(tools_map, dict) and name in tools_map:
+            spec = tools_map[name]
+            eff_meta = getattr(spec, "effective_metadata", None)
+            if callable(eff_meta):
+                meta = eff_meta()
+        risk_level = str(
+            (meta or {}).get("risk_level")
+            or ("high" if name == "native__shell" else "low")
+        ).lower()
+        return bool(guard.requires_approval(name, risk_level=risk_level, metadata=meta)), risk_level
 
     async def _node_execute_tools(
         self, state: MaritimeAgentState
@@ -544,6 +633,7 @@ class MaritimeLangGraphAgent:
         preflight: list[tuple[dict, str | None]] = []
         runnable_indices: list[int] = []
         batch_seen: set[str] = set()
+        remaining_budget = max(0, self.max_total_tool_calls - ctx.step_count)
 
         for idx, call in enumerate(calls):
             name = str(call.get("name") or "")
@@ -556,6 +646,13 @@ class MaritimeLangGraphAgent:
                 preflight.append((call, "联网搜索已关闭"))
             elif dup := ctx.check_duplicate(name, arguments):
                 preflight.append((call, dup))
+            elif len(runnable_indices) >= remaining_budget:
+                preflight.append(
+                    (
+                        call,
+                        f"已达到单次任务最大工具调用总步数上限（{self.max_total_tool_calls} 步）",
+                    )
+                )
             else:
                 call_key = json.dumps(
                     [name, arguments], sort_keys=True, ensure_ascii=False
@@ -566,6 +663,41 @@ class MaritimeLangGraphAgent:
                     batch_seen.add(call_key)
                     preflight.append((call, None))
                     runnable_indices.append(idx)
+
+        approved_runnable_indices: list[int] = []
+        rejected_indices: set[int] = set()
+        for idx in runnable_indices:
+            call = calls[idx]
+            name = str(call.get("name") or "")
+            arguments = call.get("arguments")
+            needs_approval, risk_level = self._requires_tool_approval(name)
+            if needs_approval:
+                decision = interrupt(
+                    {
+                        "type": "tool_approval",
+                        "tool_name": name,
+                        "arguments": arguments,
+                        "risk_level": risk_level,
+                        "reason": f"高风险工具 {name} 需要人工审批后方可执行",
+                    }
+                )
+                if isinstance(decision, dict):
+                    approved = bool(decision.get("approved", False))
+                    decision_reason = str(decision.get("reason") or "").strip()
+                else:
+                    approved = bool(decision)
+                    decision_reason = ""
+                if not approved:
+                    deny_msg = f"用户拒绝执行高风险工具 {name}" + (
+                        f"：{decision_reason}" if decision_reason else ""
+                    )
+                    preflight[idx] = (call, deny_msg)
+                    rejected_indices.add(idx)
+                    self.event("tool_rejected", tool=name, reason=decision_reason)
+                    continue
+                self.event("tool_approved", tool=name, reason=decision_reason)
+            approved_runnable_indices.append(idx)
+        runnable_indices = approved_runnable_indices
 
         has_shell = any(
             calls[i]["name"] == "native__shell" for i in runnable_indices
@@ -600,7 +732,10 @@ class MaritimeLangGraphAgent:
             )
             if pre_error is not None:
                 card = ctx.record_step(name, arguments, error=pre_error)
-                observations.append({"tool": name, "error": pre_error})
+                obs_entry: dict[str, Any] = {"tool": name, "error": pre_error}
+                if idx in rejected_indices:
+                    obs_entry["rejected"] = True
+                observations.append(obs_entry)
                 tool_cards.append((call_id, card))
                 continue
 
@@ -690,32 +825,35 @@ class MaritimeLangGraphAgent:
         route = "direct"
 
         if primary_evidence and not used_shell:
-            produced, validation_errors = await self.writer.generate(
+            synthesis = await self.writer.synthesize(
                 question,
                 primary_evidence,
                 generated_files=artifacts,
                 execution_summary=summary,
                 skill_instructions=skill_instructions,
             )
-            if produced is not None:
-                data, ids = produced
-                if data["status"] != "insufficient":
-                    result = {
-                        "answer": render_answer(data),
-                        "status": data["status"],
-                        "validation": "passed",
-                        "citations": [s for s in primary_evidence if s["id"] in ids],
-                    }
-                    route = "agent_evidence"
-                else:
-                    limitations = str(data.get("limitations") or "").strip()
-                    evidence_issue = (
-                        "insufficient",
-                        "insufficient",
-                        [limitations] if limitations else [],
-                    )
+            syn_status = synthesis.get("status")
+            verified_citations = list(synthesis.get("citations") or [])
+            if syn_status in ("answered", "partial") and verified_citations:
+                result = {
+                    "answer": str(synthesis.get("answer_text") or ""),
+                    "status": syn_status,
+                    "validation": "passed",
+                    "citations": verified_citations,
+                }
+                route = "agent_evidence"
+            elif syn_status == "insufficient":
+                reason = str(synthesis.get("unverified_reason") or "").strip()
+                evidence_issue = (
+                    "insufficient",
+                    "insufficient",
+                    [reason] if reason else [],
+                )
             else:
-                evidence_issue = ("invalid", "failed", validation_errors)
+                errors = list(synthesis.get("validation_errors") or [])
+                if not errors and synthesis.get("unverified_reason"):
+                    errors = [str(synthesis["unverified_reason"])]
+                evidence_issue = ("invalid", "failed", errors)
 
         if result is None and direct_reply and not thinking_enabled and evidence_issue is None:
             result = {
@@ -742,6 +880,7 @@ class MaritimeLangGraphAgent:
                 result["validation"] = validation
                 if errors:
                     result["validation_errors"] = errors
+                    result["unverified_reason"] = "; ".join(errors)
             route = "agent_execution" if used_shell else "direct"
 
         final = self._finalize(
@@ -768,6 +907,12 @@ class MaritimeLangGraphAgent:
     ) -> dict[str, Any]:
         if result.get("validation") == "passed" and result.get("citations"):
             mode = "evidence"
+        elif result.get("status") in (
+            "insufficient",
+            "validation_failed",
+            "invalid",
+        ) or result.get("validation") in ("insufficient", "failed"):
+            mode = "insufficient"
         elif observations:
             mode = "tools"
         else:
@@ -803,19 +948,312 @@ class MaritimeLangGraphAgent:
         return result
 
     async def answer(
-        self, question: str, *, thread_id: str | None = None
+        self,
+        question: str,
+        *,
+        thread_id: str | None = None,
+        session_id: str | None = None,
+        run_id: str | None = None,
+        tags: list[str] | None = None,
+        metadata: dict[str, Any] | None = None,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
-        """Run one question through the compiled LangGraph StateGraph."""
-        config: dict[str, Any] = {
-            "recursion_limit": MAX_PLANNER_ROUNDS * 4 + 16,
-        }
-        if self.checkpointer is not None:
-            effective_thread_id = (
-                thread_id or self.thread_id or f"ephemeral:{uuid.uuid4().hex[:8]}"
-            )
-            config["configurable"] = {"thread_id": effective_thread_id}
-        final_state = await self.graph.ainvoke(
+        """Run one question through the compiled LangGraph StateGraph via real-time astream."""
+        config = build_runnable_config(
+            thread_id=thread_id or self.thread_id,
+            session_id=session_id,
+            run_id=run_id,
+            tags=tags,
+            metadata=metadata,
+            recursion_limit=max(self.max_planner_rounds, self.max_total_tool_calls) * 4
+            + 16,
+        )
+        return await _stream_graph_execution(
+            self.graph,
             {"raw_question": question},
             config=config,
+            on_event=on_event or self.on_event,
         )
-        return final_state["final_result"]
+
+    run = answer
+
+    async def resume(
+        self,
+        *,
+        approved: bool,
+        reason: str = "",
+        thread_id: str | None = None,
+        session_id: str | None = None,
+        run_id: str | None = None,
+        tags: list[str] | None = None,
+        metadata: dict[str, Any] | None = None,
+        config: RunnableConfig | None = None,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
+        """Resume a paused HITL graph execution using LangGraph `Command(resume=...)`."""
+        effective_thread_id = thread_id or self.thread_id or session_id
+        if not effective_thread_id and config:
+            effective_thread_id = (config.get("configurable") or {}).get("thread_id")
+        if not effective_thread_id:
+            raise ValueError("恢复中断任务时必须提供 thread_id")
+        return await resume_maritime_graph(
+            self.graph,
+            thread_id=str(effective_thread_id),
+            approved=approved,
+            reason=reason,
+            config=config,
+            session_id=session_id,
+            run_id=run_id,
+            tags=tags,
+            metadata=metadata,
+            recursion_limit=max(self.max_planner_rounds, self.max_total_tool_calls) * 4
+            + 16,
+            on_event=on_event or self.on_event,
+        )
+
+
+# Convenient alias matching enterprise documentation naming
+MaritimeAgentGraph = MaritimeLangGraphAgent
+
+
+def _extract_interrupt_payload(raw_interrupts: Any) -> dict[str, Any]:
+    items = (
+        list(raw_interrupts)
+        if isinstance(raw_interrupts, (list, tuple))
+        else [raw_interrupts]
+    )
+    payloads: list[dict[str, Any]] = []
+    for item in items:
+        value = getattr(item, "value", item)
+        interrupt_id = getattr(item, "id", None)
+        if isinstance(value, dict):
+            entry = dict(value)
+            if interrupt_id is not None:
+                entry.setdefault("interrupt_id", interrupt_id)
+            payloads.append(entry)
+        else:
+            payloads.append({"value": value, "interrupt_id": interrupt_id})
+    if len(payloads) == 1:
+        return payloads[0]
+    return {"interrupts": payloads}
+
+
+def _build_awaiting_approval_result(
+    approval_request: dict[str, Any], thread_id: str
+) -> dict[str, Any]:
+    return {
+        "status": "awaiting_approval",
+        "approval_request": approval_request,
+        "thread_id": thread_id,
+        "answer": "",
+        "route": "awaiting_approval",
+        "citations": [],
+        "tool_calls": [],
+        "evidence": [],
+        "artifacts": [],
+    }
+
+
+async def _stream_graph_execution(
+    graph,
+    graph_input: Any,
+    *,
+    config: RunnableConfig,
+    on_event: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Drive a compiled LangGraph via `astream(stream_mode=["updates", "custom"])`."""
+    emit = on_event or (lambda _evt: None)
+    thread_id = str((config.get("configurable") or {}).get("thread_id") or "")
+    final_result: dict[str, Any] | None = None
+
+    async for mode, chunk in graph.astream(
+        graph_input,
+        config=config,
+        stream_mode=["updates", "custom"],
+    ):
+        if mode == "custom":
+            if isinstance(chunk, dict):
+                emit(
+                    {
+                        "type": str(chunk.get("type") or chunk.get("stage") or "custom"),
+                        "stage": str(chunk.get("stage") or chunk.get("type") or "custom"),
+                        **chunk,
+                    }
+                )
+            else:
+                emit({"type": "custom", "stage": "custom", "data": chunk})
+            continue
+
+        if mode == "updates" and isinstance(chunk, dict):
+            if "__interrupt__" in chunk:
+                approval_request = _extract_interrupt_payload(chunk["__interrupt__"])
+                emit(
+                    {
+                        "type": "awaiting_approval",
+                        "stage": "awaiting_approval",
+                        "approval_request": approval_request,
+                        "thread_id": thread_id,
+                    }
+                )
+                return _build_awaiting_approval_result(approval_request, thread_id)
+
+            for node_name, node_update in chunk.items():
+                event_payload: dict[str, Any] = {
+                    "type": "node_update",
+                    "node": str(node_name),
+                    "stage": str(node_name),
+                }
+                if isinstance(node_update, dict):
+                    if node_update.get("route"):
+                        event_payload["route"] = node_update["route"]
+                    if node_update.get("final_result") is not None:
+                        final_result = node_update["final_result"]
+                emit(event_payload)
+
+    if final_result is not None:
+        return final_result
+
+    # Fallback: inspect persisted state when checkpointer is attached
+    if getattr(graph, "checkpointer", None) is not None:
+        snapshot = await graph.aget_state(config)
+        for task in getattr(snapshot, "tasks", ()) or ():
+            interrupts = getattr(task, "interrupts", None)
+            if interrupts:
+                approval_request = _extract_interrupt_payload(interrupts)
+                emit(
+                    {
+                        "type": "awaiting_approval",
+                        "stage": "awaiting_approval",
+                        "approval_request": approval_request,
+                        "thread_id": thread_id,
+                    }
+                )
+                return _build_awaiting_approval_result(approval_request, thread_id)
+        values = getattr(snapshot, "values", None) or {}
+        if isinstance(values, dict) and values.get("final_result") is not None:
+            return values["final_result"]
+
+    raise RuntimeError("LangGraph 执行结束但未产出 final_result")
+
+
+def build_maritime_graph(
+    tools,
+    client,
+    *,
+    history=None,
+    on_event=None,
+    web_search: bool = True,
+    skills: list[str] | None = None,
+    skill_loader=None,
+    discover_tools=None,
+    list_documents: Callable[[], list[dict]] | None = None,
+    checkpointer=None,
+    thread_id: str | None = None,
+    policy_guard: ToolPolicyGuard | None = None,
+    max_total_tool_calls: int = MAX_TOTAL_TOOL_CALLS,
+    max_planner_rounds: int = MAX_PLANNER_ROUNDS,
+):
+    """Build and compile the enterprise Maritime-RAG LangGraph StateGraph."""
+    agent = MaritimeLangGraphAgent(
+        tools,
+        client,
+        history=history,
+        on_event=on_event,
+        web_search=web_search,
+        skills=skills,
+        skill_loader=skill_loader,
+        discover_tools=discover_tools,
+        list_documents=list_documents,
+        checkpointer=checkpointer,
+        thread_id=thread_id,
+        policy_guard=policy_guard,
+        max_total_tool_calls=max_total_tool_calls,
+        max_planner_rounds=max_planner_rounds,
+    )
+    return agent.graph
+
+
+async def run_maritime_graph(
+    graph,
+    question: str,
+    *,
+    session_id: str | None = None,
+    run_id: str | None = None,
+    thread_id: str | None = None,
+    tags: list[str] | None = None,
+    metadata: dict[str, Any] | None = None,
+    recursion_limit: int | None = None,
+    on_event: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Execute a compiled Maritime-RAG LangGraph via astream with standard RunnableConfig metadata."""
+    config = build_runnable_config(
+        thread_id=thread_id,
+        session_id=session_id,
+        run_id=run_id,
+        tags=tags,
+        metadata=metadata,
+        recursion_limit=recursion_limit,
+    )
+    return await _stream_graph_execution(
+        graph,
+        {"raw_question": question},
+        config=config,
+        on_event=on_event,
+    )
+
+
+async def resume_maritime_graph(
+    graph,
+    *,
+    thread_id: str,
+    approved: bool,
+    reason: str = "",
+    config: RunnableConfig | None = None,
+    session_id: str | None = None,
+    run_id: str | None = None,
+    tags: list[str] | None = None,
+    metadata: dict[str, Any] | None = None,
+    recursion_limit: int | None = None,
+    on_event: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Resume a paused Maritime-RAG LangGraph execution via `Command(resume=...)`."""
+    if config is not None:
+        effective_config: RunnableConfig = dict(config)
+        configurable = dict(effective_config.get("configurable") or {})
+        configurable.setdefault("thread_id", thread_id)
+        effective_config["configurable"] = configurable
+    else:
+        effective_config = build_runnable_config(
+            thread_id=thread_id,
+            session_id=session_id,
+            run_id=run_id,
+            tags=tags,
+            metadata=metadata,
+            recursion_limit=recursion_limit,
+        )
+    return await _stream_graph_execution(
+        graph,
+        Command(resume={"approved": bool(approved), "reason": str(reason or "")}),
+        config=effective_config,
+        on_event=on_event,
+    )
+
+
+__all__ = [
+    "MAX_PARALLEL_TOOLS",
+    "MAX_PLANNER_ROUNDS",
+    "MAX_PLANNER_SECONDS",
+    "MAX_TOTAL_TOOL_CALLS",
+    "PLAN_PROMPT",
+    "TOOL_TIMEOUT_SECONDS",
+    "MaritimeAgentGraph",
+    "MaritimeAgentState",
+    "MaritimeLangGraphAgent",
+    "build_maritime_graph",
+    "build_runnable_config",
+    "compact_local_docs",
+    "create_checkpointer",
+    "resume_maritime_graph",
+    "run_maritime_graph",
+    "to_openai_tools",
+]

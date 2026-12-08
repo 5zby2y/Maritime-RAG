@@ -14,8 +14,8 @@ _PAGE_NUM_RE = re.compile(r"\b\d+\b")
 
 
 _ONLY_PAGE_RE = re.compile(
-    r"(?:\d{1,3}|page\s+\d{1,4}(?:\s+of\s+\d{1,4})?|p\.\s*\d{1,4}|"
-    r"\d{1,4}\s*/\s*\d{1,4}|-\s*\d{1,4}\s*-|第\s*\d{1,4}\s*页|[ivxlcdm]{2,8})",
+    r"(?:\d{1,4}|(?:annex,\s*)?page\s+\d{1,4}(?:\s+of\s+\d{1,4})?|p\.\s*\d{1,4}|"
+    r"\d{1,4}\s*/\s*\d{1,4}|[-—–]\s*\d{1,4}\s*[-—–]|第\s*\d{1,4}\s*页|[ivxlcdm]{1,6})",
     re.IGNORECASE,
 )
 
@@ -25,9 +25,6 @@ _CAPTION_RE = re.compile(
     r"|^(?:图|表)\s*\d+(?:[.-]\d+)*",
     re.IGNORECASE,
 )
-
-
-_MATH_SYMBOLS = set("=+-−×÷±∑∏√∞∈∉≤≥≈≠→←↔∂∫∆∇|")
 
 
 def normalize_text(text: str) -> str:
@@ -132,20 +129,3 @@ def _alphabetic_ratio(text: str) -> float:
     alpha = sum(char.isalpha() for char in visible)
 
     return alpha / len(visible)
-
-
-def _math_score(text: str) -> float:
-    stripped = text.strip()
-
-    if not stripped:
-        return 0.0
-
-    math_chars = sum(char in _MATH_SYMBOLS for char in stripped)
-
-    digits = sum(char.isdigit() for char in stripped)
-
-    alpha = sum(char.isalpha() for char in stripped)
-
-    score = 2.0 * math_chars + 0.3 * digits - 0.15 * alpha
-
-    return score / max(len(stripped), 1)

@@ -119,7 +119,7 @@ def _chunk_values(row: dict) -> tuple:
     for key in JSON_COLUMNS - {"metadata", "table_headers"}:
         values[key] = row.get(key, [])
         if not isinstance(values[key], list):
-            raise ValueError(f"{row['chunk_id']} 的 {key} 必须为列表")
+            raise ValueError(f"{row['chunk_id']} 的 {key} 必须为列表")  # noqa: TRY004
     result = tuple(
         _json(values[key])
         if key in JSON_COLUMNS and values.get(key) is not None

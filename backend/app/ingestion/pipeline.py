@@ -1,31 +1,31 @@
-"""Run the existing parse -> chunk -> embed -> index stages in order."""
+"""Run the parse -> chunk -> embed -> index stages via LangGraph IngestionStateGraph."""
+
+from __future__ import annotations
 
 import argparse
 import logging
 from pathlib import Path
 
 from ..core.config import DATA_DIR, configure_logging
+from .lc_pipeline import build_ingestion_graph
 
 
 def ingest(input_path, *, output_root=DATA_DIR, publish=False):
-    from .chunker import chunk_directory
-    from .embedder import build_embeddings
-    from .indexer import import_vectors
-    from .parser import process_pdf_batch
-
-    root = Path(output_root)
-    markdown = root / "markdown"
-    chunks = root / "chunks" / "chunks.jsonl"
-    embeddings = root / "embeddings"
-    parsed = process_pdf_batch(input_path, markdown)
-    chunked = chunk_directory(markdown, chunks)
-    embedded = build_embeddings(chunks, embeddings)
-    indexed = import_vectors(embeddings) if publish else None
+    graph = build_ingestion_graph()
+    final_state = graph.invoke(
+        {
+            "input_path": str(Path(input_path)),
+            "output_root": str(Path(output_root)),
+            "publish": bool(publish),
+            "stage_timings": {},
+        }
+    )
     return {
-        "documents": len(parsed),
-        "chunks": chunked,
-        "embeddings": embedded,
-        "index": indexed,
+        "documents": final_state["document_count"],
+        "parsed_files": final_state.get("parsed_json_paths", []),
+        "chunks": final_state["chunk_report"],
+        "embeddings": final_state["embed_report"],
+        "index": final_state.get("index_report"),
     }
 
 

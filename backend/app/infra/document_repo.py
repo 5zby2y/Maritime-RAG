@@ -21,6 +21,54 @@ STATUSES = {"unknown", "current", "superseded", "withdrawn"}
 
 REVIEWS = {"approved", "pending", "rejected"}
 
+_FINGERPRINT_KEYS = (
+    "doc_count",
+    "doc_updated_at",
+    "ver_count",
+    "ver_updated_at",
+    "alias_count",
+    "alias_created_at",
+)
+
+
+def catalog_fingerprint(cursor) -> tuple | None:
+    """Read a lightweight catalog revision fingerprint inside the caller's transaction.
+
+    Uses only existing columns from the V2-Lite 8-table schema (zero DDL):
+    - documents: count(*), max(updated_at)
+    - document_versions: count(*), max(updated_at)
+    - document_aliases: count(*), max(created_at)
+    """
+    try:
+        cursor.execute(
+            f"""SELECT
+                (SELECT count(*) FROM {SCHEMA}.documents) AS doc_count,
+                (SELECT max(updated_at) FROM {SCHEMA}.documents) AS doc_updated_at,
+                (SELECT count(*) FROM {SCHEMA}.document_versions) AS ver_count,
+                (SELECT max(updated_at) FROM {SCHEMA}.document_versions) AS ver_updated_at,
+                (SELECT count(*) FROM {SCHEMA}.document_aliases) AS alias_count,
+                (SELECT max(created_at) FROM {SCHEMA}.document_aliases) AS alias_created_at"""
+        )
+        row = cursor.fetchone()
+    except (
+        AttributeError,
+        KeyError,
+        NotImplementedError,
+        RuntimeError,
+        TypeError,
+        ValueError,
+    ):
+        return None
+    if row is None:
+        return None
+    if isinstance(row, dict):
+        if not all(key in row for key in _FINGERPRINT_KEYS):
+            return None
+        return tuple(row[key] for key in _FINGERPRINT_KEYS)
+    if isinstance(row, (tuple, list)) and len(row) == len(_FINGERPRINT_KEYS):
+        return tuple(row)
+    return None
+
 
 def normalize_alias(value: str) -> str:
     """Same punctuation-agnostic normalization as search.normalize_document_name()."""
@@ -180,6 +228,7 @@ def register_version(
         (version_id,),
     )
     existing = cursor.fetchone()
+    old_document_id = existing[0] if existing else None
     if existing != (
         details["document_id"],
         raw["source_file"],
@@ -243,5 +292,16 @@ def register_version(
                 alias["source"],
                 alias["review_status"],
             ),
+        )
+    # Bump logical document timestamp inside the same transaction so catalog_fingerprint()
+    # invalidates in-process SearchEngine caches even when only aliases or version status changed.
+    cursor.execute(
+        f"UPDATE {SCHEMA}.documents SET updated_at=now() WHERE document_id=%s",
+        (details["document_id"],),
+    )
+    if old_document_id and old_document_id != details["document_id"]:
+        cursor.execute(
+            f"UPDATE {SCHEMA}.documents SET updated_at=now() WHERE document_id=%s",
+            (old_document_id,),
         )
     return details

@@ -6,8 +6,13 @@ from ..tools.knowledge_tool import list_local_knowledge_documents
 from .graph import (
     MAX_PLANNER_ROUNDS,
     MAX_PLANNER_SECONDS,
+    MAX_TOTAL_TOOL_CALLS,
     PLAN_PROMPT,
     MaritimeLangGraphAgent,
+    build_maritime_graph,
+    build_runnable_config,
+    create_checkpointer,
+    run_maritime_graph,
 )
 from .graph import (
     compact_local_docs as _compact_local_docs,
@@ -33,6 +38,8 @@ class AgentLoop(MaritimeLangGraphAgent):
         discover_tools=None,
         checkpointer=None,
         thread_id: str | None = None,
+        max_total_tool_calls: int = MAX_TOTAL_TOOL_CALLS,
+        max_planner_rounds: int = MAX_PLANNER_ROUNDS,
     ):
         super().__init__(
             tools,
@@ -46,15 +53,22 @@ class AgentLoop(MaritimeLangGraphAgent):
             list_documents=lambda: list_local_knowledge_documents(),
             checkpointer=checkpointer,
             thread_id=thread_id,
+            max_total_tool_calls=max_total_tool_calls,
+            max_planner_rounds=max_planner_rounds,
         )
 
 
 __all__ = [
-    "AgentLoop",
     "MAX_PLANNER_ROUNDS",
     "MAX_PLANNER_SECONDS",
+    "MAX_TOTAL_TOOL_CALLS",
     "PLAN_PROMPT",
+    "AgentLoop",
     "_compact_local_docs",
     "_to_openai_tools",
+    "build_maritime_graph",
+    "build_runnable_config",
+    "create_checkpointer",
     "list_local_knowledge_documents",
+    "run_maritime_graph",
 ]

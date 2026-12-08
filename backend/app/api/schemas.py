@@ -33,6 +33,12 @@ class CancelRequest(BaseModel):
     job: Identifier
 
 
+class ApprovalDecisionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    approved: StrictBool
+    reason: Annotated[StrictStr, Field(max_length=500)] = ""
+
+
 class SearchRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     query: str = Field(min_length=1, max_length=2000)
