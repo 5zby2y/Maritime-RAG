@@ -12,23 +12,22 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, Tool
 from langgraph.checkpoint.memory import MemorySaver
 from pydantic import BaseModel
 
-from backend.app.agent.context import AgentContextManager
-from backend.app.agent.graph import MaritimeLangGraphAgent
-from backend.app.agent.loop import AgentLoop
-from backend.app.infra.llm_client import (
-    DeepSeekClient,
-    DeepSeekConfig,
-    to_langchain_messages,
-)
-from backend.app.rag.comparison import (
+from backend.app.domain.rag.comparison import (
     _llm_rerank,
     _plan_comparison_queries,
     _rerank_comparison_candidates,
     retrieve_evidence,
 )
-from backend.app.rag.writer import AnswerWriter
-from backend.app.tools.ais_mcp import server as ais_mcp_server
-from backend.app.tools.registry import ToolRegistry, ToolSpec, tool_sources
+from backend.app.domain.tools.ais_tools import server as ais_mcp_server
+from backend.app.domain.tools.registry import ToolRegistry, ToolSpec, tool_sources
+from backend.app.graphs.citation.graph import AnswerWriter
+from backend.app.graphs.supervisor.context import AgentContextManager
+from backend.app.graphs.supervisor.graph import AgentLoop, MaritimeLangGraphAgent
+from backend.app.infra.llm_client import (
+    DeepSeekClient,
+    DeepSeekConfig,
+    to_langchain_messages,
+)
 
 
 class SearchArgs(BaseModel):
@@ -131,7 +130,7 @@ def test_graph_compiles_and_exports_mermaid():
     agent = MaritimeLangGraphAgent(
         _make_registry(),
         FakeAsyncClient(),
-        list_documents=lambda: [],
+        list_documents=list,
     )
     mermaid = agent.mermaid_diagram()
     for node in (
@@ -226,7 +225,7 @@ def test_parallel_readonly_vs_serial_shell_and_citation_validation():
             }
         ],
     )
-    agent = MaritimeLangGraphAgent(registry, client, web_search=False, list_documents=lambda: [])
+    agent = MaritimeLangGraphAgent(registry, client, web_search=False, list_documents=list)
     res = asyncio.run(agent.answer("狭水道第9条有什么规定？"))
     # Both read-only searches started before either ended -> true concurrency.
     assert log[:2] == ["start:q1", "start:q2"]
@@ -257,7 +256,7 @@ def test_parallel_readonly_vs_serial_shell_and_citation_validation():
             {"content": "脚本执行完成", "tool_calls": [], "raw_tool_calls": [], "usage": {}},
         ]
     )
-    agent2 = MaritimeLangGraphAgent(registry2, client2, web_search=False, list_documents=lambda: [])
+    agent2 = MaritimeLangGraphAgent(registry2, client2, web_search=False, list_documents=list)
     res2 = asyncio.run(agent2.answer("执行脚本"))
     assert serial_log == ["start:q1", "end:q1", "start:shell:echo hi", "end:shell:echo hi"]
     assert res2["route"] == "agent_execution"
@@ -549,7 +548,7 @@ def test_invalid_tool_calls_trigger_self_correction_not_silent_exit():
             }
         ],
     )
-    agent = MaritimeLangGraphAgent(registry, client, web_search=False, list_documents=lambda: [])
+    agent = MaritimeLangGraphAgent(registry, client, web_search=False, list_documents=list)
     res = asyncio.run(agent.answer("狭水道第9条是什么？"))
     assert "工具调用参数解析失败" in res["tool_calls"][0]["error"]
     assert res["tool_calls"][1]["sources"] == 1
@@ -627,7 +626,7 @@ def test_concurrent_same_instance_isolation_and_memory_saver_checkpoint():
             }
 
     # 1) Same instance concurrent execution has zero cross-request contamination.
-    agent = MaritimeLangGraphAgent(registry, RoutingClient(), web_search=False, list_documents=lambda: [])
+    agent = MaritimeLangGraphAgent(registry, RoutingClient(), web_search=False, list_documents=list)
 
     async def run_concurrent():
         return await asyncio.gather(
@@ -647,7 +646,7 @@ def test_concurrent_same_instance_isolation_and_memory_saver_checkpoint():
         registry,
         RoutingClient(),
         web_search=False,
-        list_documents=lambda: [],
+        list_documents=list,
         checkpointer=saver,
         thread_id="session-42",
     )
@@ -718,7 +717,7 @@ def test_compaction_deterministic_fallback_and_loop_guard_stagnation():
         registry,
         client,
         web_search=False,
-        list_documents=lambda: [],
+        list_documents=list,
         on_event=events.append,
     )
     res = asyncio.run(agent.answer("触发熔断测试"))
@@ -863,7 +862,7 @@ def test_real_ais_mcp_schema_binding_deterministic_sorting_and_tool_sources():
         ],
         json_replies=[{"data": {"answer": "完整重新生成的回答"}}],
     )
-    agent = MaritimeLangGraphAgent(_make_registry(), trunc_client, web_search=False, list_documents=lambda: [])
+    agent = MaritimeLangGraphAgent(_make_registry(), trunc_client, web_search=False, list_documents=list)
     res = asyncio.run(agent.answer("解释国际避碰规则"))
     assert res["answer"] == "完整重新生成的回答"
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from ..core.config import PROJECT_ROOT
+from ..core.settings import PROJECT_ROOT
 
 CACHE_HOME = Path(
     os.environ.get(

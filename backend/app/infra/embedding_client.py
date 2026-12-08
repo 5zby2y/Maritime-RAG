@@ -15,7 +15,7 @@ from typing import Any, Protocol, Self
 import numpy as np
 from langchain_core.embeddings import Embeddings
 
-from ..core.config import PROJECT_ROOT, read_settings
+from ..core.settings import PROJECT_ROOT, read_settings
 from .model_cache import CACHE_HUB, local_model_path, missing_model_files
 from .storage import sha256_file
 from .token_counter import TokenCounter

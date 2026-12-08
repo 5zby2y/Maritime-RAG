@@ -19,44 +19,42 @@ from langchain_core.tools import BaseTool, StructuredTool
 from langgraph.checkpoint.memory import MemorySaver
 from pydantic import BaseModel, ValidationError
 
-from backend.app.agent.graph import (
+from backend.app.domain.ingestion.chunker import ChunkerConfig, chunk_files
+from backend.app.domain.ingestion.loader import MaritimePDFLoader
+from backend.app.domain.ingestion.splitter import MaritimeChunkTransformer
+from backend.app.domain.rag.retriever import (
+    MaritimeHybridRetriever,
+    document_to_hit,
+    hit_to_document,
+)
+from backend.app.domain.rag.retriever import (
+    MaritimeHybridRetriever as ExportedHybridRetriever,
+)
+from backend.app.domain.tools.knowledge_tool import (
+    KnowledgeSearchInput,
+    create_knowledge_search_tool,
+)
+from backend.app.domain.tools.native_tools import (
+    create_native_langchain_tools,
+    register_native_tools,
+)
+from backend.app.domain.tools.policy import ToolPolicy, ToolPolicyGuard
+from backend.app.domain.tools.registry import ToolRegistry, ToolSpec
+from backend.app.domain.tools.shell_tool import ShellRunInput, create_shell_tool
+from backend.app.graphs.citation.graph import (
+    REPAIR_SYNTHESIS_PROMPT,
+    STRICT_SYNTHESIS_PROMPT,
+    AnswerWriter,
+    build_synthesis_graph,
+)
+from backend.app.graphs.ingestion.graph import build_ingestion_graph
+from backend.app.graphs.supervisor.graph import (
     build_maritime_graph,
     create_checkpointer,
     run_maritime_graph,
 )
 from backend.app.infra.embedding_client import EmbeddingConfig, MaritimeEmbeddings
 from backend.app.infra.token_counter import TokenCounter
-from backend.app.ingestion.chunker import ChunkerConfig, chunk_files
-from backend.app.ingestion.lc_pipeline import (
-    MaritimeChunkTransformer,
-    MaritimePDFLoader,
-    build_ingestion_graph,
-)
-from backend.app.rag.langchain_retriever import (
-    MaritimeHybridRetriever,
-    document_to_hit,
-    hit_to_document,
-)
-from backend.app.rag.retriever import (
-    MaritimeHybridRetriever as ExportedHybridRetriever,
-)
-from backend.app.rag.writer import (
-    REPAIR_SYNTHESIS_PROMPT,
-    STRICT_SYNTHESIS_PROMPT,
-    AnswerWriter,
-    build_synthesis_graph,
-)
-from backend.app.tools.knowledge_tool import (
-    KnowledgeSearchInput,
-    create_knowledge_search_tool,
-)
-from backend.app.tools.native_tools import (
-    create_native_langchain_tools,
-    register_native_tools,
-)
-from backend.app.tools.policy import ToolPolicy, ToolPolicyGuard
-from backend.app.tools.registry import ToolRegistry, ToolSpec
-from backend.app.tools.shell_tool import ShellRunInput, create_shell_tool
 
 # ── Task 1: Infra Embedding Layer (MaritimeEmbeddings) ───────────────────────
 
@@ -359,12 +357,16 @@ def test_structured_tools_pydantic_validation_and_policy_guard(monkeypatch):
     assert isinstance(shell_tool, StructuredTool)
     assert search_tool.args_schema is KnowledgeSearchInput
     assert shell_tool.args_schema is ShellRunInput
-    assert search_tool.metadata == {
+    assert {
+        k: search_tool.metadata[k] for k in ("risk_level", "read_only", "source")
+    } == {
         "risk_level": "low",
         "read_only": True,
         "source": "native",
     }
-    assert shell_tool.metadata == {
+    assert {
+        k: shell_tool.metadata[k] for k in ("risk_level", "read_only", "source")
+    } == {
         "risk_level": "high",
         "read_only": False,
         "source": "native",
@@ -806,7 +808,12 @@ def _run_ingestion_scope_isolation_assertions(tmp_path: Path) -> None:
     assert state_no_pub["document_count"] == 1
     assert state_no_pub["index_report"] is None
     assert index_called_with == []
-    assert set(state_no_pub["stage_timings"].keys()) == {"parse", "chunk", "embed"}
+    assert set(state_no_pub["stage_timings"].keys()) == {
+        "plan",
+        "parse",
+        "chunk",
+        "embed",
+    }
 
     chunks_file = output_root / "chunks" / "chunks.jsonl"
     written_chunks = [

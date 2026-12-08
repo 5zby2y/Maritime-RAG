@@ -24,7 +24,7 @@ from langchain_core.messages import (
 from langchain_openai import ChatOpenAI
 from pydantic import ValidationError as PydanticValidationError
 
-from ..core.config import ENV_FILE, read_env
+from ..core.settings import ENV_FILE, read_env
 
 logger = logging.getLogger(__name__)
 

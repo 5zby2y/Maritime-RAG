@@ -24,7 +24,7 @@ from langgraph.checkpoint.base import (
 )
 from langgraph.checkpoint.memory import MemorySaver
 
-from ..core.config import DATA_DIR, read_settings
+from ..core.settings import DATA_DIR, read_settings
 from .db import SCHEMA, DatabaseConfig
 
 _SCHEMA_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")

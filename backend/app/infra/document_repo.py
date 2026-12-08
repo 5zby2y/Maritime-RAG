@@ -10,7 +10,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 from psycopg.types.json import Jsonb
 
-from ..core.config import CONFIG_DIR
+from ..core.settings import CONFIG_DIR
 from .db import SCHEMA
 
 ALIAS_TYPES = {"official", "short", "identifier", "translation", "filename", "other"}

@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from ..core.config import BACKEND_ROOT, ENV_FILE, read_settings
+from ..core.settings import BACKEND_ROOT, ENV_FILE, read_settings
 
 SCHEMA = "maritime_rag_v2_lite"
 SCHEMA_SQL = BACKEND_ROOT / "migrations" / "001_initial.sql"

@@ -10,7 +10,7 @@ import tempfile
 from pathlib import Path, PureWindowsPath
 from uuid import uuid4
 
-from ..core.config import DATA_DIR, GENERATED_DIR, PROJECT_ROOT
+from ..core.settings import DATA_DIR, GENERATED_DIR, PROJECT_ROOT
 
 
 def sha256_file(path: Path, block_size: int = 4 * 1024 * 1024) -> str:

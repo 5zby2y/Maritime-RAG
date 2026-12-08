@@ -6,8 +6,8 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
-from ..core.config import DATA_DIR
 from ..core.exceptions import NotFoundError
+from ..core.settings import DATA_DIR
 
 DEFAULT_PATH = DATA_DIR / "chat" / "sessions.sqlite3"
 

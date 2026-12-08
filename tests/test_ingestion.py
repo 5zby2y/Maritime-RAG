@@ -11,17 +11,17 @@ from unittest.mock import patch
 import pymupdf
 import pytest
 
-from backend.app.infra.token_counter import TokenCounter
-from backend.app.ingestion import (
+from backend.app.domain.ingestion import (
     assets,
     chunker,
     cleaner,
     layout,
     parser,
-    pipeline,
     structure,
     tables,
 )
+from backend.app.graphs.ingestion import graph as pipeline
+from backend.app.infra.token_counter import TokenCounter
 
 
 @pytest.fixture
@@ -151,8 +151,8 @@ def test_pipeline_ingest_single_file_isolates_from_stale_markdown(work_dir: Path
 
     conservative = TokenCounter(None, "utf8_conservative")
     with (
-        patch("backend.app.ingestion.embedder.build_embeddings", side_effect=fake_build_embeddings),
-        patch("backend.app.ingestion.indexer.import_vectors", side_effect=fake_import_vectors),
+        patch("backend.app.domain.ingestion.embedder.build_embeddings", side_effect=fake_build_embeddings),
+        patch("backend.app.domain.ingestion.indexer.import_vectors", side_effect=fake_import_vectors),
         patch("backend.app.infra.token_counter.TokenCounter.load", return_value=conservative),
     ):
         result = pipeline.ingest(pdf_path, output_root=output_root, publish=False)
@@ -190,8 +190,8 @@ def test_pipeline_ingest_publish_flag_invokes_indexer(work_dir: Path) -> None:
     conservative = TokenCounter(None, "utf8_conservative")
 
     with (
-        patch("backend.app.ingestion.embedder.build_embeddings", return_value={"ok": True}),
-        patch("backend.app.ingestion.indexer.import_vectors", return_value={"imported": 1}) as mock_index,
+        patch("backend.app.domain.ingestion.embedder.build_embeddings", return_value={"ok": True}),
+        patch("backend.app.domain.ingestion.indexer.import_vectors", return_value={"imported": 1}) as mock_index,
         patch("backend.app.infra.token_counter.TokenCounter.load", return_value=conservative),
     ):
         result = pipeline.ingest(pdf_path, output_root=output_root, publish=True)

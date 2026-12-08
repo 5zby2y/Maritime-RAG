@@ -20,12 +20,19 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 from pydantic import BaseModel
 
-from backend.app.agent.graph import (
+from backend.app.domain.tools.policy import ToolPolicy, ToolPolicyGuard
+from backend.app.domain.tools.registry import ToolRegistry, ToolSpec
+from backend.app.domain.tools.shell_tool import (
+    ShellExecutor,
+    build_docker_sandbox_command,
+    create_job_workspace,
+)
+from backend.app.graphs.supervisor.graph import (
     build_maritime_graph,
     resume_maritime_graph,
     run_maritime_graph,
 )
-from backend.app.agent.runtime import AgentHarness
+from backend.app.graphs.supervisor.runtime import AgentHarness
 from backend.app.infra.checkpointer import (
     PostgresCheckpointSaver,
     SqliteCheckpointSaver,
@@ -34,13 +41,6 @@ from backend.app.infra.checkpointer import (
 from backend.app.infra.conversation_repo import ConversationRepository
 from backend.app.main import create_app
 from backend.app.services.chat_service import ChatService
-from backend.app.tools.policy import ToolPolicy, ToolPolicyGuard
-from backend.app.tools.registry import ToolRegistry, ToolSpec
-from backend.app.tools.shell_tool import (
-    ShellExecutor,
-    build_docker_sandbox_command,
-    create_job_workspace,
-)
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -809,7 +809,7 @@ def test_sse_streaming_last_event_id_replay_404_and_approve_api_end_to_end(
             "file_errors": [],
         }
 
-    import backend.app.tools.native_tools as native_tools_mod
+    import backend.app.domain.tools.native_tools as native_tools_mod
 
     monkeypatch.setattr(native_tools_mod, "execute_shell", _mock_execute_shell)
 

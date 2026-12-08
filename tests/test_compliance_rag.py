@@ -8,10 +8,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from backend.app.domain.rag.retriever import SearchEngine
+from backend.app.graphs.citation.citation import validate_answer
+from backend.app.graphs.citation.graph import AnswerWriter, build_synthesis_graph
 from backend.app.infra.document_repo import catalog_fingerprint, register_version
-from backend.app.rag.citation import validate_answer
-from backend.app.rag.retriever import SearchEngine
-from backend.app.rag.writer import AnswerWriter, build_synthesis_graph
 
 
 class _QueueJsonClient:

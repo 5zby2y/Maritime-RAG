@@ -12,7 +12,7 @@ from typing import Any
 
 from psycopg.rows import dict_row
 
-from ..core.config import PROJECT_ROOT
+from ..core.settings import PROJECT_ROOT
 from .db import DatabaseConfig
 
 AIS_DATABASE = "ship_ais"

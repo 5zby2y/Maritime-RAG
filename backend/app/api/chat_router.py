@@ -1,4 +1,4 @@
-"""Health, options, sessions, and chat job HTTP/SSE endpoints."""
+"""Health, options, sessions, and async chat job HTTP/SSE endpoints."""
 
 import json
 from typing import Annotated
@@ -6,7 +6,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Header, Query, Request
 from fastapi.responses import StreamingResponse
 
-from ..agent.skills import SkillLoader
+from ..graphs.supervisor.skills import SkillLoader
 from ..infra.llm_client import CHAT_MODELS
 from ..services.chat_service import ChatService
 from .schemas import (
@@ -84,36 +84,35 @@ def turns(sid: Identifier, chat: Chat):
 
 
 @router.post("/clear")
-def clear(body: SessionRequest, chat: Chat):
-    chat.clear_session(body.session)
+async def clear(body: SessionRequest, chat: Chat):
+    await chat.clear_session_async(body.session)
     return {"ok": True}
 
 
 @router.post("/delete")
-def delete(body: SessionRequest, chat: Chat):
-    chat.delete_session(body.session)
+async def delete(body: SessionRequest, chat: Chat):
+    await chat.delete_session_async(body.session)
     return {"ok": True}
 
 
 @router.post("/ask")
-def ask(body: AskRequest, chat: Chat):
-    return {
-        "job": chat.ask(
-            body.session,
-            body.question,
-            body.request_id,
-            options=body.options.model_dump() if body.options else None,
-        )
-    }
+async def ask(body: AskRequest, chat: Chat):
+    job_id = await chat.ask_async(
+        body.session,
+        body.question,
+        body.request_id,
+        options=body.options.model_dump() if body.options else None,
+    )
+    return {"job": job_id}
 
 
 @router.get("/jobs")
-def jobs(session: Identifier, chat: Chat, request_id: Identifier | None = None):
+async def jobs(session: Identifier, chat: Chat, request_id: Identifier | None = None):
     return chat.list_jobs(session, request_id)
 
 
 @router.get("/jobs/{jid}")
-def job(jid: Identifier, chat: Chat):
+async def job(jid: Identifier, chat: Chat):
     return chat.get_job(jid)
 
 
@@ -127,10 +126,9 @@ async def stream_job(
     # Validate job existence upfront so missing jobs return HTTP 404 before opening SSE stream.
     chat.get_job(jid)
     cursor = _parse_last_event_id(last_event_id, last_event_id_header)
-    stream_fn = getattr(chat, "stream_job_events", None) or chat.jobs.stream_events
 
     async def event_generator():
-        async for event in stream_fn(jid, last_event_id=cursor):
+        async for event in chat.stream_job_events(jid, last_event_id=cursor):
             yield _format_sse_frame(event)
 
     return StreamingResponse(
@@ -145,13 +143,14 @@ async def stream_job(
 
 
 @router.post("/jobs/{jid}/approve")
-def approve_job(jid: Identifier, body: ApprovalDecisionRequest, chat: Chat):
-    approve_fn = getattr(chat, "approve_job", None) or chat.jobs.approve_job
-    snapshot = approve_fn(jid, approved=body.approved, reason=body.reason)
+async def approve_job(jid: Identifier, body: ApprovalDecisionRequest, chat: Chat):
+    snapshot = await chat.approve_job_async(
+        jid, approved=body.approved, reason=body.reason
+    )
     return {"ok": True, "job": snapshot}
 
 
 @router.post("/cancel")
-def cancel(body: CancelRequest, chat: Chat):
-    chat.cancel_job(body.job)
+async def cancel(body: CancelRequest, chat: Chat):
+    await chat.cancel_job_async(body.job)
     return {"ok": True}

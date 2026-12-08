@@ -7,12 +7,12 @@ from pathlib import Path
 
 from mcp.client import Client
 
-from ..core.config import (
+from ..core.exceptions import error_message
+from ..core.settings import (
     CONFIG_DIR,
     disabled_mcp_servers,
     read_settings,
 )
-from ..core.exceptions import error_message
 
 CONNECT_TIMEOUT_SECONDS = 15
 TOOL_TIMEOUT_SECONDS = 120

@@ -1,6 +1,7 @@
 """FastAPI server exposing Maritime-RAG API and built React frontend."""
 
 import argparse
+import inspect
 import logging
 import os
 from contextlib import asynccontextmanager
@@ -15,15 +16,18 @@ from starlette.concurrency import run_in_threadpool
 from .api import chat_router, knowledge_router
 from .api.exception_handlers import install_exception_handlers
 from .api.middleware import install_browser_boundary
-from .core.config import (
+from .core.settings import (
     CONFIG_DIR,
     FRONTEND_DIST_DIR,
     configure_logging,
     read_settings,
 )
-from .rag.retriever import close_shared_engine
+from .domain.rag.retriever import close_shared_engine
+from .domain.tools.mcp_server import mcp_lifespan, mount_mcp_servers
+from .graphs.ingestion import build_ingestion_graph
+from .infra.checkpointer import create_checkpointer
 from .services.chat_service import ChatService
-from .tools.mcp_server import mcp_lifespan, mount_mcp_servers
+from .services.run_manager import AsyncRunManager
 
 
 def _mount_frontend(api: FastAPI, dist_dir: Path) -> None:
@@ -47,13 +51,50 @@ def _mount_frontend(api: FastAPI, dist_dir: Path) -> None:
         return FileResponse(index_file)
 
 
-def create_app(service=None, *, origins=None, frontend_dist: Path = FRONTEND_DIST_DIR):
+async def _close_checkpointer(checkpointer) -> None:
+    if checkpointer is None:
+        return
+    aclose = getattr(checkpointer, "aclose", None)
+    if callable(aclose):
+        res = aclose()
+        if inspect.isawaitable(res):
+            await res
+        return
+    close = getattr(checkpointer, "close", None)
+    if callable(close):
+        res = close()
+        if inspect.isawaitable(res):
+            await res
+
+
+def create_app(
+    service=None,
+    *,
+    origins=None,
+    frontend_dist: Path = FRONTEND_DIST_DIR,
+    checkpointer=None,
+    run_manager=None,
+):
     mounted_mcp: list = []
 
     @asynccontextmanager
     async def lifespan(api):
+        owns_checkpointer = False
+        if api.state.checkpointer is None:
+            api.state.checkpointer = create_checkpointer("auto")
+            owns_checkpointer = True
+        if api.state.run_manager is None:
+            api.state.run_manager = AsyncRunManager()
+        if api.state.ingestion_graph is None:
+            api.state.ingestion_graph = build_ingestion_graph(
+                checkpointer=api.state.checkpointer
+            )
         if api.state.chat is None:
-            api.state.chat = ChatService(CONFIG_DIR / "mcp.json")
+            api.state.chat = ChatService(
+                CONFIG_DIR / "mcp.json",
+                run_manager=api.state.run_manager,
+                checkpointer=api.state.checkpointer,
+            )
         if not await run_in_threadpool(api.state.chat.prepare):
             logging.getLogger(__name__).warning(
                 "模型配置暂不可用，请检查 DeepSeek 本地配置。"
@@ -62,11 +103,27 @@ def create_app(service=None, *, origins=None, frontend_dist: Path = FRONTEND_DIS
             try:
                 yield
             finally:
-                api.state.chat.shutdown()
+                shutdown_async = getattr(api.state.chat, "shutdown_async", None)
+                if callable(shutdown_async):
+                    await shutdown_async()
+                else:
+                    api.state.chat.shutdown()
+                if (
+                    api.state.run_manager is not None
+                    and api.state.run_manager is not getattr(api.state.chat, "runs", None)
+                ):
+                    await api.state.run_manager.shutdown()
                 close_shared_engine()
+                if owns_checkpointer:
+                    await _close_checkpointer(api.state.checkpointer)
+                    api.state.checkpointer = None
+                    api.state.ingestion_graph = None
 
     api = FastAPI(title="Maritime RAG API", version="1.0.0", lifespan=lifespan)
     api.state.chat = service
+    api.state.checkpointer = checkpointer
+    api.state.run_manager = run_manager
+    api.state.ingestion_graph = None
     config = read_settings()
     allowed = (
         origins

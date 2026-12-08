@@ -6,7 +6,7 @@ import argparse
 import logging
 from pathlib import Path
 
-from ..core.config import ENV_FILE
+from ..core.settings import ENV_FILE
 from ..infra.db import DatabaseConfig, inspect_database, logger
 from ..infra.document_repo import read_catalog, register_version
 
