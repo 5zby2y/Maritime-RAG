@@ -1,18 +1,19 @@
-import type { AnswerOptions, Job } from '../types';
+import type { AnswerOptions, ChatState, Job } from '../types';
 
 export type Api = <T>(path: string, data?: unknown) => Promise<T>;
 type FlowError = Error & {status?: number};
-interface SubmitContext { question: string; session: string | null; request_id: string }
+interface AskPayload { question: string; session: string; request_id: string; options: AnswerOptions }
+interface AcceptedJob { job: string; snapshot?: Job }
 interface FlowConfig {
   api: Api;
   getSession: () => string | null;
   getJob: () => Job | null;
   setSession: (session: string) => void;
   setJob: (job: Job | null) => void;
-  setPhase: (phase: string) => void;
+  setPhase: (phase: ChatState['phase']) => void;
   onSessionCreated?: (session: string) => void;
-  onAccepted?: (question: string, session: string) => void;
-  onSubmitFailure?: (error: FlowError, context: SubmitContext) => void;
+  onAccepted?: () => void;
+  onSubmitFailure?: (error: FlowError) => void;
   onPollError?: (error: FlowError, failures: number) => void;
   onPollRecovered?: () => void;
   onMissingJob?: (error: FlowError) => Promise<void>;
@@ -28,6 +29,24 @@ export function isTerminal(status: Job['status']): status is typeof terminal[num
 }
 const pause = (milliseconds: number) => new Promise<void>(resolve => setTimeout(resolve, milliseconds));
 const flowError = (error: unknown): FlowError => error instanceof Error ? error : new Error(String(error));
+
+// A lost response can mean the server already started this request.
+async function askWithRecovery(api: Api, payload: AskPayload, isCurrent: () => boolean) {
+  let failure: unknown;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      return await api<AcceptedJob>('/api/ask', payload);
+    } catch (error) {
+      if (!isCurrent() || (attempt === 0 && flowError(error).status !== 0)) throw error;
+      failure = error;
+    }
+  }
+  const query = new URLSearchParams({session: payload.session, request_id: payload.request_id});
+  const jobs = await api<Job[]>('/api/jobs?' + query).catch(() => []);
+  const match = jobs.find(job => job.request_id === payload.request_id);
+  if (!match?.id) throw failure;
+  return {job: match.id, snapshot: match};
+}
 
 export function createQuestionFlow({
   api, getSession, getJob, setSession, setJob, setPhase,
@@ -70,7 +89,6 @@ export function createQuestionFlow({
     const gen = ++pollGeneration;
     const request_id = requestId();
     let session = getSession();
-    const payload = {session, question, request_id, options: {...options}};
     setPhase('sending');
     setJob({id: null, question, status: 'running', events: []});
 
@@ -80,35 +98,15 @@ export function createQuestionFlow({
         if (gen !== pollGeneration) return false;
         if (!created.id) throw new Error('无法创建会话，请重试');
         session = created.id;
-        payload.session = session;
         setSession(session);
         onSessionCreated(session);
       }
-      let response: {job: string; snapshot?: Job};
-      try {
-        response = await api('/api/ask', payload);
-        if (gen !== pollGeneration) return false;
-      } catch (error) {
-        if (gen !== pollGeneration) return false;
-        if (flowError(error).status !== 0) throw error;
-        try {
-          response = await api('/api/ask', payload);
-          if (gen !== pollGeneration) return false;
-        } catch (retryError) {
-          if (gen !== pollGeneration) return false;
-          try {
-            const jobs = await api<Job[]>('/api/jobs?session=' + encodeURIComponent(session) +
-              '&request_id=' + encodeURIComponent(request_id));
-            if (gen !== pollGeneration) return false;
-            const match = jobs.find(job => job.request_id === request_id);
-            if (!match?.id) throw retryError;
-            response = {job: match.id, snapshot: match};
-          } catch { throw retryError; }
-        }
-      }
+      const response = await askWithRecovery(
+        api, {session, question, request_id, options}, () => gen === pollGeneration,
+      );
       if (gen !== pollGeneration) return false;
       if (typeof response?.job !== 'string' || !response.job) throw new Error('服务没有返回任务编号，请重试');
-      onAccepted(question, session);
+      onAccepted();
       setJob(response.snapshot || {id: response.job, question, status: 'running', events: []});
       setPhase('ready');
       void watch(response.job);
@@ -118,7 +116,7 @@ export function createQuestionFlow({
       pollGeneration++;
       setJob(null);
       setPhase('ready');
-      onSubmitFailure(flowError(error), {question, session, request_id});
+      onSubmitFailure(flowError(error));
       return false;
     } finally { submitting = false; }
   }
@@ -131,12 +129,17 @@ export function createQuestionFlow({
 
   async function cancel() {
     const job = getJob();
-    if (!job?.id || job.status === 'cancelling') return;
+    if (!job?.id || job.status !== 'running') return;
+    const generation = pollGeneration;
     try {
       await api('/api/cancel', {job: job.id});
       const current = getJob();
-      if (current?.id === job.id) setJob({...current, status: 'cancelling'});
-    } catch (error) { onCancelError(flowError(error)); }
+      if (generation === pollGeneration && current?.id === job.id && current.status === 'running') {
+        setJob({...current, status: 'cancelling'});
+      }
+    } catch (error) {
+      if (generation === pollGeneration && getJob()?.id === job.id) onCancelError(flowError(error));
+    }
   }
 
   async function cancelSessionJobs(session: string) {

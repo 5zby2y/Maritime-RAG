@@ -29,9 +29,10 @@ export function createChat(api: Api, storage: typeof localStorageAccess) {
     setPhase: phase => patch({phase}),
     onSessionCreated: id => {
       storage('maritime-draft-' + id, state.draft || null);
+      storage('maritime-draft-new', null);
       patch({sessions: [{id, title: '新会话'}, ...state.sessions.filter(s => s.id !== id)]});
     },
-    onAccepted: () => { setDraft(''); storage('maritime-draft-new', null); },
+    onAccepted: () => setDraft(''),
     onSubmitFailure: error => { report(error); patch({status: '发送未完成，问题已保留在输入框'}); },
     onPollError: (_error, failures) => {
       if (failures === 1) patch({notice: '连接暂时中断，恢复连接后会继续显示结果。'});
@@ -39,7 +40,11 @@ export function createChat(api: Api, storage: typeof localStorageAccess) {
     },
     onPollRecovered: () => patch({notice: ''}),
     onCancelError: report,
-    onMissingJob: async error => { const sid = state.session; if (sid) await select(sid); report(error); },
+    onMissingJob: async error => {
+      const sid = state.session;
+      if (sid) await select(sid);
+      if (state.session === sid && state.phase === 'ready') report(error);
+    },
     onFinished: async (job, isCurrent) => {
       if (!isCurrent()) return;
       const completed = job.status === 'complete';
@@ -52,7 +57,7 @@ export function createChat(api: Api, storage: typeof localStorageAccess) {
       } else {
         // Older servers have no turn identifiers. Use their saved history as the authority.
         try {
-          turns = await loadTurns(state.session!);
+          if (state.session) turns = await loadTurns(state.session);
         } catch (error) {
           if (!isCurrent()) return;
           report(error);
@@ -69,13 +74,13 @@ export function createChat(api: Api, storage: typeof localStorageAccess) {
   });
   function fresh() {
     view++; flow.invalidate(); storage('maritime-session', 'new');
-    patch({session: null, turns: [], job: null, phase: 'ready', failedQuestion: '',
+    patch({session: null, turns: [], job: null, phase: 'ready', failedQuestion: '', notice: '',
       draft: storage('maritime-draft-new') || '', status: '准备就绪'});
   }
   async function select(session: string) {
     const generation = ++view; flow.invalidate(); storage('maritime-session', session);
     patch({
-      session, turns: [], job: null, phase: 'loading', failedQuestion: '',
+      session, turns: [], job: null, phase: 'loading', failedQuestion: '', notice: '',
       draft: storage('maritime-draft-' + session) || '', status: '正在加载会话…',
     });
     try {

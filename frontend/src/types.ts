@@ -24,7 +24,7 @@ export interface Job {
 }
 export interface ChatState {
   session: string | null; sessions: Session[]; turns: Answer[]; job: Job | null;
-  phase: string; draft: string; options: AnswerOptions;
+  phase: 'loading' | 'ready' | 'sending' | 'mutating' | 'error'; draft: string; options: AnswerOptions;
   models: {id: string; label: string}[]; skills: SkillOption[];
   notice: string; status: string;
   failedQuestion: string;
