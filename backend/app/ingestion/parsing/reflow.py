@@ -10,9 +10,9 @@ from itertools import pairwise
 from ..cleaner import is_han, normalize_text
 from ..models import ParsedPage, TextBlock
 from .extraction import block_is_inside_table
+from .heading_layout import starts_new_structural_heading
 from .headings import (
     cjk_ratio,
-    starts_new_structural_heading,
     violates_heading_guardrail,
 )
 from .layout import estimate_column_bounds
