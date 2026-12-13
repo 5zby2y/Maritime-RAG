@@ -2,7 +2,12 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from unittest.mock import Mock
 
+import pytest
+
+from backend.app.core.exceptions import NotFoundError
+from backend.app.infra import conversation_repo
 from backend.app.infra.conversation_repo import ConversationRepository
 from backend.app.services.job_manager import ChatWorker
 
@@ -49,6 +54,47 @@ def test_conversation_repo_exists_and_corrupt_turn_resilience(tmp_path):
     hist = repo.history(sid)
     assert hist[0] == {"role": "user", "content": "真实问题1"}
     assert hist[1] == {"role": "assistant", "content": "回答1"}
+
+
+def test_history_stops_after_six_usable_turns(tmp_path, monkeypatch):
+    repo = ConversationRepository(tmp_path / "sessions.db")
+    sid, other = repo.create(), repo.create()
+    for idx in range(12):
+        repo.append(sid, f"q{idx}", {"answer": f"a{idx}"})
+        repo.append(other, "other", {"answer": "other"})
+        if idx % 2:
+            repo.append(sid, "invalid", {"status": "invalid"})
+    decoded = Mock(wraps=conversation_repo._decode_turn)
+    monkeypatch.setattr(conversation_repo, "_decode_turn", decoded)
+    assert repo.history(sid) == [
+        message
+        for idx in range(6, 12)
+        for message in (
+            {"role": "user", "content": f"q{idx}"},
+            {"role": "assistant", "content": f"a{idx}"},
+        )
+    ]
+    assert decoded.call_count == 9
+    assert len(repo.turns(sid)) == 18
+
+
+def test_clear_and_append_reset_title_and_keep_turn_metadata_authoritative(tmp_path):
+    repo = ConversationRepository(tmp_path / "sessions.db")
+    sid = repo.create()
+    first = repo.append(sid, "initial", {"turn_id": "stale", "question": "stale"})
+    repo.append(sid, "later", {})
+    assert repo.list()[0]["title"] == "initial"
+    assert repo.turns(sid)[0] == {"turn_id": first, "question": "initial"}
+    repo.clear(sid)
+    assert not repo.turns(sid)
+    repo.append(sid, "new", {})
+    assert repo.list()[0]["title"] == "new"
+    repo.delete(sid)
+    for method in (repo.turns, repo.history, repo.clear, repo.delete):
+        with pytest.raises(NotFoundError):
+            method(sid)
+    with pytest.raises(NotFoundError):
+        repo.append(sid, "missing", {})
 
 
 def test_job_manager_caps_finished_jobs_to_15():
