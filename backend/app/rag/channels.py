@@ -100,100 +100,83 @@ def vector_search(
     return cursor.fetchall()
 
 
-def keyword_search(
-    cursor,
-    run: dict,
-    query: str,
-    top_k: int,
-    *,
-    content_type: str | None,
-    document_id: str | None,
-    source_file: str | None,
-    terms: list | None = None,
+def _bm25_search(
+    cursor, where: str, params: dict, terms: list, top_k: int
 ) -> list[dict]:
-    """Lexical retrieval with true corpus-IDF Okapi BM25 over PostgreSQL GIN search_tsv.
-
-    When structured ``terms`` (from ``build_lexical_terms``) are provided, computes
-    exact Okapi BM25 (k1=1.2, b=0.75) using live corpus document frequencies (IDF)
-    and phrase/term weights inside a single GIN-indexed PostgreSQL query.
-    """
-    conditions, params = _filter_parts(
-        run, content_type=content_type, document_id=document_id, source_file=source_file
-    )
-    where = " AND ".join(conditions)
-
-    if terms:
-        ords = list(range(1, len(terms) + 1))
-        tsqs = [t.tsquery for t in terms]
-        weights = [float(t.weight) for t in terms]
-        params.update(ords=ords, tsqs=tsqs, weights=weights, top_k=top_k)
-        cursor.execute(
-            f"""
-            WITH q_terms(ord, tsq_text, weight) AS (
-                SELECT * FROM unnest(%(ords)s::int[], %(tsqs)s::text[], %(weights)s::float8[])
-            ),
-            parsed_terms AS MATERIALIZED (
-                SELECT ord, to_tsquery('pg_catalog.simple', tsq_text) AS tsq, weight
-                FROM q_terms
-                WHERE tsq_text <> ''
-            ),
-            corpus_stats AS MATERIALIZED (
-                SELECT
-                    GREATEST(count(*), 1)::float8 AS total_docs,
-                    GREATEST(AVG(c.token_count), 1.0)::float8 AS avgdl
-                FROM maritime_rag_v2_lite.chunk_embeddings e
-                JOIN maritime_rag_v2_lite.chunks c ON c.chunk_id = e.chunk_id
-                JOIN maritime_rag_v2_lite.document_versions v ON v.version_id = c.version_id
-                JOIN maritime_rag_v2_lite.documents d ON d.document_id = v.document_id
-                WHERE {where}
-            ),
-            term_matches AS MATERIALIZED (
-                SELECT
-                    pt.ord,
-                    pt.weight,
-                    c.chunk_id,
-                    e.vector_row,
-                    c.token_count::float8 AS dl,
-                    GREATEST(ts_rank_cd(c.search_tsv, pt.tsq, 0)::float8, 0.1) AS tf
-                FROM parsed_terms pt
-                JOIN maritime_rag_v2_lite.chunks c ON c.search_tsv @@ pt.tsq
-                JOIN maritime_rag_v2_lite.chunk_embeddings e ON e.chunk_id = c.chunk_id
-                JOIN maritime_rag_v2_lite.document_versions v ON v.version_id = c.version_id
-                JOIN maritime_rag_v2_lite.documents d ON d.document_id = v.document_id
-                WHERE {where}
-            ),
-            term_df AS (
-                SELECT ord, count(*)::float8 AS df
-                FROM term_matches
-                GROUP BY ord
-            ),
-            ranked AS MATERIALIZED (
-                SELECT
-                    tm.chunk_id,
-                    tm.vector_row,
-                    SUM(
-                        tm.weight
-                        * LN(((cs.total_docs - td.df + 0.5) / (td.df + 0.5)) + 1.0)
-                        * ((tm.tf * 2.2) / (tm.tf + 1.2 * (0.25 + 0.75 * (tm.dl / cs.avgdl))))
-                    ) AS lexical_score
-                FROM term_matches tm
-                JOIN term_df td ON td.ord = tm.ord
-                CROSS JOIN corpus_stats cs
-                GROUP BY tm.chunk_id, tm.vector_row
-                ORDER BY lexical_score DESC, tm.chunk_id
-                LIMIT %(top_k)s
-            )
-            SELECT {_RESULT_COLUMNS}, r.vector_row, r.lexical_score
-            FROM ranked r
-            JOIN maritime_rag_v2_lite.chunks c ON c.chunk_id = r.chunk_id
+    ords = list(range(1, len(terms) + 1))
+    tsqs = [t.tsquery for t in terms]
+    weights = [float(t.weight) for t in terms]
+    params.update(ords=ords, tsqs=tsqs, weights=weights, top_k=top_k)
+    cursor.execute(
+        f"""
+        WITH q_terms(ord, tsq_text, weight) AS (
+            SELECT * FROM unnest(%(ords)s::int[], %(tsqs)s::text[], %(weights)s::float8[])
+        ),
+        parsed_terms AS MATERIALIZED (
+            SELECT ord, to_tsquery('pg_catalog.simple', tsq_text) AS tsq, weight
+            FROM q_terms
+            WHERE tsq_text <> ''
+        ),
+        corpus_stats AS MATERIALIZED (
+            SELECT
+                GREATEST(count(*), 1)::float8 AS total_docs,
+                GREATEST(AVG(c.token_count), 1.0)::float8 AS avgdl
+            FROM maritime_rag_v2_lite.chunk_embeddings e
+            JOIN maritime_rag_v2_lite.chunks c ON c.chunk_id = e.chunk_id
             JOIN maritime_rag_v2_lite.document_versions v ON v.version_id = c.version_id
             JOIN maritime_rag_v2_lite.documents d ON d.document_id = v.document_id
-            ORDER BY r.lexical_score DESC, c.chunk_id
-            """,
-            params,
+            WHERE {where}
+        ),
+        term_matches AS MATERIALIZED (
+            SELECT
+                pt.ord,
+                pt.weight,
+                c.chunk_id,
+                e.vector_row,
+                c.token_count::float8 AS dl,
+                GREATEST(ts_rank_cd(c.search_tsv, pt.tsq, 0)::float8, 0.1) AS tf
+            FROM parsed_terms pt
+            JOIN maritime_rag_v2_lite.chunks c ON c.search_tsv @@ pt.tsq
+            JOIN maritime_rag_v2_lite.chunk_embeddings e ON e.chunk_id = c.chunk_id
+            JOIN maritime_rag_v2_lite.document_versions v ON v.version_id = c.version_id
+            JOIN maritime_rag_v2_lite.documents d ON d.document_id = v.document_id
+            WHERE {where}
+        ),
+        term_df AS (
+            SELECT ord, count(*)::float8 AS df
+            FROM term_matches
+            GROUP BY ord
+        ),
+        ranked AS MATERIALIZED (
+            SELECT
+                tm.chunk_id,
+                tm.vector_row,
+                SUM(
+                    tm.weight
+                    * LN(((cs.total_docs - td.df + 0.5) / (td.df + 0.5)) + 1.0)
+                    * ((tm.tf * 2.2) / (tm.tf + 1.2 * (0.25 + 0.75 * (tm.dl / cs.avgdl))))
+                ) AS lexical_score
+            FROM term_matches tm
+            JOIN term_df td ON td.ord = tm.ord
+            CROSS JOIN corpus_stats cs
+            GROUP BY tm.chunk_id, tm.vector_row
+            ORDER BY lexical_score DESC, tm.chunk_id
+            LIMIT %(top_k)s
         )
-        return cursor.fetchall()
+        SELECT {_RESULT_COLUMNS}, r.vector_row, r.lexical_score
+        FROM ranked r
+        JOIN maritime_rag_v2_lite.chunks c ON c.chunk_id = r.chunk_id
+        JOIN maritime_rag_v2_lite.document_versions v ON v.version_id = c.version_id
+        JOIN maritime_rag_v2_lite.documents d ON d.document_id = v.document_id
+        ORDER BY r.lexical_score DESC, c.chunk_id
+        """,
+        params,
+    )
+    return cursor.fetchall()
 
+
+def _websearch(cursor, where: str, params: dict, query: str, top_k: int) -> list[dict]:
+    """Support callers supplying free text without structured lexical terms."""
     if not query:
         return []
     params.update(query=query, top_k=top_k)
@@ -225,6 +208,33 @@ def keyword_search(
         params,
     )
     return cursor.fetchall()
+
+
+def keyword_search(
+    cursor,
+    run: dict,
+    query: str,
+    top_k: int,
+    *,
+    content_type: str | None,
+    document_id: str | None,
+    source_file: str | None,
+    terms: list | None = None,
+) -> list[dict]:
+    """Lexical retrieval with true corpus-IDF Okapi BM25 over PostgreSQL GIN search_tsv.
+
+    When structured ``terms`` (from ``build_lexical_terms``) are provided, computes
+    exact Okapi BM25 (k1=1.2, b=0.75) using live corpus document frequencies (IDF)
+    and phrase/term weights inside a single GIN-indexed PostgreSQL query.
+    """
+    conditions, params = _filter_parts(
+        run, content_type=content_type, document_id=document_id, source_file=source_file
+    )
+    where = " AND ".join(conditions)
+
+    if terms:
+        return _bm25_search(cursor, where, params, terms, top_k)
+    return _websearch(cursor, where, params, query, top_k)
 
 
 def fetch_neighbor_chunks(

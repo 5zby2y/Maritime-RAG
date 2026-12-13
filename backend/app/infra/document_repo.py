@@ -131,13 +131,7 @@ def _aliases(raw: dict, details: dict) -> list[dict]:
     return result
 
 
-def register_version(
-    cursor, raw: dict, catalog: dict, *, allow_relink: bool = False
-) -> dict:
-    """Idempotently attach a source edition to a logical document, preserving IDs."""
-    version_id = raw["document_id"]
-    override = catalog.get(version_id) or {}
-    details = _details(raw, override)
+def _ensure_document(cursor, details: dict) -> None:
     cursor.execute(
         f"""INSERT INTO {SCHEMA}.documents
         (document_id,catalog_key,canonical_title,source_type,authority,metadata)
@@ -158,6 +152,10 @@ def register_version(
     found = cursor.fetchone()
     if not found or found[0] != details["document_id"]:
         raise RuntimeError("目录主键身份不一致；没有合并文档")
+
+
+def _attach_version(cursor, raw: dict, details: dict, *, allow_relink: bool) -> None:
+    version_id = raw["document_id"]
     cursor.execute(
         f"""INSERT INTO {SCHEMA}.document_versions
         (version_id,document_id,source_file,source_pdf,source_json,markdown_path,
@@ -196,9 +194,14 @@ def register_version(
         raw["source_file"],
         raw.get("source_sha256"),
     ):
-        if not allow_relink or existing[1:] != (
-            raw["source_file"],
-            raw.get("source_sha256"),
+        if (
+            not existing
+            or not allow_relink
+            or existing[1:]
+            != (
+                raw["source_file"],
+                raw.get("source_sha256"),
+            )
         ):
             raise RuntimeError(
                 f"版本 ID {version_id} 对应不同逻辑文档或文件，导入已回滚"
@@ -208,33 +211,38 @@ def register_version(
             f"UPDATE {SCHEMA}.document_versions SET document_id=%s,updated_at=now() WHERE version_id=%s",
             (details["document_id"], version_id),
         )
-    if allow_relink:
+
+
+def _sync_version(cursor, version_id: str, details: dict, override: dict) -> None:
+    cursor.execute(
+        f"""UPDATE {SCHEMA}.document_versions
+        SET version_label=%s,language=%s,published_on=%s,effective_from=%s,
+            effective_until=%s,publication_status=%s,updated_at=now()
+        WHERE version_id=%s""",
+        (
+            details["version_label"],
+            details["language"],
+            details["published_on"],
+            details["effective_from"],
+            details["effective_until"],
+            details["publication_status"],
+            version_id,
+        ),
+    )
+    # Explicit catalog updates may also correct the logical publication title.
+    if "canonical_title" in override or "authority" in override:
         cursor.execute(
-            f"""UPDATE {SCHEMA}.document_versions
-            SET version_label=%s,language=%s,published_on=%s,effective_from=%s,
-                effective_until=%s,publication_status=%s,updated_at=now()
-            WHERE version_id=%s""",
+            f"""UPDATE {SCHEMA}.documents SET canonical_title=%s,authority=%s,updated_at=now()
+            WHERE document_id=%s""",
             (
-                details["version_label"],
-                details["language"],
-                details["published_on"],
-                details["effective_from"],
-                details["effective_until"],
-                details["publication_status"],
-                version_id,
+                details["canonical_title"],
+                details["authority"],
+                details["document_id"],
             ),
         )
-        # Explicit catalog updates may also correct the logical publication title.
-        if "canonical_title" in override or "authority" in override:
-            cursor.execute(
-                f"""UPDATE {SCHEMA}.documents SET canonical_title=%s,authority=%s,updated_at=now()
-                WHERE document_id=%s""",
-                (
-                    details["canonical_title"],
-                    details["authority"],
-                    details["document_id"],
-                ),
-            )
+
+
+def _upsert_aliases(cursor, raw: dict, details: dict) -> None:
     for alias in _aliases(raw, details):
         cursor.execute(
             f"""INSERT INTO {SCHEMA}.document_aliases
@@ -255,4 +263,18 @@ def register_version(
                 alias["review_status"],
             ),
         )
+
+
+def register_version(
+    cursor, raw: dict, catalog: dict, *, allow_relink: bool = False
+) -> dict:
+    """Idempotently attach a source edition to a logical document, preserving IDs."""
+    version_id = raw["document_id"]
+    override = catalog.get(version_id) or {}
+    details = _details(raw, override)
+    _ensure_document(cursor, details)
+    _attach_version(cursor, raw, details, allow_relink=allow_relink)
+    if allow_relink:
+        _sync_version(cursor, version_id, details, override)
+    _upsert_aliases(cursor, raw, details)
     return details
