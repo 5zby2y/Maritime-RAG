@@ -88,14 +88,16 @@ class ToolExecutor:
         call: dict,
         semaphore: asyncio.Semaphore,
         deadline: float,
+        expired: asyncio.Event,
     ) -> _ToolOutcome:
         name, arguments = call["name"], call["arguments"]
+        budget = asyncio.timeout_at(deadline)
         try:
             # Queueing counts against the common deadline. An uncontended semaphore
             # can be acquired without yielding, so check the clock before dispatch.
-            async with asyncio.timeout_at(deadline) as budget, semaphore:
+            async with budget, semaphore:
                 now = asyncio.get_running_loop().time()
-                if now >= deadline:
+                if expired.is_set() or now >= deadline:
                     raise TimeoutError
                 budget.reschedule(min(deadline, now + MAX_TOOL_SECONDS))
                 self.event("tool_running", tool=name, arguments=arguments)
@@ -103,15 +105,24 @@ class ToolExecutor:
             return _ToolOutcome(output, tool_sources(output, name))
         except Exception as exc:  # noqa: BLE001 - isolate a tool failure, propagate cancellation
             return _ToolOutcome(error=error_message(exc))
+        finally:
+            # A loop timer may fire slightly before the next clock tick. Once the
+            # shared timer fires, never start a later group, even on that same tick.
+            if budget.expired() and budget.when() == deadline:
+                expired.set()
 
     async def _run(
         self, calls: list[dict], runnable_indices: list[int], deadline: float
     ) -> dict[int, _ToolOutcome]:
         semaphore = asyncio.Semaphore(MAX_CONCURRENT_CALLS)
+        expired = asyncio.Event()
         outcomes: dict[int, _ToolOutcome] = {}
         for group in _partition_execution_batches(calls, runnable_indices):
             results = await asyncio.gather(
-                *(self._invoke_one(calls[i], semaphore, deadline) for i in group)
+                *(
+                    self._invoke_one(calls[i], semaphore, deadline, expired)
+                    for i in group
+                )
             )
             outcomes.update(zip(group, results, strict=True))
         return outcomes
