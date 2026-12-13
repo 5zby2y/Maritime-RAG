@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from ...infra.embedding_client import MODEL_NAME
+from ...infra.embedding_config import MODEL_NAME
 from ...infra.storage import sha256_json
 from ..cleaner import is_han
 from .sections import SectionState

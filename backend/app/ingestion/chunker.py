@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from ..core.config import PROJECT_ROOT
-from ..infra.embedding_client import MODEL_NAME
+from ..infra.embedding_config import MODEL_NAME
 from ..infra.storage import portable_path, sha256_json, sha256_text
 from ..infra.token_counter import TokenCounter
 from .chunking.tables import split_table, split_table_row

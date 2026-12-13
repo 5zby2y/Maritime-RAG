@@ -1,15 +1,13 @@
-"""ingestion: embedding."""
+"""Build and atomically publish vector batches, reusing cached embeddings."""
 
 from __future__ import annotations
 
 import argparse
 import json
 import logging
-import shutil
-import sqlite3
 import tempfile
 import uuid
-from collections.abc import Iterable
+from contextlib import ExitStack
 from dataclasses import asdict
 from datetime import UTC, datetime
 from itertools import batched
@@ -20,91 +18,22 @@ import numpy as np
 from filelock import FileLock, Timeout
 
 from ..core.config import PROJECT_ROOT
-from ..infra.embedding_client import (
+from ..infra.bge_backend import BGEBackend
+from ..infra.embedding_client import EmbeddingBackend, normalize_vectors
+from ..infra.embedding_config import (
     EMBEDDING_VERSION,
     MODEL_NAME,
-    BGEBackend,
-    EmbeddingBackend,
     EmbeddingConfig,
     model_identity,
-    normalize_vectors,
     resolve_model,
     runtime_environment,
 )
 from ..infra.embedding_store import read_chunks
-from ..infra.storage import atomic_json, sha256_file, sha256_json, sha256_text
+from ..infra.storage import atomic_json, sha256_file, sha256_json
 from ..infra.token_counter import TokenCounter
+from ..infra.vector_cache import VectorCache
 
 logger = logging.getLogger(__name__)
-
-
-class VectorCache:
-    """Persistent, namespaced cache. Each successful batch is resumable."""
-
-    def __init__(self, path: Path, namespace: str, dimension: int):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        self.connection = sqlite3.connect(path, timeout=30)
-        self.connection.execute("PRAGMA journal_mode=WAL")
-        self.connection.execute("PRAGMA synchronous=NORMAL")
-        self.connection.execute(
-            "CREATE TABLE IF NOT EXISTS vectors ("
-            "namespace TEXT, text_hash TEXT, dim INTEGER, data BLOB, "
-            "PRIMARY KEY(namespace,text_hash))"
-        )
-        self.namespace = namespace
-        self.dimension = dimension
-
-    def _decode(self, dimension, data) -> np.ndarray | None:
-        if (
-            dimension != self.dimension
-            or not isinstance(data, bytes)
-            or len(data) != self.dimension * 4
-        ):
-            return None
-        vector = np.frombuffer(data, dtype="<f4").copy()
-        if (
-            not np.all(np.isfinite(vector))
-            or not 0.99 < float(np.linalg.norm(vector)) < 1.01
-        ):
-            return None
-        return vector
-
-    def get_many(self, texts: Iterable[str]) -> dict[str, np.ndarray]:
-        digests = {sha256_text(text): text for text in texts}
-        keys = list(digests)
-        result = {}
-        for start in range(0, len(keys), 900):
-            group = keys[start : start + 900]
-            placeholders = ",".join("?" for _ in group)
-            rows = self.connection.execute(
-                f"SELECT text_hash,dim,data FROM vectors WHERE namespace=? AND text_hash IN ({placeholders})",
-                [self.namespace, *group],
-            )
-            for digest, dimension, data in rows:
-                vector = self._decode(dimension, data)
-                if vector is not None:
-                    result[digests[digest]] = vector
-        return result
-
-    def put_many(self, items: Iterable[tuple[str, np.ndarray]]) -> None:
-        self.connection.executemany(
-            "INSERT OR REPLACE INTO vectors VALUES (?,?,?,?)",
-            (
-                (
-                    self.namespace,
-                    sha256_text(text),
-                    self.dimension,
-                    np.asarray(vector, dtype="<f4").tobytes(),
-                )
-                for text, vector in items
-            ),
-        )
-
-    def commit(self) -> None:
-        self.connection.commit()
-
-    def close(self) -> None:
-        self.connection.close()
 
 
 def _close_matrix(matrix) -> None:
@@ -150,46 +79,19 @@ def _validate_lengths(
     return lengths
 
 
-def _build_locked(
-    input_path: Path,
-    root: Path,
+def _encode_windows(
+    chunks: Path,
+    matrix: np.memmap,
+    lengths: dict[str, int],
     config: EmbeddingConfig,
-    *,
     backend: EmbeddingBackend | None,
-    counter: TokenCounter | None,
-    identity: dict | None,
+    resolved: Path | None,
+    cache: VectorCache | None,
+    started: float,
 ) -> dict:
-    started = perf_counter()
-    staging = Path(tempfile.mkdtemp(prefix=".building-", dir=root))
-    matrix = cache = owned_backend = None
-    resolved = None
-    try:
-        chunks = staging / "chunks.jsonl"
-        count = _snapshot_input(input_path, chunks)
-        logger.info(
-            "开始向量化 | %s chunks | batch=%s | device=%s",
-            count,
-            config.batch_size,
-            config.device,
-        )
-        if identity is None or counter is None:
-            resolved = resolve_model(config)
-        if counter is None:
-            counter = TokenCounter.load(str(resolved), require_exact=True)
-        if backend is None and counter.tokenizer is None:
-            raise ValueError("真实向量化必须使用模型 tokenizer 精确计数")
-        lengths = _validate_lengths(chunks, counter, config)
-        if identity is None:
-            identity = model_identity(resolved, config)
-        namespace = sha256_json(identity)
-        if config.cache_enabled:
-            cache = VectorCache(root / "cache.sqlite3", namespace, config.dimension)
-        matrix = np.lib.format.open_memmap(
-            staging / "vectors.npy",
-            mode="w+",
-            dtype=np.float32,
-            shape=(count, config.dimension),
-        )
+    """Batch similar lengths and release only an encoder created here."""
+    count = len(matrix)
+    with ExitStack() as stack:
         processed = hits = computed = 0
         inference_seconds = 0.0
         for batch in batched(read_chunks(chunks), config.work_window):
@@ -205,7 +107,8 @@ def _build_locked(
                 if backend is None:
                     if resolved is None:
                         resolved = resolve_model(config)
-                    owned_backend = backend = BGEBackend(resolved, config)
+                    backend = BGEBackend(resolved, config)
+                    stack.callback(backend.close)
                 # Group similar lengths to reduce padding, but commit every
                 # inference batch so interruption never loses a whole window.
                 for pending in batched(missing, config.batch_size):
@@ -238,8 +141,83 @@ def _build_locked(
                 computed,
                 processed / max(elapsed, 0.001),
             )
-        _close_matrix(matrix)
-        matrix = None
+
+    return {
+        "cache_hits": hits,
+        "new_vectors": computed,
+        "inference_seconds": round(inference_seconds, 3),
+    }
+
+
+def _publish(root: Path, staging: Path, manifest: dict) -> dict:
+    """Move the immutable directory into place before switching the current pointer."""
+    atomic_json(staging / "manifest.json", manifest)
+    runs = root / "runs"
+    runs.mkdir(exist_ok=True)
+    final = runs / f"run_{uuid.uuid4().hex[:16]}"
+    staging.replace(final)
+    atomic_json(
+        root / "current.json",
+        {
+            "run": final.relative_to(root).as_posix(),
+            "manifest": "manifest.json",
+            "rows": manifest["rows"],
+            "dimension": manifest["dimension"],
+        },
+    )
+    return {**manifest, "output_run": str(final)}
+
+
+def _build_locked(
+    input_path: Path,
+    root: Path,
+    config: EmbeddingConfig,
+    *,
+    backend: EmbeddingBackend | None,
+    counter: TokenCounter | None,
+    identity: dict | None,
+) -> dict:
+    started = perf_counter()
+    resolved = None
+    with (
+        tempfile.TemporaryDirectory(prefix=".building-", dir=root) as temp,
+        ExitStack() as stack,
+    ):
+        staging = Path(temp)
+        chunks = staging / "chunks.jsonl"
+        count = _snapshot_input(input_path, chunks)
+        logger.info(
+            "开始向量化 | %s chunks | batch=%s | device=%s",
+            count,
+            config.batch_size,
+            config.device,
+        )
+        if identity is None or counter is None:
+            resolved = resolve_model(config)
+        if counter is None:
+            counter = TokenCounter.load(str(resolved), require_exact=True)
+        if backend is None and counter.tokenizer is None:
+            raise ValueError("真实向量化必须使用模型 tokenizer 精确计数")
+        lengths = _validate_lengths(chunks, counter, config)
+        if identity is None:
+            identity = model_identity(resolved, config)
+        namespace = sha256_json(identity)
+        cache = None
+        if config.cache_enabled:
+            cache = VectorCache(root / "cache.sqlite3", namespace, config.dimension)
+            stack.callback(cache.close)
+        matrix = np.lib.format.open_memmap(
+            staging / "vectors.npy",
+            mode="w+",
+            dtype=np.float32,
+            shape=(count, config.dimension),
+        )
+        try:
+            stats = _encode_windows(
+                chunks, matrix, lengths, config, backend, resolved, cache, started
+            )
+        finally:
+            _close_matrix(matrix)
         manifest = {
             "embedding_version": EMBEDDING_VERSION,
             "created_at": datetime.now(UTC).isoformat(),
@@ -256,39 +234,13 @@ def _build_locked(
             "dtype": "float32",
             "normalized": True,
             "metric": "inner_product",
-            "cache_hits": hits,
-            "new_vectors": computed,
-            "inference_seconds": round(inference_seconds, 3),
+            **stats,
             "elapsed_seconds": round(perf_counter() - started, 3),
             "input_jsonl": str(input_path),
             "chunks_sha256": sha256_file(chunks),
             "vectors_sha256": sha256_file(staging / "vectors.npy"),
         }
-        atomic_json(staging / "manifest.json", manifest)
-        runs = root / "runs"
-        runs.mkdir(exist_ok=True)
-        final = runs / f"run_{uuid.uuid4().hex[:16]}"
-        staging.replace(final)
-        atomic_json(
-            root / "current.json",
-            {
-                "run": final.relative_to(root).as_posix(),
-                "manifest": "manifest.json",
-                "rows": count,
-                "dimension": config.dimension,
-            },
-        )
-        return {**manifest, "output_run": str(final)}
-    finally:
-        try:
-            _close_matrix(matrix)
-        finally:
-            if cache is not None:
-                cache.close()
-            if owned_backend is not None:
-                owned_backend.close()
-            if staging.exists():
-                shutil.rmtree(staging)
+        return _publish(root, staging, manifest)
 
 
 def build_embeddings(
