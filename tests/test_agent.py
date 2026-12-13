@@ -111,9 +111,7 @@ def test_compaction_does_not_reset_planning_limit(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def offline_catalog(monkeypatch):
-    monkeypatch.setattr(
-        "backend.app.agent.loop.list_local_knowledge_documents", lambda: []
-    )
+    monkeypatch.setattr("backend.app.agent.loop.list_local_knowledge_documents", list)
 
 
 def test_loop_insufficient_evidence_returns_honest_refusal_without_reply():

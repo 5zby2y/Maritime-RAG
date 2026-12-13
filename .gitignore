@@ -1,11 +1,12 @@
 .env
 .env.*
-deploy/*.env
 .venv/
 .idea/
 __pycache__/
 *.py[cod]
 .ruff_cache/
+.pytest_cache/
+.pytest-tmp/
 *.log
 *.local
 *.tsbuildinfo

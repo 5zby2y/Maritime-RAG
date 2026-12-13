@@ -15,7 +15,9 @@ from backend.app.tools.shell_tool import ShellArgs, _sanitized_env
 
 def test_ais_db_serialize_date_and_datetime():
     assert ais_db._serialize(date(2025, 7, 1)) == "2025-07-01"
-    assert ais_db._serialize(datetime(2025, 7, 1, 12, 30, 0)) == "2025-07-01 12:30:00"
+    # Match a PostgreSQL timestamp without time zone.
+    value = datetime.fromisoformat("2025-07-01 12:30:00")
+    assert ais_db._serialize(value) == "2025-07-01 12:30:00"
 
 
 def test_ais_db_forbidden_sql_and_trailing_comment():

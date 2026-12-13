@@ -1,0 +1,4 @@
+-r deploy/requirements.txt
+filelock==3.19.1
+pytest==9.0.2
+ruff==0.16.10
