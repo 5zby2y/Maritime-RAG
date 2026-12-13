@@ -8,6 +8,11 @@ from ..infra.conversation_repo import ConversationRepository
 from .job_manager import ChatWorker
 
 
+def answer_options(value: dict | None = None) -> dict:
+    """Keep the dictionary API for scripts, with the same validation as chat jobs."""
+    return AnswerOptions.from_input(value).model_dump()
+
+
 class ChatService:
     def __init__(
         self, config=CONFIG_DIR / "mcp.json", *, repository=None, answers=None

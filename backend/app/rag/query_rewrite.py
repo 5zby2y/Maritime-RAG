@@ -222,7 +222,9 @@ def _candidate_document_names(document: dict) -> list[str]:
         # Extract explicit Chinese book title 《...》 (e.g. "《智能航运2030行动计划》").
         derived.extend(_BOOK_TITLE_RE.findall(raw))
         # Strip trailing/bracketed edition/language markers like "（2026年）", "【英】".
-        stripped = _BRACKETED_TAG_RE.sub("", re.sub(r"\.pdf$", "", raw, flags=re.IGNORECASE))
+        stripped = _BRACKETED_TAG_RE.sub(
+            "", re.sub(r"\.pdf$", "", raw, flags=re.IGNORECASE)
+        )
         if stripped.strip():
             derived.append(stripped)
     seen: set[str] = set()
@@ -282,7 +284,9 @@ def build_lexical_terms(
         if not tsq or tsq in seen_tsq:
             return
         seen_tsq.add(tsq)
-        terms.append(LexicalTerm(tsquery=tsq, weight=weight, kind=kind, display=display))
+        terms.append(
+            LexicalTerm(tsquery=tsq, weight=weight, kind=kind, display=display)
+        )
 
     # 1. Exact legal clauses & document reference numbers (highest precision).
     for pattern, kind, weight in (
@@ -332,7 +336,9 @@ def build_lexical_terms(
             add_term(_quote_ts_lexeme(raw), 0.6, "broad", raw)
             continue
         # Acronyms / structured codes (MARPOL, SOLAS, ISM, MGN610, 6.1.2) get stronger weight.
-        is_code = bool(re.search(r"[./:-]|\d", raw)) or (raw.isupper() and len(raw) >= 2)
+        is_code = bool(re.search(r"[./:-]|\d", raw)) or (
+            raw.isupper() and len(raw) >= 2
+        )
         if "/" in raw or "-" in raw:
             toks = _tokenize_mixed_phrase(raw)
             add_term(_phrase_tsquery(toks), 1.8 if is_code else 1.2, "identifier", raw)
@@ -391,6 +397,14 @@ def build_lexical_terms(
 def format_lexical_terms(terms: list[LexicalTerm]) -> str:
     """Summarize the very same terms supplied to PostgreSQL."""
     return " | ".join(f"{t.display}({t.kind}:{t.weight:g})" for t in terms[:12])
+
+
+def prepare_lexical_query(
+    query: str, *, scoped: bool = False, bilingual: bool = True
+) -> str:
+    """Build a standalone summary for callers outside the retrieval pipeline."""
+    terms = build_lexical_terms(query, scoped=scoped, bilingual=bilingual)
+    return format_lexical_terms(terms)
 
 
 def is_comparison_question(question: str) -> bool:

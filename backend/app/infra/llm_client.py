@@ -14,7 +14,15 @@ from pathlib import Path
 import requests
 
 from ..core.config import ENV_FILE, read_env
-from ..core.options import AnswerOptions
+from ..core.options import CHAT_MODELS, AnswerOptions
+
+__all__ = [
+    "CHAT_MODELS",
+    "DeepSeekClient",
+    "DeepSeekConfig",
+    "ModelProvider",
+    "local_settings",
+]
 
 logger = logging.getLogger(__name__)
 
@@ -34,7 +42,10 @@ def local_settings(env_file: Path) -> dict:
         import winreg
 
         reg_paths = (
-            (winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+            (
+                winreg.HKEY_LOCAL_MACHINE,
+                r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+            ),
             (winreg.HKEY_CURRENT_USER, "Environment"),
         )
         for hive, path in reg_paths:
@@ -71,14 +82,20 @@ class DeepSeekConfig:
     @classmethod
     def load(cls, env_file: Path = ENV_FILE, model: str | None = None):
         settings = local_settings(env_file)
-        key = (settings.get("DEEPSEEK_API_KEY") or settings.get("DEEPSEEK_APIKEY") or "").strip()
+        key = (
+            settings.get("DEEPSEEK_API_KEY") or settings.get("DEEPSEEK_APIKEY") or ""
+        ).strip()
         if not key:
-            raise RuntimeError("缺少 DEEPSEEK_API_KEY，请配置本地环境变量或项目 .env；不要将密钥写入源码")
+            raise RuntimeError(
+                "缺少 DEEPSEEK_API_KEY，请配置本地环境变量或项目 .env；不要将密钥写入源码"
+            )
         return cls(
             key,
             model or settings.get("DEEPSEEK_MODEL") or "deepseek-v4-pro",
             max_tokens=_parse_token_limit(
-                settings.get("DEEPSEEK_MAX_TOKENS"), DEFAULT_MAX_TOKENS, "DEEPSEEK_MAX_TOKENS"
+                settings.get("DEEPSEEK_MAX_TOKENS"),
+                DEFAULT_MAX_TOKENS,
+                "DEEPSEEK_MAX_TOKENS",
             ),
             thinking_max_tokens=_parse_token_limit(
                 settings.get("DEEPSEEK_THINKING_MAX_TOKENS"),
@@ -106,11 +123,19 @@ def _parse_tool_call(idx: int, item: dict) -> dict:
         try:
             args = json.loads(raw)
         except ValueError:
-            return {**entry, "arguments": None, "invalid_error": "工具参数不是合法的 JSON 对象，请检查参数格式后重试"}
+            return {
+                **entry,
+                "arguments": None,
+                "invalid_error": "工具参数不是合法的 JSON 对象，请检查参数格式后重试",
+            }
     else:
         args = raw
     if not isinstance(args, dict):
-        return {**entry, "arguments": args, "invalid_error": "工具参数必须是 JSON 对象（字典），请修正参数后重试"}
+        return {
+            **entry,
+            "arguments": args,
+            "invalid_error": "工具参数必须是 JSON 对象（字典），请修正参数后重试",
+        }
     return {**entry, "arguments": args}
 
 
@@ -124,7 +149,9 @@ class DeepSeekClient:
             "model": self.config.model,
             "messages": messages,
             "stream": False,
-            "max_tokens": self.config.thinking_max_tokens if thinking else self.config.max_tokens,
+            "max_tokens": self.config.thinking_max_tokens
+            if thinking
+            else self.config.max_tokens,
             "thinking": {"type": "enabled" if thinking else "disabled"},
             "temperature": 0.1,
             **extra,
@@ -147,12 +174,24 @@ class DeepSeekClient:
             else:
                 if response.status_code == 200:
                     return response
-                if response.status_code not in RETRY_STATUS or attempt == RETRY_ATTEMPTS:
-                    raise RuntimeError(f"DeepSeek HTTP {response.status_code}；请检查密钥、余额和模型权限")
-                reason, instructed = f"HTTP {response.status_code}", _retry_after(response)
+                if (
+                    response.status_code not in RETRY_STATUS
+                    or attempt == RETRY_ATTEMPTS
+                ):
+                    raise RuntimeError(
+                        f"DeepSeek HTTP {response.status_code}；请检查密钥、余额和模型权限"
+                    )
+                reason, instructed = (
+                    f"HTTP {response.status_code}",
+                    _retry_after(response),
+                )
 
-            wait = delay * random.uniform(0.5, 1.0) if instructed is None else instructed
-            logger.warning("DeepSeek %s，%.1f 秒后重试（第 %d 次）", reason, wait, attempt + 1)
+            wait = (
+                delay * random.uniform(0.5, 1.0) if instructed is None else instructed
+            )
+            logger.warning(
+                "DeepSeek %s，%.1f 秒后重试（第 %d 次）", reason, wait, attempt + 1
+            )
             time.sleep(wait)
             delay = min(max(delay, wait) * 2, RETRY_MAX_DELAY)
         raise RuntimeError("DeepSeek 请求失败或超时；请检查网络")
@@ -204,7 +243,9 @@ class DeepSeekClient:
             choice = raw["choices"][0]
             message = choice["message"]
             raw_calls = message.get("tool_calls") or []
-            parsed_calls = [_parse_tool_call(idx, item) for idx, item in enumerate(raw_calls)]
+            parsed_calls = [
+                _parse_tool_call(idx, item) for idx, item in enumerate(raw_calls)
+            ]
         except (ValueError, KeyError, IndexError, TypeError):
             raise RuntimeError("DeepSeek 工具调用返回格式无效") from None
         return {
@@ -235,7 +276,8 @@ class ModelProvider:
                 return False
         return True
 
-    def select(self, options: AnswerOptions):
+    def select(self, options: AnswerOptions | dict):
+        options = AnswerOptions.from_input(options)
         if not self.prepare():
             raise RuntimeError(str(self.model_config_error)) from None
         base = self.model_config

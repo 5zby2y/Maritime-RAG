@@ -16,7 +16,7 @@ from ..core.config import PROJECT_ROOT
 from ..infra.embedding_client import MODEL_NAME
 from ..infra.storage import portable_path, sha256_json, sha256_text
 from ..infra.token_counter import TokenCounter
-from .chunking.tables import split_table
+from .chunking.tables import split_table, split_table_row
 from .chunking.units import (
     ChunkerConfig,
     Unit,
@@ -27,6 +27,18 @@ from .chunking.units import (
     merge_units,
     unique_items,
 )
+
+__all__ = [
+    "CHUNKER_VERSION",
+    "ChunkerConfig",
+    "TokenCounter",
+    "Unit",
+    "chunk_directory",
+    "chunk_document",
+    "document_units",
+    "main",
+    "split_table_row",
+]
 
 logger = logging.getLogger(__name__)
 

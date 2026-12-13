@@ -28,8 +28,25 @@ from .parsing.images import export_document_assets
 from .parsing.layout import order_page_lines
 from .parsing.lines import DocProfile
 from .parsing.patterns import JUNK_METADATA_TITLE_RE
-from .parsing.quality import decide_page_route, evaluate_quality
+from .parsing.quality import (
+    decide_page_route,
+    evaluate_page_complexity,
+    evaluate_quality,
+)
 from .parsing.reflow import mark_cross_page_continuations, reflow_page_blocks
+
+__all__ = [
+    "PARSER_VERSION",
+    "ParsedDocument",
+    "ParsedPage",
+    "ParserConfig",
+    "collect_pdfs",
+    "evaluate_page_complexity",
+    "main",
+    "parse_pdf",
+    "process_pdf",
+    "process_pdf_batch",
+]
 
 PARSER_VERSION = "11.0.0-native"
 

@@ -15,10 +15,26 @@ from typing import Any, Protocol
 import numpy as np
 
 from ..core.config import PROJECT_ROOT, read_settings
-from .embedding_store import published_run
+from .embedding_store import published_run, read_chunks
 from .model_cache import CACHE_HUB, local_model_path, missing_model_files
 from .storage import sha256_file
 from .token_counter import TokenCounter
+
+__all__ = [
+    "EMBEDDING_VERSION",
+    "MODEL_NAME",
+    "BGEBackend",
+    "EmbeddingBackend",
+    "EmbeddingConfig",
+    "QueryEncoder",
+    "RemoteEmbeddingBackend",
+    "config_from_manifest",
+    "model_identity",
+    "normalize_vectors",
+    "read_chunks",
+    "resolve_model",
+    "runtime_environment",
+]
 
 EMBEDDING_VERSION = "2.1.0"
 

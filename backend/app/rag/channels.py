@@ -2,6 +2,16 @@
 
 from __future__ import annotations
 
+from .fusion import DEFAULT_RRF_K, rrf_fuse
+
+__all__ = [
+    "DEFAULT_RRF_K",
+    "fetch_neighbor_chunks",
+    "keyword_search",
+    "rrf_fuse",
+    "vector_search",
+]
+
 _RESULT_COLUMNS = """c.chunk_id, v.version_id AS document_id, v.version_id,
     d.document_id::text AS logical_document_id, d.canonical_title,
     v.version_label, v.publication_status, c.chunk_index, c.content_type,

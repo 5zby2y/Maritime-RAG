@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ...infra.embedding_client import MODEL_NAME
+from ...infra.storage import sha256_json
 from ..cleaner import is_han
 from .sections import SectionState
 
@@ -273,8 +274,9 @@ def _structured_page(
 
 
 def document_units(
-    data: dict[str, Any], config: ChunkerConfig, doc_id: str
+    data: dict[str, Any], config: ChunkerConfig, doc_id: str | None = None
 ) -> tuple[list[Unit], list[dict]]:
+    doc_id = doc_id or data.get("sha256") or sha256_json(data)
     units = []
     skipped = []
     sections = SectionState(config.include_references)
