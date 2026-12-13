@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -15,10 +16,9 @@ from .ruled_tables import (
     ruled_regions,
     text_lines,
 )
+from .table_rows import numeric_density, rows_to_markdown_table
 
 logger = logging.getLogger("maritime_rag.native_tables")
-
-_MULTI_SPACE_RE = re.compile(r"[ \t\u00A0\u3000]+")
 
 
 @dataclass
@@ -30,184 +30,6 @@ class NativeTable:
     headers: list[str]
     rows: list[list[str]]
     markdown: str
-
-
-def _normalize_table_cell(value: Any) -> str:
-    """Normalize a table cell without destroying its semantic content."""
-
-    if value is None:
-        return ""
-
-    text = str(value).replace("\r\n", "\n").replace("\r", "\n")
-    # A cell may contain wrapped PDF text. Keep it on one Markdown row while
-    # preserving a visible line break marker for genuinely multi-line cells.
-    lines = [_MULTI_SPACE_RE.sub(" ", line).strip() for line in text.splitlines()]
-    lines = [line for line in lines if line]
-
-    # Some PDFs store snake_case header underscores as separate glyphs on a
-    # following baseline. PyMuPDF can then return e.g.
-    # ``Total Behavior Points\n_ _``. Reconstruct the intended identifier when
-    # the number of detached underscores exactly matches the word gaps.
-    if len(lines) >= 2:
-        first_words = lines[0].split()
-        tail = " ".join(lines[1:])
-        detached_underscores = re.findall(r"_", tail)
-        tail_without_underscores = re.sub(r"[_\s]+", "", tail)
-        if (
-            len(first_words) >= 2
-            and not tail_without_underscores
-            and len(detached_underscores) == len(first_words) - 1
-        ):
-            return "_".join(first_words)
-
-    return "<br>".join(lines).strip()
-
-
-def _escape_markdown_table_cell(text: str) -> str:
-    return str(text or "").replace("\\", "\\\\").replace("|", "\\|").strip()
-
-
-def _looks_like_table_caption_row(row: list[str]) -> bool:
-    nonempty = [str(cell or "").strip() for cell in row if str(cell or "").strip()]
-    if not nonempty:
-        return False
-    joined = " ".join(nonempty).strip()
-    return bool(re.match(r"^(?:table|tab\.?|表)\s*\d+\b", joined, re.IGNORECASE))
-
-
-def _is_detached_underscore_row(row: list[str]) -> bool:
-    cells = [str(cell or "").strip() for cell in row]
-    nonempty = [cell for cell in cells if cell]
-    if not nonempty:
-        return False
-    return all(re.fullmatch(r"[_\s]+", cell) for cell in nonempty)
-
-
-def _merge_detached_header_underscores(
-    header: list[str],
-    underscore_row: list[str],
-) -> list[str]:
-    merged: list[str] = []
-    width = max(len(header), len(underscore_row))
-    for index in range(width):
-        cell = header[index] if index < len(header) else ""
-        marks = underscore_row[index] if index < len(underscore_row) else ""
-        cell = str(cell or "").strip()
-        marks = str(marks or "").strip()
-        words = cell.split()
-        underscore_count = marks.count("_")
-        if len(words) >= 2 and underscore_count >= len(words) - 1:
-            cell = "_".join(words)
-        merged.append(cell)
-    return merged
-
-
-def _rows_to_markdown_table(
-    rows: list[list[str]],
-    *,
-    external_headers: list[str] | None = None,
-) -> tuple[list[str], list[list[str]], str] | None:
-    """Convert PyMuPDF table rows into a stable Markdown table.
-
-    This normalizes common scientific-paper layouts, including borderless /
-    three-line tables where PyMuPDF's text strategy may emit blank separator
-    rows, the table caption as the first row, or detached underscore glyphs.
-    """
-
-    cleaned_rows = [
-        [_normalize_table_cell(cell) for cell in row] for row in rows if row is not None
-    ]
-
-    # Text-based table detection often creates blank separator rows.
-    cleaned_rows = [
-        row for row in cleaned_rows if any(str(cell or "").strip() for cell in row)
-    ]
-    if not cleaned_rows:
-        return None
-
-    width = max((len(row) for row in cleaned_rows), default=0)
-    if width < 2:
-        return None
-
-    cleaned_rows = [row + [""] * (width - len(row)) for row in cleaned_rows]
-
-    # Borderless detection can absorb "Table 6. ..." into the table bbox.
-    # Keep the caption outside of the table structure.
-    while len(cleaned_rows) >= 2 and _looks_like_table_caption_row(cleaned_rows[0]):
-        cleaned_rows.pop(0)
-
-    if not cleaned_rows:
-        return None
-
-    # Scientific PDFs sometimes store snake_case underscores on a separate
-    # baseline. In text/text detection that becomes an entire underscore row.
-    if len(cleaned_rows) >= 2 and _is_detached_underscore_row(cleaned_rows[1]):
-        cleaned_rows[0] = _merge_detached_header_underscores(
-            cleaned_rows[0],
-            cleaned_rows[1],
-        )
-        cleaned_rows.pop(1)
-
-    ext = [_normalize_table_cell(value) for value in (external_headers or [])]
-    ext = ext + [""] * max(0, width - len(ext))
-    ext = ext[:width]
-
-    if ext and any(ext):
-        headers = ext
-        data_rows = cleaned_rows
-        # Avoid duplicating a header row that also appears in extract().
-        if data_rows and [str(x).strip() for x in data_rows[0]] == [
-            str(x).strip() for x in headers
-        ]:
-            data_rows = data_rows[1:]
-    else:
-        if len(cleaned_rows) < 2:
-            return None
-        headers = cleaned_rows[0]
-        data_rows = cleaned_rows[1:]
-
-    if not data_rows:
-        return None
-
-    nonempty = sum(
-        bool(str(cell or "").strip()) for row in [headers, *data_rows] for cell in row
-    )
-    total_cells = max(width * (1 + len(data_rows)), 1)
-    density = nonempty / total_cells
-    if nonempty < max(4, width + 1) or density < 0.45:
-        return None
-
-    headers = [
-        value if value else f"Column_{index + 1}" for index, value in enumerate(headers)
-    ]
-
-    markdown_lines = [
-        "| " + " | ".join(_escape_markdown_table_cell(cell) for cell in headers) + " |",
-        "| " + " | ".join("---" for _ in range(width)) + " |",
-    ]
-
-    for row in data_rows:
-        markdown_lines.append(
-            "| " + " | ".join(_escape_markdown_table_cell(cell) for cell in row) + " |"
-        )
-
-    return headers, data_rows, "\n".join(markdown_lines)
-
-
-def _table_numeric_density(rows: list[list[str]]) -> float:
-    values = [
-        str(cell or "").strip()
-        for row in rows
-        for cell in row
-        if str(cell or "").strip()
-    ]
-    if not values:
-        return 0.0
-    numeric = sum(
-        bool(re.fullmatch(r"[+-]?(?:\d[\d,]*(?:\.\d+)?|\.\d+)%?", value))
-        for value in values
-    )
-    return numeric / len(values)
 
 
 def _bbox_overlaps(a: tuple[float, ...], b: tuple[float, ...]) -> tuple[float, float]:
@@ -259,10 +81,12 @@ def _table_caption_rects(page: pymupdf.Page) -> list[pymupdf.Rect]:
     return rects
 
 
-def _caption_table_clips(page: pymupdf.Page) -> list[pymupdf.Rect]:
+def _caption_table_clips(
+    page: pymupdf.Page, caption_rects: list[pymupdf.Rect]
+) -> list[pymupdf.Rect]:
     """Search below captions, stopping at table rules or following prose."""
 
-    captions = sorted(_table_caption_rects(page), key=lambda r: (r.y0, r.x0))
+    captions = sorted(caption_rects, key=lambda r: (r.y0, r.x0))
     if not captions:
         return []
 
@@ -359,231 +183,176 @@ def _has_interior_table_rules(page: pymupdf.Page) -> bool:
     return len(distinct_h) >= 3 or (len(distinct_h) >= 2 and len(distinct_v) >= 2)
 
 
-def extract_native_tables(
-    page: pymupdf.Page,
-) -> tuple[list[NativeTable], int]:
-    """Extract ruled and borderless tables from a digital PDF page.
+_CAPTION_STRATEGIES = (
+    (
+        "text_text_caption",
+        {
+            "vertical_strategy": "text",
+            "horizontal_strategy": "text",
+            "min_words_vertical": 3,
+            "min_words_horizontal": 1,
+            "text_x_tolerance": 3,
+            "text_y_tolerance": 3,
+        },
+    ),
+    (
+        "lines_text_caption",
+        {
+            "vertical_strategy": "lines",
+            "horizontal_strategy": "text",
+            "min_words_horizontal": 1,
+        },
+    ),
+    (
+        "text_lines_caption",
+        {
+            "vertical_strategy": "text",
+            "horizontal_strategy": "lines",
+            "min_words_vertical": 3,
+        },
+    ),
+)
 
-    Safety rule:
-    - line-based strategies may scan the whole page (only when interior ruling
-      lines exist);
-    - text-based strategies are *never* run globally. They are only run below
-      an explicit table caption. This prevents normal title/author/abstract text
-      from being misclassified as one giant table.
-    """
+_RULED_SCORE = 1000.0
+Candidate = tuple[float, NativeTable]
 
-    has_rules = _has_interior_table_rules(page)
-    caption_rects = _table_caption_rects(page)
-    if not has_rules and not caption_rects:
-        return [], 0
 
-    # Safe global strategies: these depend on actual vector ruling lines.
-    global_strategies: list[tuple[str, dict[str, Any]]] = (
-        [
-            ("lines", {}),
-            (
-                "lines_strict",
-                {
-                    "vertical_strategy": "lines_strict",
-                    "horizontal_strategy": "lines_strict",
-                },
-            ),
-        ]
-        if has_rules
-        else []
+def _strategies(
+    page: pymupdf.Page, has_rules: bool, captions: list[pymupdf.Rect]
+) -> Iterator[tuple[str, dict[str, Any]]]:
+    """Only line-based detection can run outside a caption's bounding box."""
+    if has_rules:
+        yield "lines", {}
+        yield (
+            "lines_strict",
+            {
+                "vertical_strategy": "lines_strict",
+                "horizontal_strategy": "lines_strict",
+            },
+        )
+    for index, clip in enumerate(_caption_table_clips(page, captions), start=1):
+        for name, options in _CAPTION_STRATEGIES:
+            yield f"{name}_{index}", {**options, "clip": clip}
+
+
+def _ruled_candidates(page, captions) -> list[Candidate]:
+    if not captions:
+        return []
+    candidates = []
+    for region in ruled_regions(page, captions):
+        rows = extract_ruled_rows(page, region) or extract_grouped_rows(page, region)
+        built = rows_to_markdown_table(rows) if rows else None
+        if built:
+            table = NativeTable(0, tuple(round(v, 2) for v in region.rect), *built)
+            candidates.append((_RULED_SCORE, table))
+    return candidates
+
+
+def _looks_like_prose(
+    width: int,
+    counts: list[int],
+    numeric: float,
+    rect: pymupdf.Rect,
+    page_rect: pymupdf.Rect,
+) -> bool:
+    """Text-derived grids need a header, two rows and a plausible page footprint."""
+    if len(counts) < 3 or width < 2:
+        return True
+    strong_rows = sum(count >= max(2, width - 1) for count in counts)
+    if strong_rows < max(2, int(len(counts) * 0.60)):
+        return True
+    if width >= 5 and numeric < 0.08:
+        return True
+    area = max(float(page_rect.width * page_rect.height), 1.0)
+    return float(rect.width * rect.height) / area > 0.58
+
+
+def _candidate(
+    table, page_rect, strategy: str, candidates: list[Candidate]
+) -> Candidate | None:
+    header = getattr(table, "header", None)
+    external = (
+        list(getattr(header, "names", []) or [])
+        if getattr(header, "external", False)
+        else None
     )
+    built = rows_to_markdown_table(table.extract() or [], external_headers=external)
+    if not built or getattr(table, "bbox", None) is None:
+        return None
+    rect = pymupdf.Rect(table.bbox) & page_rect
+    if rect.is_empty or rect.is_infinite:
+        return None
+    if any(
+        score >= _RULED_SCORE and _bbox_overlaps(tuple(rect), native.bbox)[1] >= 0.5
+        for score, native in candidates
+    ):
+        return None
 
-    # Borderless / three-line table strategies. These are deliberately scoped
-    # to regions beneath a Table N / 表 N caption.
-    caption_strategies: list[tuple[str, dict[str, Any]]] = [
-        (
-            "text_text_caption",
-            {
-                "vertical_strategy": "text",
-                "horizontal_strategy": "text",
-                "min_words_vertical": 3,
-                "min_words_horizontal": 1,
-                "text_x_tolerance": 3,
-                "text_y_tolerance": 3,
-            },
-        ),
-        (
-            "lines_text_caption",
-            {
-                "vertical_strategy": "lines",
-                "horizontal_strategy": "text",
-                "min_words_horizontal": 1,
-            },
-        ),
-        (
-            "text_lines_caption",
-            {
-                "vertical_strategy": "text",
-                "horizontal_strategy": "lines",
-                "min_words_vertical": 3,
-            },
-        ),
+    headers, data_rows, markdown = built
+    width = len(headers)
+    numeric = numeric_density(data_rows)
+    counts = [
+        sum(bool(str(cell or "").strip()) for cell in row)
+        for row in [headers, *data_rows]
     ]
+    ruled = strategy in {"lines", "lines_strict"}
+    if not ruled and _looks_like_prose(width, counts, numeric, rect, page_rect):
+        return None
+    density = sum(counts) / max(width * len(counts), 1)
+    score = (
+        width * 2.0
+        + min(len(data_rows), 20)
+        + density * 5.0
+        + numeric * 2.0
+        + (1.5 if ruled else 0.0)
+    )
+    bounds = tuple(round(float(v), 2) for v in rect)
+    return score, NativeTable(0, bounds, headers, data_rows, markdown)
 
-    candidates: list[tuple[float, NativeTable]] = []
-    if caption_rects:
-        for region in ruled_regions(page, caption_rects):
-            rows = extract_ruled_rows(page, region) or extract_grouped_rows(
-                page, region
-            )
-            built = _rows_to_markdown_table(rows) if rows else None
-            if built:
-                headers, data_rows, markdown = built
-                candidates.append(
-                    (
-                        1000.0,
-                        NativeTable(
-                            table_index=0,
-                            bbox=tuple(round(v, 2) for v in region.rect),
-                            headers=headers,
-                            rows=data_rows,
-                            markdown=markdown,
-                        ),
-                    )
-                )
+
+def _select_tables(candidates: list[Candidate]) -> list[NativeTable]:
+    """Keep the best detection per area, then number in page order."""
+    selected: list[NativeTable] = []
+    for _, candidate in sorted(candidates, key=lambda item: item[0], reverse=True):
+        if not any(_same_table(candidate, other) for other in selected):
+            selected.append(candidate)
+    selected.sort(key=lambda table: (table.bbox[1], table.bbox[0]))
+    for index, table in enumerate(selected, start=1):
+        table.table_index = index
+    return selected
+
+
+def extract_native_tables(page: pymupdf.Page) -> tuple[list[NativeTable], int]:
+    """Return selected tables and a raw detection count for the page quality check."""
+    has_rules = _has_interior_table_rules(page)
+    captions = _table_caption_rects(page)
+    candidates = _ruled_candidates(page, captions)
     max_raw_detected = 0
-
-    runs: list[tuple[str, dict[str, Any]]] = list(global_strategies)
-    if caption_rects:
-        for clip_index, clip in enumerate(_caption_table_clips(page), start=1):
-            for strategy_name, base_kwargs in caption_strategies:
-                kwargs = dict(base_kwargs)
-                kwargs["clip"] = clip
-                runs.append((f"{strategy_name}_{clip_index}", kwargs))
-
-    for strategy_name, kwargs in runs:
+    for strategy, options in _strategies(page, has_rules, captions):
         try:
-            finder = page.find_tables(**kwargs)
+            finder = page.find_tables(**options)
             detected = list(getattr(finder, "tables", []) or [])
         except Exception:
             logger.debug(
                 "PyMuPDF 表格策略失败 | page=%s | strategy=%s",
                 page.number + 1,
-                strategy_name,
+                strategy,
                 exc_info=True,
             )
             continue
-
         max_raw_detected = max(max_raw_detected, len(detected))
-
         for table in detected:
             try:
-                raw_rows = table.extract() or []
-                header = getattr(table, "header", None)
-                header_names = list(getattr(header, "names", []) or [])
-                header_external = bool(getattr(header, "external", False))
-
-                built = _rows_to_markdown_table(
-                    raw_rows,
-                    external_headers=(header_names if header_external else None),
-                )
-                if built is None:
-                    continue
-
-                headers, data_rows, markdown = built
-                width = len(headers)
-                row_count = len(data_rows)
-
-                bbox_raw = getattr(table, "bbox", None)
-                if bbox_raw is None:
-                    continue
-
-                rect = pymupdf.Rect(bbox_raw) & page.rect
-                if rect.is_empty or rect.is_infinite:
-                    continue
-                if any(
-                    score >= 1000 and _bbox_overlaps(tuple(rect), native.bbox)[1] >= 0.5
-                    for score, native in candidates
-                ):
-                    continue
-
-                is_text_based = "text_" in strategy_name or "_text_" in strategy_name
-                numeric_density = _table_numeric_density(data_rows)
-
-                # Text-derived candidates need stronger structural evidence.
-                # This rejects paragraph-like grids while keeping typical
-                # scientific borderless tables such as Table 6.
-                if is_text_based:
-                    if row_count < 2 or width < 2:
-                        continue
-
-                    nonempty_per_row = [
-                        sum(bool(str(cell or "").strip()) for cell in row)
-                        for row in [headers, *data_rows]
-                    ]
-                    strong_rows = sum(
-                        count >= max(2, width - 1) for count in nonempty_per_row
-                    )
-                    if strong_rows < max(2, int(len(nonempty_per_row) * 0.60)):
-                        continue
-
-                    # A very wide, prose-like candidate with almost no numeric
-                    # content is usually article text, not a scientific table.
-                    if width >= 5 and numeric_density < 0.08:
-                        continue
-
-                    # Avoid candidates covering almost the entire page. A true
-                    # full-page table is normally caught by line strategies; a
-                    # text-only candidate this large is much more likely prose.
-                    page_area = max(float(page.rect.width * page.rect.height), 1.0)
-                    area_ratio = float(rect.width * rect.height) / page_area
-                    if area_ratio > 0.58:
-                        continue
-
-                native = NativeTable(
-                    table_index=0,
-                    bbox=(
-                        round(float(rect.x0), 2),
-                        round(float(rect.y0), 2),
-                        round(float(rect.x1), 2),
-                        round(float(rect.y1), 2),
-                    ),
-                    headers=headers,
-                    rows=data_rows,
-                    markdown=markdown,
-                )
-
-                nonempty = sum(
-                    bool(str(cell or "").strip())
-                    for row in [headers, *data_rows]
-                    for cell in row
-                )
-                density = nonempty / max(width * (1 + row_count), 1)
-                score = (
-                    width * 2.0
-                    + min(row_count, 20)
-                    + density * 5.0
-                    + numeric_density * 2.0
-                    + (1.5 if strategy_name in {"lines", "lines_strict"} else 0.0)
-                )
-                candidates.append((score, native))
-
+                candidate = _candidate(table, page.rect, strategy, candidates)
             except Exception:
                 logger.debug(
                     "PyMuPDF 表格候选结构化失败 | page=%s | strategy=%s",
                     page.number + 1,
-                    strategy_name,
+                    strategy,
                     exc_info=True,
                 )
-
-    # Highest-scoring candidate wins when strategies detect the same table.
-    selected: list[tuple[float, NativeTable]] = []
-    for score, candidate in sorted(candidates, key=lambda item: item[0], reverse=True):
-        duplicate = any(_same_table(candidate, existing) for _, existing in selected)
-        if duplicate:
-            continue
-        selected.append((score, candidate))
-
-    selected.sort(key=lambda item: (item[1].bbox[1], item[1].bbox[0]))
-    out: list[NativeTable] = []
-    for index, (_, table) in enumerate(selected, start=1):
-        table.table_index = index
-        out.append(table)
-
-    detected_count = len(out) if out else max_raw_detected
-    return out, detected_count
+                continue
+            if candidate is not None:
+                candidates.append(candidate)
+    selected = _select_tables(candidates)
+    return selected, len(selected) or max_raw_detected

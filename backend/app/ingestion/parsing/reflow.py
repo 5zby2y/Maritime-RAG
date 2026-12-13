@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import statistics
+from dataclasses import replace
 from itertools import pairwise
 
 from ..cleaner import is_han, normalize_text
@@ -94,6 +95,176 @@ def _lines_to_block(
     )
 
 
+def _heading_lines(
+    lines: list[VisualLine], idx: int, body_font: float, max_gap: float
+) -> list[VisualLine]:
+    """Attach wrapped titles and subtitles to a structural label."""
+    cur = lines[idx]
+    group = [cur]
+    nxt = idx + 1
+    while nxt < len(lines):
+        cand = lines[nxt]
+        if (
+            cand.in_table
+            or cand.region_index != cur.region_index
+            or cand.column != cur.column
+        ):
+            break
+        if cand.y0 - group[-1].y1 > max_gap:
+            break
+        if starts_new_structural_heading(cand.text):
+            break
+        if sum(x.char_count for x in group) + cand.char_count > 140:
+            break
+        same_role_merge = (
+            cand.role == cur.role
+            and cand.section_level == cur.section_level
+            and abs(cand.max_font_size - cur.max_font_size) <= 1.5
+        )
+        # Attach an immediately following title-like subtitle to a bare structural label
+        # (e.g. "Regulation 3" + "Exceptions and exemptions", "附录一" + subtitle,
+        # or all-caps continuation "PART II SEAFARERS' HOURS OF WORK" + "AND HOURS OF REST").
+        cur_text_joined = " ".join(x.text for x in group).strip()
+        is_bare_label = cur.role == "heading" and bool(
+            BARE_STRUCTURAL_LABEL_RE.fullmatch(cur_text_joined)
+        )
+        is_allcaps_cont = (
+            cur.role == "heading"
+            and cur_text_joined.isupper()
+            and cand.text.isupper()
+            and len(cand.text) <= 65
+        )
+        is_cn_wrapped_heading = (
+            cur.role == "heading"
+            and cur.section_level in {2, 3}
+            and len(group) == 1
+            and cjk_ratio(cur_text_joined) >= 0.5
+            and len(cand.text) <= 18
+            and not re.search(r"[。！？!?；;，,：:]", cand.text)
+            and cand.x0 > cur.x0 + body_font * 1.5
+        )
+        subtitle_attach = (
+            cand.role == "body"
+            and not cand.is_toc_entry
+            and (is_bare_label or is_allcaps_cont or is_cn_wrapped_heading)
+            and not violates_heading_guardrail(cand.text)
+            and not LIST_ITEM_START_RE.match(cand.text)
+            and len(cand.text) <= 85
+        )
+        if same_role_merge:
+            group.append(cand)
+            nxt += 1
+        elif subtitle_attach:
+            if is_bare_label and len(group) == 1:
+                cand_copy = replace(cand, text=f"- {cand.text}")
+                group.append(cand_copy)
+            else:
+                group.append(cand)
+            nxt += 1
+            # Allow a 2nd wrapped subtitle line only if short & not starting prose.
+            if not is_allcaps_cont:
+                break
+        else:
+            break
+    return group
+
+
+def _caption_lines(
+    lines: list[VisualLine], idx: int, max_gap: float
+) -> list[VisualLine]:
+    cur = lines[idx]
+    group = [cur]
+    nxt = idx + 1
+    while nxt < len(lines):
+        cand = lines[nxt]
+        if (
+            cand.in_table
+            or cand.role != "body"
+            or cand.region_index != cur.region_index
+            or cand.column != cur.column
+        ):
+            break
+        if cand.y0 - group[-1].y1 > max_gap:
+            break
+        if abs(cand.median_font_size - cur.median_font_size) > 1.2:
+            break
+        if LIST_ITEM_START_RE.match(cand.text):
+            break
+        if sum(x.char_count for x in group) + cand.char_count > 420:
+            break
+        group.append(cand)
+        nxt += 1
+    return group
+
+
+def _verbatim_lines(
+    lines: list[VisualLine], idx: int, max_gap: float
+) -> list[VisualLine]:
+    """Keep original breaks within adjacent equations or table-of-contents entries."""
+    cur = lines[idx]
+    equation = cur.role == "equation"
+    nxt = idx + 1
+    while nxt < len(lines):
+        cand = lines[nxt]
+        if cand.region_index != cur.region_index or cand.column != cur.column:
+            break
+        if equation:
+            if cand.in_table or cand.role != "equation":
+                break
+            if cand.y0 - lines[nxt - 1].y1 > max_gap:
+                break
+        elif not cand.is_toc_entry:
+            break
+        nxt += 1
+    return lines[idx:nxt]
+
+
+def _paragraph_lines(
+    lines: list[VisualLine],
+    idx: int,
+    col_bounds: dict,
+    body_font: float,
+    max_gap: float,
+) -> list[VisualLine]:
+    cur = lines[idx]
+    group = [cur]
+    nxt = idx + 1
+    col_left, col_right = col_bounds.get(
+        (cur.region_index, cur.column), (cur.x0, cur.x1)
+    )
+    col_width = max(col_right - col_left, body_font * 8.0)
+
+    while nxt < len(lines):
+        cand = lines[nxt]
+        prev = group[-1]
+        if (
+            cand.in_table
+            or cand.role != "body"
+            or cand.is_toc_entry
+            or cand.region_index != cur.region_index
+            or cand.column != cur.column
+        ):
+            break
+        vgap = cand.y0 - prev.y1
+        if vgap > max_gap or vgap < -body_font * 0.6:
+            break
+        # Explicit new article / list item always starts a new paragraph block.
+        if LIST_ITEM_START_RE.match(cand.text) and not STANDALONE_ENUM_RE.fullmatch(
+            prev.text.strip()
+        ):
+            break
+        prev_ends_sentence = bool(re.search(r"[。！？!?；;：:.]\s*$", prev.text))
+        prev_is_short = prev.x1 < col_right - max(body_font * 2.2, col_width * 0.14)
+        cand_indented = cand.x0 - col_left >= max(body_font * 1.15, 14.0)
+        # Short line ending with sentence punctuation = clear paragraph end.
+        if prev_ends_sentence and (prev_is_short or cand_indented):
+            break
+        group.append(cand)
+        nxt += 1
+
+    return group
+
+
 def reflow_page_blocks(
     ordered_lines: list[VisualLine],
     *,
@@ -111,211 +282,43 @@ def reflow_page_blocks(
 
     blocks: list[TextBlock] = []
     idx = 0
-    next_block_id = 0
-
     while idx < len(ordered_lines):
         cur = ordered_lines[idx]
         if cur.role in {"header", "footer"}:
             idx += 1
             continue
 
-        # Table interior lines stay separate (not merged with prose) so reading-order
-        # table replacement in Markdown/Chunker stays exact.
+        role = "body"
+        level = None
+        verbatim = False
         if cur.in_table:
-            blocks.append(
-                _lines_to_block([cur], block_index=next_block_id, role="body")
-            )
-            next_block_id += 1
-            idx += 1
-            continue
-
-        # Multi-line wrapped title / heading merging + bare label subtitle attachment.
-        if cur.role in {"title", "masthead", "heading"}:
+            # Exact table substitution depends on preserving individual lines.
             group = [cur]
-            nxt = idx + 1
-            while nxt < len(ordered_lines):
-                cand = ordered_lines[nxt]
-                if (
-                    cand.in_table
-                    or cand.region_index != cur.region_index
-                    or cand.column != cur.column
-                ):
-                    break
-                if cand.y0 - group[-1].y1 > heading_gap_thresh:
-                    break
-                if starts_new_structural_heading(cand.text):
-                    break
-                if sum(x.char_count for x in group) + cand.char_count > 140:
-                    break
-                same_role_merge = (
-                    cand.role == cur.role
-                    and cand.section_level == cur.section_level
-                    and abs(cand.max_font_size - cur.max_font_size) <= 1.5
-                )
-                # Attach an immediately following title-like subtitle to a bare structural label
-                # (e.g. "Regulation 3" + "Exceptions and exemptions", "附录一" + subtitle,
-                # or all-caps continuation "PART II SEAFARERS' HOURS OF WORK" + "AND HOURS OF REST").
-                cur_text_joined = " ".join(x.text for x in group).strip()
-                is_bare_label = cur.role == "heading" and bool(
-                    BARE_STRUCTURAL_LABEL_RE.fullmatch(cur_text_joined)
-                )
-                is_allcaps_cont = (
-                    cur.role == "heading"
-                    and cur_text_joined.isupper()
-                    and cand.text.isupper()
-                    and len(cand.text) <= 65
-                )
-                is_cn_wrapped_heading = (
-                    cur.role == "heading"
-                    and cur.section_level in {2, 3}
-                    and len(group) == 1
-                    and cjk_ratio(cur_text_joined) >= 0.5
-                    and len(cand.text) <= 18
-                    and not re.search(r"[。！？!?；;，,：:]", cand.text)
-                    and cand.x0 > cur.x0 + body_font * 1.5
-                )
-                subtitle_attach = (
-                    cand.role == "body"
-                    and not cand.is_toc_entry
-                    and (is_bare_label or is_allcaps_cont or is_cn_wrapped_heading)
-                    and not violates_heading_guardrail(cand.text)
-                    and not LIST_ITEM_START_RE.match(cand.text)
-                    and len(cand.text) <= 85
-                )
-                if same_role_merge:
-                    group.append(cand)
-                    nxt += 1
-                elif subtitle_attach:
-                    if is_bare_label and len(group) == 1:
-                        cand_copy = VisualLine(
-                            **{**cand.__dict__, "text": f"- {cand.text}"}
-                        )
-                        group.append(cand_copy)
-                    else:
-                        group.append(cand)
-                    nxt += 1
-                    # Allow a 2nd wrapped subtitle line only if short & not starting prose.
-                    if not is_allcaps_cont:
-                        break
-                else:
-                    break
-            blocks.append(
-                _lines_to_block(
-                    group,
-                    block_index=next_block_id,
-                    role=cur.role,
-                    section_level=cur.section_level,
-                )
+        elif cur.role in {"title", "masthead", "heading"}:
+            group = _heading_lines(ordered_lines, idx, body_font, heading_gap_thresh)
+            role, level = cur.role, cur.section_level
+        elif cur.role == "caption":
+            group = _caption_lines(ordered_lines, idx, para_gap_thresh * 0.85)
+            role = "caption"
+        elif cur.role == "equation" or cur.is_toc_entry:
+            group = _verbatim_lines(ordered_lines, idx, math_gap_thresh)
+            role = "equation" if cur.role == "equation" else "body"
+            verbatim = True
+        else:
+            group = _paragraph_lines(
+                ordered_lines, idx, col_bounds, body_font, para_gap_thresh
             )
-            next_block_id += 1
-            idx = nxt
-            continue
 
-        # Captions can wrap onto 2–3 closely spaced lines.
-        if cur.role == "caption":
-            group = [cur]
-            nxt = idx + 1
-            while nxt < len(ordered_lines):
-                cand = ordered_lines[nxt]
-                if (
-                    cand.in_table
-                    or cand.role != "body"
-                    or cand.region_index != cur.region_index
-                    or cand.column != cur.column
-                ):
-                    break
-                if cand.y0 - group[-1].y1 > para_gap_thresh * 0.85:
-                    break
-                if abs(cand.median_font_size - cur.median_font_size) > 1.2:
-                    break
-                if LIST_ITEM_START_RE.match(cand.text):
-                    break
-                if sum(x.char_count for x in group) + cand.char_count > 420:
-                    break
-                group.append(cand)
-                nxt += 1
-            blocks.append(
-                _lines_to_block(group, block_index=next_block_id, role="caption")
+        blocks.append(
+            _lines_to_block(
+                group,
+                block_index=len(blocks),
+                role=role,
+                section_level=level,
+                join_with_newline=verbatim,
             )
-            next_block_id += 1
-            idx = nxt
-            continue
-
-        # Preserve line breaks in both equation clusters and TOC entries.
-        if cur.role == "equation" or cur.is_toc_entry:
-            equation = cur.role == "equation"
-            nxt = idx + 1
-            while nxt < len(ordered_lines):
-                cand = ordered_lines[nxt]
-                if cand.region_index != cur.region_index or cand.column != cur.column:
-                    break
-                if equation:
-                    if cand.in_table or cand.role != "equation":
-                        break
-                    if cand.y0 - ordered_lines[nxt - 1].y1 > math_gap_thresh:
-                        break
-                elif not cand.is_toc_entry:
-                    break
-                nxt += 1
-            blocks.append(
-                _lines_to_block(
-                    ordered_lines[idx:nxt],
-                    block_index=next_block_id,
-                    role="equation" if equation else "body",
-                    join_with_newline=True,
-                )
-            )
-            next_block_id += 1
-            idx = nxt
-            continue
-
-        # Ordinary body paragraph reflow.
-        group = [cur]
-        nxt = idx + 1
-        col_left, col_right = col_bounds.get(
-            (cur.region_index, cur.column), (cur.x0, cur.x1)
         )
-        col_width = max(col_right - col_left, body_font * 8.0)
-
-        while nxt < len(ordered_lines):
-            cand = ordered_lines[nxt]
-            prev = group[-1]
-            if (
-                cand.in_table
-                or cand.role != "body"
-                or cand.is_toc_entry
-                or cand.region_index != cur.region_index
-                or cand.column != cur.column
-            ):
-                break
-            vgap = cand.y0 - prev.y1
-            if vgap > para_gap_thresh or vgap < -body_font * 0.6:
-                break
-            # Explicit new article / list item always starts a new paragraph block.
-            if LIST_ITEM_START_RE.match(cand.text) and not STANDALONE_ENUM_RE.fullmatch(
-                prev.text.strip()
-            ):
-                break
-            prev_ends_sentence = bool(re.search(r"[。！？!?；;：:.]\s*$", prev.text))
-            prev_is_short = prev.x1 < col_right - max(body_font * 2.2, col_width * 0.14)
-            cand_indented = cand.x0 - col_left >= max(body_font * 1.15, 14.0)
-            # Short line ending with sentence punctuation = clear paragraph end.
-            if prev_ends_sentence and (prev_is_short or cand_indented):
-                break
-            # First-line indent after a terminal-looking or noticeably shorter line.
-            if (
-                cand_indented
-                and prev.x1 < col_right - body_font * 0.8
-                and prev_ends_sentence
-            ):
-                break
-            group.append(cand)
-            nxt += 1
-
-        blocks.append(_lines_to_block(group, block_index=next_block_id, role="body"))
-        next_block_id += 1
-        idx = nxt
-
+        idx += len(group)
     return blocks
 
 
