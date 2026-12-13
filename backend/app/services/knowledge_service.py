@@ -7,8 +7,10 @@ import logging
 from pathlib import Path
 
 from ..core.config import ENV_FILE
-from ..infra.db import DatabaseConfig, inspect_database, logger
-from ..infra.document_repo import read_catalog, register_version
+from ..infra.db import DatabaseConfig, inspect_database
+from ..infra.document_repo import lock_catalog, read_catalog, register_version
+
+logger = logging.getLogger(__name__)
 
 
 def sync(*, execute: bool = False, config: DatabaseConfig | None = None) -> dict:
@@ -17,6 +19,8 @@ def sync(*, execute: bool = False, config: DatabaseConfig | None = None) -> dict
         raise RuntimeError("请先初始化 V2-Lite 数据库")
     catalog = read_catalog()
     with config.connect() as conn, conn.cursor() as cur:
+        if execute:
+            lock_catalog(cur)
         cur.execute(
             "SELECT version_id,source_file,source_sha256,title_snapshot,author,"
             "version_label,language,page_count,parser_version,source_pdf,"
@@ -39,7 +43,6 @@ def sync(*, execute: bool = False, config: DatabaseConfig | None = None) -> dict
                 "total_versions": len(rows),
                 "changed": False,
             }
-        cur.execute("SELECT pg_advisory_xact_lock(%s)", (7181945602,))
         for item in targeted:
             raw = {
                 **item,

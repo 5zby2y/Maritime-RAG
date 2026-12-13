@@ -20,7 +20,11 @@ def ingest(input_path, *, output_root=DATA_DIR, publish=False):
     parsed = process_pdf_batch(input_path, markdown)
     chunked = chunk_directory(markdown, chunks)
     embedded = build_embeddings(chunks, embeddings)
-    indexed = import_vectors(embeddings) if publish else None
+    indexed = (
+        import_vectors(embeddings, expected_run=embedded["output_run"])
+        if publish
+        else None
+    )
     return {
         "documents": len(parsed),
         "chunks": chunked,

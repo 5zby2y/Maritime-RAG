@@ -1,4 +1,4 @@
-"""repositories: document_repo."""
+"""Register source versions and aliases in the PostgreSQL document catalog."""
 
 from __future__ import annotations
 
@@ -20,6 +20,11 @@ STATUSES = {"unknown", "current", "superseded", "withdrawn"}
 
 
 REVIEWS = {"approved", "pending", "rejected"}
+
+
+def lock_catalog(cursor) -> None:
+    """Serialize catalog sync and vector import for the duration of the transaction."""
+    cursor.execute("SELECT pg_advisory_xact_lock(%s)", (7181945602,))
 
 
 def normalize_alias(value: str) -> str:
@@ -77,11 +82,17 @@ def _details(raw: dict, overrides: dict) -> dict:
 
 def _aliases(raw: dict, details: dict) -> list[dict]:
     entries = [
-        {"alias": details["canonical_title"], "alias_type": "official", "source": "catalog"},
+        {
+            "alias": details["canonical_title"],
+            "alias_type": "official",
+            "source": "catalog",
+        },
         {"alias": raw["source_file"], "alias_type": "filename", "source": "import"},
     ]
     if raw.get("title"):
-        entries.append({"alias": raw["title"], "alias_type": "other", "source": "import"})
+        entries.append(
+            {"alias": raw["title"], "alias_type": "other", "source": "import"}
+        )
     for item in details["aliases"]:
         entry = {"alias": item} if isinstance(item, str) else item
         entries.append(

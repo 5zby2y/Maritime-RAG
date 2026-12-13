@@ -63,6 +63,10 @@ def test_published_cache_and_checked_generation(tmp_path, chunks):
         assert vectors.shape == (1, 1024)
         np.testing.assert_allclose(np.linalg.norm(vectors[0]), 1.0)
     assert publish(chunks, output, encoder, {"name": "other"})["new_vectors"] == 1
+    config = Mock()
+    with pytest.raises(RuntimeError, match="批次已切换"):
+        indexer.import_vectors(output, config=config, expected_run=second["output_run"])
+    config.connect.assert_not_called()
 
 
 def test_failed_publication_preserves_previous_pointer(tmp_path, chunks):
