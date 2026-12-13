@@ -7,9 +7,9 @@ import logging
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..core.config import PROJECT_ROOT
-from .model_cache import local_model_path, missing_model_files
-from .storage import sha256_file
+from ...core.config import PROJECT_ROOT
+from ..model_cache import local_model_path, missing_model_files
+from ..storage import sha256_file
 
 EMBEDDING_VERSION = "2.1.0"
 
@@ -125,3 +125,25 @@ def runtime_environment(path: Path, config: EmbeddingConfig) -> dict:
         "device": config.device,
         "fp16": config.use_fp16,
     }
+
+
+def verified_query_model(
+    manifest: dict, config: EmbeddingConfig, model_path: str | Path | None
+) -> Path:
+    """Verify local weights against the exact identity recorded at ingest time."""
+    saved = manifest.get("resolved_model")
+    if model_path is not None:
+        resolved = Path(model_path).expanduser().resolve()
+        if not resolved.is_dir():
+            raise ValueError("指定的本地模型目录不存在")
+    else:
+        resolved = (
+            Path(saved) if saved and Path(saved).is_dir() else resolve_model(config)
+        )
+    expected = manifest["model_identity"]
+    if expected.get("identity_version") != 2:
+        raise ValueError("不支持旧版模型身份，请重新生成并导入向量")
+    actual = model_identity(resolved, config)
+    if actual != expected:
+        raise ValueError("模型文件内容与入库批次不一致，请使用对应模型")
+    return resolved

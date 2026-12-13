@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .storage import sha256_text
+from ..storage import sha256_text
 
 
 class VectorCache:

@@ -13,14 +13,15 @@ from pathlib import Path
 from typing import Any
 
 from ..core.config import PROJECT_ROOT
-from ..infra.embedding_config import MODEL_NAME
-from ..infra.storage import portable_path, sha256_json, sha256_text
+from ..infra.embeddings.config import MODEL_NAME
+from ..infra.storage import portable_path, sha256_text
 from ..infra.token_counter import TokenCounter
 from .chunking.tables import split_table, split_table_row
 from .chunking.units import (
     ChunkerConfig,
     Unit,
     clean_text,
+    document_id,
     document_units,
     embedding_context,
     embedding_text,
@@ -193,7 +194,7 @@ def chunk_document(
     source = Path(source_json).resolve()
     metadata = data.get("metadata") or {}
     title = clean_text(metadata.get("title") or Path(data["file_name"]).stem)
-    doc_id = data.get("sha256") or sha256_json(data)
+    doc_id = document_id(data)
     units, skipped = document_units(data, config, doc_id)
     chunks = []
 

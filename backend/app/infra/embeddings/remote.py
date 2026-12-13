@@ -7,7 +7,7 @@ import time
 import numpy as np
 import requests
 
-from ..core.config import read_settings
+from ...core.config import read_settings
 
 DEFAULT_EMBEDDING_API_URL = "https://api.siliconflow.cn/v1/embeddings"
 DEFAULT_EMBEDDING_API_MODEL = "BAAI/bge-m3"

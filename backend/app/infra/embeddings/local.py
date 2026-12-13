@@ -10,8 +10,8 @@ from time import perf_counter
 
 import numpy as np
 
-from .embedding_config import EmbeddingConfig
-from .model_cache import CACHE_HUB
+from ..model_cache import CACHE_HUB
+from .config import EmbeddingConfig
 
 logger = logging.getLogger(__name__)
 os.environ.setdefault("USE_TF", "0")

@@ -18,9 +18,9 @@ import numpy as np
 from filelock import FileLock, Timeout
 
 from ..core.config import PROJECT_ROOT
-from ..infra.bge_backend import BGEBackend
-from ..infra.embedding_client import EmbeddingBackend, normalize_vectors
-from ..infra.embedding_config import (
+from ..infra.embedding_store import read_chunks
+from ..infra.embeddings.cache import VectorCache
+from ..infra.embeddings.config import (
     EMBEDDING_VERSION,
     MODEL_NAME,
     EmbeddingConfig,
@@ -28,10 +28,10 @@ from ..infra.embedding_config import (
     resolve_model,
     runtime_environment,
 )
-from ..infra.embedding_store import read_chunks
+from ..infra.embeddings.local import BGEBackend
+from ..infra.embeddings.vectors import EmbeddingBackend, normalize_vectors
 from ..infra.storage import atomic_json, sha256_file, sha256_json
 from ..infra.token_counter import TokenCounter
-from ..infra.vector_cache import VectorCache
 
 logger = logging.getLogger(__name__)
 

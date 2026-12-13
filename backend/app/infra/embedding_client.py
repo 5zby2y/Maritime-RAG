@@ -5,12 +5,11 @@ from __future__ import annotations
 import logging
 from copy import deepcopy
 from pathlib import Path
-from typing import Any, Protocol
 
 import numpy as np
 
-from .bge_backend import BGEBackend
-from .embedding_config import (
+from .embedding_store import published_run, read_chunks
+from .embeddings.config import (
     EMBEDDING_VERSION,
     MODEL_NAME,
     EmbeddingConfig,
@@ -18,9 +17,11 @@ from .embedding_config import (
     model_identity,
     resolve_model,
     runtime_environment,
+    verified_query_model,
 )
-from .embedding_store import published_run, read_chunks
-from .remote_embedding import RemoteEmbeddingBackend, remote_embedding_settings
+from .embeddings.local import BGEBackend
+from .embeddings.remote import RemoteEmbeddingBackend, remote_embedding_settings
+from .embeddings.vectors import EmbeddingBackend, normalize_vectors
 from .token_counter import TokenCounter
 
 __all__ = [
@@ -40,23 +41,6 @@ __all__ = [
 ]
 
 logger = logging.getLogger(__name__)
-
-
-class EmbeddingBackend(Protocol):
-    def encode(self, texts: list[str]) -> Any: ...
-
-
-def normalize_vectors(vectors, rows: int, dimension: int) -> np.ndarray:
-    values = np.asarray(vectors, dtype=np.float32)
-    if values.shape != (rows, dimension):
-        raise ValueError(f"模型向量维度异常：{values.shape}，预期 {(rows, dimension)}")
-    if not np.all(np.isfinite(values)):
-        raise ValueError("模型产生 NaN/Inf 向量")
-    # Accumulate in float64 to avoid overflow when checking faulty output.
-    norms = np.linalg.norm(values.astype(np.float64), axis=1, keepdims=True)
-    if np.any(norms <= 1e-12):
-        raise ValueError("模型产生零向量")
-    return np.ascontiguousarray(values / norms, dtype=np.float32)
 
 
 class QueryEncoder:
@@ -103,23 +87,7 @@ class QueryEncoder:
             logger.info("查询编码已启用云端 Embedding API: %s (%s)", api_url, api_model)
             return
 
-        saved = self.manifest.get("resolved_model")
-        if model_path is not None:
-            self.resolved = Path(model_path).expanduser().resolve()
-            if not self.resolved.is_dir():
-                raise ValueError("指定的本地模型目录不存在")
-        else:
-            self.resolved = (
-                Path(saved)
-                if saved and Path(saved).is_dir()
-                else resolve_model(self.config)
-            )
-        expected = self.manifest["model_identity"]
-        if expected.get("identity_version") != 2:
-            raise ValueError("不支持旧版模型身份，请重新生成并导入向量")
-        actual = model_identity(self.resolved, self.config)
-        if actual != expected:
-            raise ValueError("模型文件内容与入库批次不一致，请使用对应模型")
+        self.resolved = verified_query_model(self.manifest, self.config, model_path)
         self.counter = TokenCounter.load(str(self.resolved), require_exact=True)
         self.backend = None
         self.closed = False
