@@ -99,3 +99,37 @@ def test_lexical_summary_reuses_channel_terms(engine, monkeypatch, strategy):
         assert result["lexical_query"] == " | ".join(
             f"{t.display}({t.kind}:{t.weight:g})" for t in terms[:12]
         )
+
+
+def test_catalog_refreshes_when_same_batch_is_relabelled(engine):
+    search, cursor = engine
+    extension, run, _ = cursor.fetchone.side_effect
+    cursor.fetchone.side_effect = [extension, run, extension, run, extension, run]
+    document = {
+        "document_id": "v",
+        "version_id": "v",
+        "logical_document_id": "d",
+        "source_file": "rules.pdf",
+    }
+    cursor.fetchall.side_effect = [
+        [dict(document, canonical_title=title)]
+        for title in ("Old version", "New version")
+    ]
+    for title in ("Old version", "New version"):
+        response = search.search(title, strategy="dense", neighbor_window=0)
+        assert response["filters"]["document_id"] == "v"
+        assert response["matched_documents"][0]["canonical_title"] == title
+    search.search(
+        "question", source_file="rules.pdf", strategy="dense", neighbor_window=0
+    )
+    assert cursor.fetchall.call_count == 2
+
+
+@pytest.mark.parametrize("ids", [[{}], [["C1"]], ["C1", "C1"], ["unknown"]])
+def test_invalid_rerank_selection_keeps_baseline(ids):
+    from backend.app.rag.comparison import _llm_rerank
+
+    client = Mock()
+    client.complete_planning_json.return_value = {"data": {"ids": ids}}
+    rows = [{"source_file": name} for name in ("a", "b", "c")]
+    assert _llm_rerank(client, "question", rows, 2) == (rows[:2], False)

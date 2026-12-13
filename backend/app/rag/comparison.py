@@ -6,6 +6,7 @@ from pathlib import Path
 
 from psycopg.rows import dict_row
 
+from .fusion import DEFAULT_RRF_K
 from .query_rewrite import is_comparison_question
 
 RERANK_PROMPT = """你是检索证据重排器，请从 candidates 中挑选与 question 最直接相关的证据（最多 top_k 条），按相关性从高到低排序。
@@ -47,6 +48,17 @@ def _fast_json(client):
     return getattr(client, "complete_planning_json", None) or client.complete_json
 
 
+def _validated_ids(response: dict, allowed: dict, top_k: int) -> list[str]:
+    """Reject malformed selections before treating IDs as hashable keys."""
+    data = response.get("data") if isinstance(response, dict) else None
+    ids = data.get("ids") if isinstance(data, dict) else None
+    if not isinstance(ids, list) or not 1 <= len(ids) <= top_k:
+        return []
+    if not all(isinstance(item, str) and item in allowed for item in ids):
+        return []
+    return ids if len(set(ids)) == len(ids) else []
+
+
 def _llm_rerank(
     client, question: str, results: list[dict], top_k: int
 ) -> tuple[list[dict], bool]:
@@ -66,16 +78,11 @@ def _llm_rerank(
             RERANK_PROMPT,
             {"question": question, "top_k": top_k, "candidates": payload},
         )
-        ids = response["data"].get("ids")
     except (RuntimeError, ValueError, KeyError, TypeError):
         return results[:top_k], False
     lookup = {f"C{i + 1}": row for i, row in enumerate(results)}
-    if (
-        not isinstance(ids, list)
-        or not 1 <= len(ids) <= top_k
-        or len(set(ids)) != len(ids)
-        or not all(isinstance(item, str) and item in lookup for item in ids)
-    ):
+    ids = _validated_ids(response, lookup, top_k)
+    if not ids:
         return results[:top_k], False
     reranked = []
     for rank, item in enumerate(ids, 1):
@@ -98,7 +105,9 @@ def _reranked_response(client, question: str, baseline: dict, top_k: int) -> dic
     }
 
 
-def _plan_comparison_queries(engine, client, question: str, run_id: str) -> list[dict] | None:
+def _plan_comparison_queries(
+    engine, client, question: str, run_id: str
+) -> list[dict] | None:
     """查询当前索引批次的文档目录，并用轻量 LLM 将跨文档比较问题拆解为 2~3 条单文档子查询。"""
     with engine.config.connect() as conn, conn.cursor(row_factory=dict_row) as cur:
         cur.execute("SET TRANSACTION READ ONLY")
@@ -117,7 +126,7 @@ def _plan_comparison_queries(engine, client, question: str, run_id: str) -> list
             COMPARE_PLAN_PROMPT,
             {"question": question, "documents": _compact_documents(documents)},
         )
-        queries = response["data"].get("queries")
+        queries = response["data"]["queries"]
     except (RuntimeError, ValueError, KeyError, TypeError):
         return None
     allowed = {d["source_file"] for d in documents}
@@ -167,16 +176,11 @@ def _rerank_comparison_candidates(
                 ],
             },
         )
-        ids = rerank_response["data"].get("ids")
     except (RuntimeError, ValueError, KeyError, TypeError):
         return ordered, False
     lookup = {f"C{i + 1}": cid for i, cid in enumerate(ordered)}
-    if (
-        isinstance(ids, list)
-        and 1 <= len(ids) <= top_k
-        and all(isinstance(i, str) and i in lookup for i in ids)
-        and len(set(ids)) == len(ids)
-    ):
+    ids = _validated_ids(rerank_response, lookup, top_k)
+    if ids:
         proposed = [lookup[i] for i in ids]
         # 只有精排结果覆盖了全部待比较文档时才采纳，否则回退 RRF 排序保底
         if {candidates[cid]["row"]["source_file"] for cid in proposed} == {
@@ -184,6 +188,37 @@ def _rerank_comparison_candidates(
         }:
             return proposed, True
     return ordered, False
+
+
+def _comparison_candidates(engine, queries, run_id, options, requested_top_k):
+    """Keep the top hit per document, then order the remaining hits by RRF."""
+    candidates: dict = {}
+    mandatory: list[str] = []
+    for q in queries:
+        scoped = engine.search(
+            q["query"],
+            **{
+                **options,
+                "source_file": q["source_file"],
+                "top_k": max(10, requested_top_k),
+            },
+        )
+        if scoped["run_id"] != run_id:
+            raise RuntimeError("问题拆解期间入库批次改变，请重试")
+        for rank, row in enumerate(scoped["results"], 1):
+            candidates.setdefault(row["chunk_id"], {"row": row, "rrf": 0.0})["rrf"] += (
+                1 / (DEFAULT_RRF_K + rank)
+            )
+        if scoped["results"]:
+            mandatory.append(scoped["results"][0]["chunk_id"])
+
+    ordered = list(dict.fromkeys(mandatory))
+    ordered.extend(
+        cid
+        for cid in sorted(candidates, key=lambda cid: (-candidates[cid]["rrf"], cid))
+        if cid not in ordered
+    )
+    return candidates, ordered
 
 
 def retrieve_evidence(
@@ -200,7 +235,10 @@ def retrieve_evidence(
     requested_top_k = options.get("top_k", 5)
     if rerank and not 1 <= requested_top_k <= 100:
         raise ValueError("rerank 模式的 top_k 必须是 1 到 100 的整数")
-    if rerank_candidates is not None and not requested_top_k <= rerank_candidates <= 100:
+    if (
+        rerank_candidates is not None
+        and not requested_top_k <= rerank_candidates <= 100
+    ):
         raise ValueError("rerank_candidates 必须是不小于 top_k、且不超过 100 的整数")
 
     comparison = (
@@ -230,38 +268,18 @@ def retrieve_evidence(
         if rerank and not queries:
             rerank_baseline = baseline
             if len(rerank_baseline["results"]) <= requested_top_k:
-                expanded_k = rerank_candidates or min(
-                    100, max(12, requested_top_k * 3)
-                )
+                expanded_k = rerank_candidates or min(100, max(12, requested_top_k * 3))
                 if expanded_k > requested_top_k:
                     rerank_baseline = engine.search(
                         question, **{**options, "top_k": expanded_k}
                     )
-            return _reranked_response(client, question, rerank_baseline, requested_top_k)
+            return _reranked_response(
+                client, question, rerank_baseline, requested_top_k
+            )
         return baseline
 
-    # 3. 逐文档做双路检索并用 RRF 融合，每份资料至少保留第 1 名作为保底候选
-    candidates: dict = {}
-    mandatory: list[str] = []
-    for q in queries:
-        scoped = engine.search(
-            q["query"],
-            **{**options, "source_file": q["source_file"], "top_k": max(10, requested_top_k)},
-        )
-        if scoped["run_id"] != baseline["run_id"]:
-            raise RuntimeError("问题拆解期间入库批次改变，请重试")
-        for rank, row in enumerate(scoped["results"], 1):
-            candidates.setdefault(row["chunk_id"], {"row": row, "rrf": 0.0})["rrf"] += (
-                1 / (60 + rank)
-            )
-        if scoped["results"]:
-            mandatory.append(scoped["results"][0]["chunk_id"])
-
-    ordered = list(dict.fromkeys(mandatory))
-    ordered.extend(
-        cid
-        for cid in sorted(candidates, key=lambda cid: (-candidates[cid]["rrf"], cid))
-        if cid not in ordered
+    candidates, ordered = _comparison_candidates(
+        engine, queries, baseline["run_id"], options, requested_top_k
     )
     if not ordered:
         return baseline
