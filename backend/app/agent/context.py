@@ -323,30 +323,48 @@ class AgentContextManager:
         *,
         current_time: str,
         extra_context: dict | None = None,
+        skill_instructions: str = "",
     ) -> list[dict]:
-        """Build KV-cache-friendly messages: quasi-static system -> history -> turn user -> append-only tool_turns."""
+        """按 4 层 KV-Cache 友好顺序拼装消息（变化频率由低到高）：
+        层 1（几乎不变）：静态核心 system_prompt（跨用户/跨会话共享）
+        层 2（单会话不变）：extra_context（本地知识库目录/背景，sort_keys 保证序列化稳定）
+        层 3（只追加不改）：历史对话 history + 本轮追加的 tool_turns
+        层 4（每轮才变）：当前时间 / 临时选中的 Skill / 本轮用户问题 / 末尾循环提醒
+        """
+        # 层 1 + 层 2：静态核心 System Prompt 在前，单会话稳定背景紧随其后
         system_sections = [system_prompt]
         if extra_context:
             system_sections.append(
-                "可用背景信息：\n" + json.dumps(extra_context, ensure_ascii=False)
+                "可用背景信息：\n"
+                + json.dumps(extra_context, ensure_ascii=False, sort_keys=True)
             )
         messages: list[dict] = [{"role": "system", "content": "\n\n".join(system_sections)}]
+
+        # 层 3（跨轮只追加）：历史对话按原样顺序放入，不回改旧消息
         for msg in self.history:
             role = msg.get("role")
             if role in ("user", "assistant"):
                 messages.append({"role": role, "content": str(msg.get("content") or "")})
 
-        user_sections = [f"当前 UTC 时间：{current_time}", f"用户问题：{self.question}"]
+        # 层 4（每轮变化项）：放于 history 之后，确保切换 Skill 或时间变化不打断前 3 层缓存
+        user_sections = [f"当前 UTC 时间：{current_time}"]
+        if skill_instructions:
+            user_sections.append(
+                "已选工作流技能（适用时请严格遵循）：\n" + skill_instructions
+            )
+        user_sections.append(f"用户问题：{self.question}")
         if self.compacted_memory is not None:
             user_sections.append(
                 "历史压缩记忆（compacted_memory）：\n"
-                + json.dumps(self.compacted_memory, ensure_ascii=False)
+                + json.dumps(self.compacted_memory, ensure_ascii=False, sort_keys=True)
             )
         messages.append({"role": "user", "content": "\n\n".join(user_sections)})
 
+        # 层 3（本轮只追加）：历次工具调用与结果仅在尾部追加，本轮多步循环共享前缀缓存
         for turn in self.tool_turns:
             messages.extend(turn)
 
+        # 层 4（动态状态提醒）：仅追加在最末尾，不污染前文任何已缓存区块
         if self.consecutive_failures >= 2:
             messages.append(
                 {

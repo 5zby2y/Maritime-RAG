@@ -8,6 +8,8 @@ from copy import deepcopy
 from ..core.exceptions import AppError, ConflictError, NotFoundError, error_message
 
 ACTIVE_STATUSES = ("running", "cancelling")
+MAX_CONCURRENT_JOBS = 2
+MAX_FINISHED_JOBS = 15
 PUBLIC_JOB_FIELDS = (
     "session",
     "question",
@@ -30,17 +32,20 @@ class ChatWorker:
     def start(self, sid, question, request_id=None, *, options=None):
         """校验并发与幂等性后创建后台线程执行问答，立即返回 job_id 供前端轮询。"""
         question = (question or "").strip()
-        if not question or len(question) > 2000:
+        if not 1 <= len(question) <= 2000:
             raise AppError("问题须为1到2000个字符")
         with self.lock:
-            if request_id:
-                for jid, job in self.jobs.items():
-                    if job["session"] == sid and job["request_id"] == request_id:
-                        if job["question"] != question or job["options"] != options:
-                            raise ConflictError("重复请求的问题或回答设置不一致")
-                        return jid
+            for jid, job in self.jobs.items() if request_id else ():
+                if (job["session"], job["request_id"]) != (sid, request_id):
+                    continue
+                if (job["question"], job["options"]) != (question, options):
+                    raise ConflictError("重复请求的问题或回答设置不一致")
+                return jid
             self.ensure_idle(sid)
-            if sum(j["status"] in ACTIVE_STATUSES for j in self.jobs.values()) >= 2:
+            if (
+                sum(j["status"] in ACTIVE_STATUSES for j in self.jobs.values())
+                >= MAX_CONCURRENT_JOBS
+            ):
                 raise ConflictError("最多同时运行两个任务")
             jid = uuid.uuid4().hex
             job = {
@@ -60,7 +65,7 @@ class ChatWorker:
             finished = [
                 k for k, j in self.jobs.items() if j["status"] not in ACTIVE_STATUSES
             ]
-            for key in finished[:-15]:
+            for key in finished[:-MAX_FINISHED_JOBS]:
                 del self.jobs[key]
         threading.Thread(target=self.execute, args=(job, question), daemon=True).start()
         return jid
@@ -161,8 +166,8 @@ class ChatWorker:
     def ensure_idle(self, sid):
         with self.lock:
             if any(
-                j["session"] == sid and j["status"] in ACTIVE_STATUSES
-                for j in self.jobs.values()
+                    j["session"] == sid and j["status"] in ACTIVE_STATUSES
+                    for j in self.jobs.values()
             ):
                 raise ConflictError("请先停止生成，等待任务结束后再清空或删除会话")
 

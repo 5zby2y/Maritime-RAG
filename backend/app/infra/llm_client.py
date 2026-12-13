@@ -7,6 +7,7 @@ import os
 import random
 import threading
 import time
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -37,35 +38,25 @@ def local_settings(env_file: Path) -> dict:
     if os.name == "nt":
         import winreg
 
-        for hive, path in (
-            (
-                winreg.HKEY_LOCAL_MACHINE,
-                r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
-            ),
+        reg_paths = (
+            (winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
             (winreg.HKEY_CURRENT_USER, "Environment"),
-        ):
-            try:
-                with winreg.OpenKey(hive, path) as key:
-                    for name in (
-                        "DEEPSEEK_API_KEY",
-                        "DEEPSEEK_APIKEY",
-                        "DEEPSEEK_MODEL",
-                    ):
-                        try:
-                            settings.setdefault(name, winreg.QueryValueEx(key, name)[0])
-                        except OSError:
-                            pass
-            except OSError:
-                pass
+        )
+        for hive, path in reg_paths:
+            with suppress(OSError), winreg.OpenKey(hive, path) as key:
+                for name in ("DEEPSEEK_API_KEY", "DEEPSEEK_APIKEY", "DEEPSEEK_MODEL"):
+                    with suppress(OSError):
+                        settings.setdefault(name, winreg.QueryValueEx(key, name)[0])
     settings.update({k: v for k, v in os.environ.items() if k.startswith("DEEPSEEK_")})
     return settings
 
 
 def _parse_token_limit(raw: str | None, default: int, name: str) -> int:
-    if raw is None or not str(raw).strip():
+    text = str(raw).strip() if raw is not None else ""
+    if not text:
         return default
     try:
-        value = int(str(raw).strip())
+        value = int(text)
     except ValueError as exc:
         raise RuntimeError(f"{name} 必须是整数") from exc
     if not 256 <= value <= MAX_OUTPUT_TOKENS_LIMIT:
@@ -85,20 +76,14 @@ class DeepSeekConfig:
     @classmethod
     def load(cls, env_file: Path = ENV_FILE, model: str | None = None):
         settings = local_settings(env_file)
-        key = (
-            settings.get("DEEPSEEK_API_KEY") or settings.get("DEEPSEEK_APIKEY") or ""
-        ).strip()
+        key = (settings.get("DEEPSEEK_API_KEY") or settings.get("DEEPSEEK_APIKEY") or "").strip()
         if not key:
-            raise RuntimeError(
-                "缺少 DEEPSEEK_API_KEY，请配置本地环境变量或项目 .env；不要将密钥写入源码"
-            )
+            raise RuntimeError("缺少 DEEPSEEK_API_KEY，请配置本地环境变量或项目 .env；不要将密钥写入源码")
         return cls(
             key,
             model or settings.get("DEEPSEEK_MODEL") or "deepseek-v4-pro",
             max_tokens=_parse_token_limit(
-                settings.get("DEEPSEEK_MAX_TOKENS"),
-                DEFAULT_MAX_TOKENS,
-                "DEEPSEEK_MAX_TOKENS",
+                settings.get("DEEPSEEK_MAX_TOKENS"), DEFAULT_MAX_TOKENS, "DEEPSEEK_MAX_TOKENS"
             ),
             thinking_max_tokens=_parse_token_limit(
                 settings.get("DEEPSEEK_THINKING_MAX_TOKENS"),
@@ -109,20 +94,46 @@ class DeepSeekConfig:
 
 
 def _retry_after(response) -> float | None:
-    value = response.headers.get("Retry-After", "")
-    try:
-        seconds = float(value)
-        return (
-            min(max(seconds, 0.0), RETRY_MAX_DELAY) if math.isfinite(seconds) else None
-        )
-    except (TypeError, ValueError):
-        return None
+    with suppress(TypeError, ValueError):
+        seconds = float(response.headers.get("Retry-After", ""))
+        if math.isfinite(seconds):
+            return min(max(seconds, 0.0), RETRY_MAX_DELAY)
+    return None
+
+
+def _parse_tool_call(idx: int, item: dict) -> dict:
+    fn = item["function"]
+    raw = fn.get("arguments")
+    entry: dict = {"id": str(item.get("id") or f"call_{idx}"), "name": fn["name"]}
+    if raw in (None, ""):
+        return {**entry, "arguments": {}}
+    if isinstance(raw, str):
+        try:
+            args = json.loads(raw)
+        except ValueError:
+            return {**entry, "arguments": None, "invalid_error": "工具参数不是合法的 JSON 对象，请检查参数格式后重试"}
+    else:
+        args = raw
+    if not isinstance(args, dict):
+        return {**entry, "arguments": args, "invalid_error": "工具参数必须是 JSON 对象（字典），请修正参数后重试"}
+    return {**entry, "arguments": args}
 
 
 class DeepSeekClient:
     def __init__(self, config: DeepSeekConfig):
         self.config = config
         self.session = requests.Session()
+
+    def _build_payload(self, messages: list[dict], *, thinking: bool, **extra) -> dict:
+        return {
+            "model": self.config.model,
+            "messages": messages,
+            "stream": False,
+            "max_tokens": self.config.thinking_max_tokens if thinking else self.config.max_tokens,
+            "thinking": {"type": "enabled" if thinking else "disabled"},
+            "temperature": 0.1,
+            **extra,
+        }
 
     def _post(self, payload: dict):
         delay = RETRY_BASE_DELAY
@@ -137,29 +148,16 @@ class DeepSeekClient:
             except requests.RequestException:
                 if attempt == RETRY_ATTEMPTS:
                     raise RuntimeError("DeepSeek 请求失败或超时；请检查网络") from None
-                wait = delay * random.uniform(0.5, 1.0)
-                logger.warning(
-                    "DeepSeek 请求失败，%.1f 秒后重试（第 %d 次）", wait, attempt + 1
-                )
-                time.sleep(wait)
-                delay = min(delay * 2, RETRY_MAX_DELAY)
-                continue
-            if response.status_code == 200:
-                return response
-            if response.status_code not in RETRY_STATUS or attempt == RETRY_ATTEMPTS:
-                raise RuntimeError(
-                    f"DeepSeek HTTP {response.status_code}；请检查密钥、余额和模型权限"
-                )
-            instructed = _retry_after(response)
-            wait = (
-                delay * random.uniform(0.5, 1.0) if instructed is None else instructed
-            )
-            logger.warning(
-                "DeepSeek HTTP %d，%.1f 秒后重试（第 %d 次）",
-                response.status_code,
-                wait,
-                attempt + 1,
-            )
+                reason, instructed = "请求失败", None
+            else:
+                if response.status_code == 200:
+                    return response
+                if response.status_code not in RETRY_STATUS or attempt == RETRY_ATTEMPTS:
+                    raise RuntimeError(f"DeepSeek HTTP {response.status_code}；请检查密钥、余额和模型权限")
+                reason, instructed = f"HTTP {response.status_code}", _retry_after(response)
+
+            wait = delay * random.uniform(0.5, 1.0) if instructed is None else instructed
+            logger.warning("DeepSeek %s，%.1f 秒后重试（第 %d 次）", reason, wait, attempt + 1)
             time.sleep(wait)
             delay = min(max(delay, wait) * 2, RETRY_MAX_DELAY)
         raise RuntimeError("DeepSeek 请求失败或超时；请检查网络")
@@ -168,31 +166,21 @@ class DeepSeekClient:
         self, system: str, inputs: dict, *, thinking: bool | None = None
     ) -> dict:
         use_thinking = self.config.thinking if thinking is None else thinking
-        payload = {
-            "model": self.config.model,
-            "messages": [
+        payload = self._build_payload(
+            [
                 {"role": "system", "content": system},
                 {"role": "user", "content": json.dumps(inputs, ensure_ascii=False)},
             ],
-            "response_format": {"type": "json_object"},
-            "stream": False,
-            "max_tokens": (
-                self.config.thinking_max_tokens
-                if use_thinking
-                else self.config.max_tokens
-            ),
-            "thinking": {"type": "enabled" if use_thinking else "disabled"},
-            "temperature": 0.1,
-        }
+            thinking=use_thinking,
+            response_format={"type": "json_object"},
+        )
         response = self._post(payload)
         try:
             raw = response.json()
             choice = raw["choices"][0]
-            if choice.get("finish_reason") != "stop":
-                raise ValueError("incomplete")
             data = json.loads(choice["message"]["content"])
-            if not isinstance(data, dict):
-                raise TypeError("object expected")
+            if choice.get("finish_reason") != "stop" or not isinstance(data, dict):
+                raise ValueError("invalid json completion")
         except (ValueError, KeyError, IndexError, TypeError):
             raise RuntimeError("DeepSeek 返回了不完整或无效的 JSON 回答") from None
         return {
@@ -213,51 +201,15 @@ class DeepSeekClient:
         thinking: bool = False,
     ) -> dict:
         """Native OpenAI/DeepSeek Function Calling with parallel tool_calls support."""
-        payload: dict = {
-            "model": self.config.model,
-            "messages": messages,
-            "stream": False,
-            "max_tokens": (
-                self.config.thinking_max_tokens if thinking else self.config.max_tokens
-            ),
-            "thinking": {"type": "enabled" if thinking else "disabled"},
-            "temperature": 0.1,
-        }
-        if tools:
-            payload["tools"] = tools
-            payload["tool_choice"] = "auto"
+        extra = {"tools": tools, "tool_choice": "auto"} if tools else {}
+        payload = self._build_payload(messages, thinking=thinking, **extra)
         response = self._post(payload)
         try:
             raw = response.json()
             choice = raw["choices"][0]
             message = choice["message"]
             raw_calls = message.get("tool_calls") or []
-            parsed_calls = []
-            for idx, item in enumerate(raw_calls):
-                fn = item["function"]
-                args_raw = fn.get("arguments")
-                call_id = str(item.get("id") or f"call_{idx}")
-                invalid_error: str | None = None
-                if args_raw is None or args_raw == "":
-                    args: object = {}
-                elif isinstance(args_raw, str):
-                    try:
-                        args = json.loads(args_raw)
-                    except ValueError:
-                        args = None
-                        invalid_error = "工具参数不是合法的 JSON 对象，请检查参数格式后重试"
-                else:
-                    args = args_raw
-                if invalid_error is None and not isinstance(args, dict):
-                    invalid_error = "工具参数必须是 JSON 对象（字典），请修正参数后重试"
-                entry: dict = {
-                    "id": call_id,
-                    "name": fn["name"],
-                    "arguments": args,
-                }
-                if invalid_error is not None:
-                    entry["invalid_error"] = invalid_error
-                parsed_calls.append(entry)
+            parsed_calls = [_parse_tool_call(idx, item) for idx, item in enumerate(raw_calls)]
         except (ValueError, KeyError, IndexError, TypeError):
             raise RuntimeError("DeepSeek 工具调用返回格式无效") from None
         return {
@@ -283,7 +235,7 @@ class ModelProvider:
             try:
                 self.model_config = DeepSeekConfig.load()
                 self.model_config_error = None
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 self.model_config_error = exc
                 return False
         return True

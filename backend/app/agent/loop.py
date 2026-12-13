@@ -3,6 +3,7 @@
 import asyncio
 import json
 import time
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -30,6 +31,7 @@ PLAN_PROMPT = """你是全能海事智能助手，配备本地海事资料库、
 
 
 def _to_openai_tools(catalog: list[dict]) -> list[dict]:
+    """Deterministically sort tools by name so Layer-1 KV Cache prefix stays stable."""
     return [
         {
             "type": "function",
@@ -39,38 +41,88 @@ def _to_openai_tools(catalog: list[dict]) -> list[dict]:
                 "parameters": item["input_schema"],
             },
         }
-        for item in catalog
+        for item in sorted(catalog, key=lambda item: item["name"])
     ]
 
+
 def _compact_local_docs(docs: list[dict]) -> list[str | dict]:
-    """Omit redundant title when it matches source_file stem to keep system prefix compact."""
+    """Omit redundant title and sort deterministically so Layer-2 session prefix stays cacheable."""
     items: list[str | dict] = []
     for doc in docs:
         source_file = str(doc.get("source_file") or "").strip()
-        title = str(doc.get("title") or "").strip()
         if not source_file:
             continue
-        if not title or title == Path(source_file).stem or title == source_file:
+        title = str(doc.get("title") or "").strip()
+        if not title or title in (source_file, Path(source_file).stem):
             items.append(source_file)
         else:
             items.append({"file": source_file, "title": title})
-    return items
+    return sorted(items, key=lambda item: item if isinstance(item, str) else item["file"])
+
+
+def _is_concurrency_safe(name: str, arguments: dict) -> bool:
+    """参数感知的并发安全判定：Shell 与带 export_csv 写文件的工具均视为有副作用（屏障串行）。"""
+    return name != "native__shell" and not str(arguments.get("export_csv") or "").strip()
+
+
+def _partition_execution_batches(
+    calls: list[dict], indices: list[int]
+) -> list[tuple[bool, list[int]]]:
+    """按原始顺序将调用切分为「只读并发段」与「副作用串行屏障」：(is_parallel, [idx, ...])。"""
+    batches: list[tuple[bool, list[int]]] = []
+    for idx in indices:
+        call = calls[idx]
+        if _is_concurrency_safe(call["name"], call["arguments"]):
+            if batches and batches[-1][0]:
+                batches[-1][1].append(idx)
+            else:
+                batches.append((True, [idx]))
+        else:
+            batches.append((False, [idx]))
+    return batches
+
+
+def _normalize_raw_tool_calls(response: dict, calls: list[dict]) -> list[dict]:
+    """Ensure every assistant tool_call entry carries a deterministic id matching tool_cards."""
+    raw = response.get("raw_tool_calls") or []
+    if len(raw) == len(calls):
+        return [
+            {**item, "id": str(item.get("id") or f"call_{idx}")}
+            if isinstance(item, dict)
+            else item
+            for idx, item in enumerate(raw)
+        ]
+    return [
+        {
+            "id": str(c.get("id") or f"call_{idx}"),
+            "type": "function",
+            "function": {
+                "name": str(c.get("name") or ""),
+                "arguments": (
+                    json.dumps(c.get("arguments"), ensure_ascii=False)
+                    if isinstance(c.get("arguments"), dict)
+                    else str(c.get("arguments") or "{}")
+                ),
+            },
+        }
+        for idx, c in enumerate(calls)
+    ]
 
 
 class AgentLoop:
     """Native Function Calling Agent with parallel tool execution and rolling compaction."""
 
     def __init__(
-            self,
-            tools,
-            client,
-            *,
-            history=None,
-            on_event=None,
-            web_search=True,
-            skills: list[str] | None = None,
-            skill_loader=None,
-            discover_tools=None,
+        self,
+        tools,
+        client,
+        *,
+        history=None,
+        on_event=None,
+        web_search=True,
+        skills: list[str] | None = None,
+        skill_loader=None,
+        discover_tools=None,
     ):
         self.tools = tools
         self.client = client
@@ -101,37 +153,32 @@ class AgentLoop:
         ]
 
     async def _invoke_one(
-            self,
-            name: str,
-            arguments: dict,
-            *,
-            timeout: float = 180.0,
-            semaphore: asyncio.Semaphore | None = None,
+        self,
+        name: str,
+        arguments: dict,
+        *,
+        timeout: float = 180.0,
+        semaphore: asyncio.Semaphore | None = None,
     ) -> tuple[object | None, list[dict], str | None]:
         self.event("tool_running", tool=name, arguments=arguments)
         try:
-            if semaphore is not None:
-                async with semaphore:
-                    output = await asyncio.wait_for(
-                        self.tools.call(name, arguments), timeout=timeout
-                    )
-            else:
+            async with semaphore or nullcontext():
                 output = await asyncio.wait_for(
                     self.tools.call(name, arguments), timeout=timeout
                 )
             return output, tool_sources(output, name), None
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             return None, [], error_message(exc)
 
     async def _execute_batch(
-            self,
-            calls: list[dict],
-            allowed_names: set[str],
-            ctx: AgentContextManager,
-            observations: list[dict],
-            evidence: list[dict],
-            *,
-            remaining_seconds: float = MAX_PLANNER_SECONDS,
+        self,
+        calls: list[dict],
+        allowed_names: set[str],
+        ctx: AgentContextManager,
+        observations: list[dict],
+        evidence: list[dict],
+        *,
+        remaining_seconds: float = MAX_PLANNER_SECONDS,
     ) -> list[tuple[str, dict]]:
         """Validate a batch of tool calls, execute read-only calls in parallel, and record cards."""
         preflight: list[tuple[dict, str | None]] = []
@@ -141,82 +188,80 @@ class AgentLoop:
         for idx, call in enumerate(calls):
             name = call.get("name", "")
             arguments = call.get("arguments")
-            invalid_error = call.get("invalid_error")
-            if invalid_error:
-                preflight.append((call, str(invalid_error)))
-            elif name not in allowed_names or not isinstance(arguments, dict):
-                preflight.append((call, "工具不存在、未被允许或参数格式无效"))
+            error: str | None = None
+            if call.get("invalid_error"):
+                error = str(call["invalid_error"])
             elif not self.web_search and is_web_tool(name):
-                preflight.append((call, "联网搜索已关闭"))
+                error = "联网搜索已关闭"
+            elif name not in allowed_names or not isinstance(arguments, dict):
+                error = "工具不存在、未被允许或参数格式无效"
             elif dup := ctx.check_duplicate(name, arguments):
-                preflight.append((call, dup))
+                error = dup
             else:
                 call_key = json.dumps([name, arguments], sort_keys=True, ensure_ascii=False)
                 if call_key in batch_seen:
-                    preflight.append((call, "同一轮中重复发起了完全相同的工具调用"))
+                    error = "同一轮中重复发起了完全相同的工具调用"
                 else:
                     batch_seen.add(call_key)
-                    preflight.append((call, None))
                     runnable_indices.append(idx)
+            preflight.append((call, error))
 
-        has_shell = any(
-            calls[i]["name"] == "native__shell" for i in runnable_indices
-        )
-        per_call_timeout = min(180.0, max(5.0, remaining_seconds))
+        # 读写分段屏障调度：相邻只读工具并发执行，遇到 Shell 或 export_csv 等写操作则按序串行屏障
+        batch_started = time.monotonic()
+        semaphore = asyncio.Semaphore(4)
         outcomes: dict[int, tuple[object | None, list[dict], str | None]] = {}
 
-        if len(runnable_indices) > 1 and not has_shell:
-            semaphore = asyncio.Semaphore(4)
-            results = await asyncio.gather(
-                *(
-                    self._invoke_one(
+        for is_parallel, group in _partition_execution_batches(calls, runnable_indices):
+            left = remaining_seconds - (time.monotonic() - batch_started)
+            per_call_timeout = min(180.0, max(5.0, left))
+            if is_parallel and len(group) > 1:
+                results = await asyncio.gather(
+                    *(
+                        self._invoke_one(
+                            calls[i]["name"],
+                            calls[i]["arguments"],
+                            timeout=per_call_timeout,
+                            semaphore=semaphore,
+                        )
+                        for i in group
+                    )
+                )
+                outcomes.update(zip(group, results))
+            else:
+                for i in group:
+                    outcomes[i] = await self._invoke_one(
                         calls[i]["name"],
                         calls[i]["arguments"],
                         timeout=per_call_timeout,
-                        semaphore=semaphore,
                     )
-                    for i in runnable_indices
-                )
-            )
-            outcomes = dict(zip(runnable_indices, results))
-        else:
-            for i in runnable_indices:
-                outcomes[i] = await self._invoke_one(
-                    calls[i]["name"],
-                    calls[i]["arguments"],
-                    timeout=per_call_timeout,
-                )
 
         tool_cards: list[tuple[str, dict]] = []
         had_success = False
         for idx, (call, pre_error) in enumerate(preflight):
             call_id = str(call.get("id") or f"call_{idx}")
             name = call.get("name", "")
-            arguments = call.get("arguments") if isinstance(call.get("arguments"), dict) else {}
-            if pre_error is not None:
-                card = ctx.record_step(
-                    name, arguments, error=pre_error, track_failure=False
-                )
-                observations.append({"tool": name, "error": pre_error})
-                tool_cards.append((call_id, card))
-                continue
+            raw_args = call.get("arguments")
+            arguments = raw_args if isinstance(raw_args, dict) else {}
+            output, sources, run_error = (
+                (None, [], None) if pre_error is not None else outcomes[idx]
+            )
+            error = pre_error or run_error
 
-            output, sources, run_error = outcomes[idx]
-            if run_error is not None:
-                card = ctx.record_step(
-                    name, arguments, error=run_error, track_failure=False
-                )
-                observations.append({"tool": name, "error": run_error})
-                self.event("tool_failed", tool=name, error=run_error)
+            if error is not None:
+                card = ctx.record_step(name, arguments, error=error, track_failure=False)
+                observations.append({"tool": name, "error": error})
+                if run_error is not None:
+                    self.event("tool_failed", tool=name, error=run_error)
                 tool_cards.append((call_id, card))
                 continue
 
             # 仅在工具成功执行后记录去重签名，瞬时报错允许下一轮重试
             ctx.mark_called(name, arguments)
-            if name == "native__shell" and isinstance(output, dict):
-                if output.get("exit_code") == 0 and not output.get("timed_out"):
-                    had_success = True
-            else:
+            if name != "native__shell" or (
+                isinstance(output, dict)
+                and output.get("exit_code") == 0
+                and not output.get("timed_out")
+            ):
                 had_success = True
 
             added = (
@@ -255,28 +300,32 @@ class AgentLoop:
     ) -> list[dict]:
         """去重并按容量上限（最多 35 条、总长 60000 字）将原始证据编入 S1/S2... 证据池。"""
         added: list[dict] = []
+        seen = {(s.get("text"), s.get("url")) for s in evidence}
+        total_chars = sum(len(s["text"]) for s in evidence)
+
         for source in sources[:10]:
             text = source.get("text")
             if not isinstance(text, str) or not text.strip():
                 continue
-            if any(
-                s.get("text") == text and s.get("url") == source.get("url")
-                for s in evidence
-            ):
+            key = (text, source.get("url"))
+            if key in seen:
                 continue
-            remaining = 60000 - sum(len(s["text"]) for s in evidence)
+            remaining = 60000 - total_chars
             if len(evidence) >= 35 or remaining < 200:
                 break
+            snippet = text[: min(16000, remaining)]
             item = {
                 **source,
                 "id": f"S{len(evidence) + 1}",
                 "tool": tool_name,
-                "text": text[: min(16000, remaining)],
+                "text": snippet,
             }
-            if len(item["text"]) < len(text):
+            if len(snippet) < len(text):
                 item["truncated"] = True
             evidence.append(item)
             added.append(item)
+            seen.add(key)
+            total_chars += len(snippet)
         return added
 
     @staticmethod
@@ -290,17 +339,9 @@ class AgentLoop:
                     artifacts.append(artifact)
         return artifacts
 
-    def _load_explicit_skills(self, question: str) -> str:
-        """Load only explicitly requested skills (via options or leading `/skill-name`); zero LLM calls."""
-        slash_names, cleaned_question = self.skill_loader.parse_slash_skills(question)
-        requested = [*self.requested_skills, *slash_names]
-        if not requested:
-            self.skill_instructions = ""
-            self.loaded_skills = []
-            self.writer.set_skill_instructions("")
-            return cleaned_question
-
-        selected = self.skill_loader.load_selected(requested)
+    def _load_explicit_skills(self) -> None:
+        """Load explicitly selected skills from options; zero LLM calls."""
+        selected = self.skill_loader.load_selected(self.requested_skills)
         self.loaded_skills = [skill.name for skill, _ in selected]
         self.skill_instructions = "\n\n".join(
             f"[{skill.name}]\n{instructions}" for skill, instructions in selected
@@ -308,18 +349,17 @@ class AgentLoop:
         self.writer.set_skill_instructions(self.skill_instructions)
         for name in self.loaded_skills:
             self.event("skill_loaded", skill=name)
-        return cleaned_question
 
     async def _synthesize(
-            self,
-            question: str,
-            *,
-            direct_reply: str,
-            observations: list[dict],
-            primary_evidence: list[dict],
-            artifacts: list[dict],
-            summary: dict | None,
-            local_knowledge_documents: list | None = None,
+        self,
+        question: str,
+        *,
+        direct_reply: str,
+        observations: list[dict],
+        primary_evidence: list[dict],
+        artifacts: list[dict],
+        summary: dict | None,
+        local_knowledge_documents: list | None = None,
     ) -> tuple[dict, str]:
         """Choose the cleanest final answer path without falsely marking unverified answers as evidence."""
         used_shell = any(
@@ -394,49 +434,66 @@ class AgentLoop:
         return result, ("agent_execution" if used_shell else "direct")
 
     async def _run_tool_loop(
-            self,
-            ctx: AgentContextManager,
-            *,
-            planner_prompt: str,
-            extra_planner_ctx: dict | None,
-            catalog: list[dict],
-            openai_tools: list[dict],
-            allowed_names: set[str],
-            observations: list[dict],
-            evidence: list[dict],
+        self,
+        ctx: AgentContextManager,
+        *,
+        planner_prompt: str,
+        extra_planner_ctx: dict | None,
+        catalog: list[dict],
+        observations: list[dict],
+        evidence: list[dict],
     ) -> str:
-        """核心 ReAct 规划循环：规划 -> 批量/并行执行 -> 追加 tool_turns，直至模型直答或触发熔断上限。"""
-        # 请求开始前固定时间戳，保证同轮工具循环的提示词前缀完全稳定以命中 KV Cache
+        """核心 ReAct 规划循环：规划 -> 批量/并行执行工具 -> 追加 tool_turns，直到模型直接回复或触发熔断。
+
+        Args:
+            ctx: 本轮上下文管理器，维护历史对话、tool_turns、压缩记忆与 token/失败计数。
+            planner_prompt: 静态系统规划提示词（PLAN_PROMPT）。
+            extra_planner_ctx: 附加背景信息（如精简后的本地知识库文档列表）。
+            catalog: 本轮可用工具目录（本地原生 + 已连接的 MCP 工具）。
+            observations: 工具调用摘要列表（就地追加，用于前端展示与最终结果记录）。
+            evidence: 原文证据池（就地追加，供后续严格引文校验使用）。
+
+        Returns:
+            模型直接生成的最终文本回复；若触发熔断/超时/长度截断，则返回空字符串 ""，
+            交由外层 `_synthesize()` 根据已有证据和摘要兜底生成完整回答。
+        """
+        # 1. 循环前准备：固定当前 UTC 时间戳（保同轮多步 KV Cache 命中），并转换工具定义与白名单
         request_time = datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
-        loop_started = time.monotonic()
+        loop_started = time.monotonic()  # 单调时钟，不受系统校时影响，用于精确控制总时长上限
+        openai_tools = _to_openai_tools(catalog)
+        allowed_names = {item["name"] for item in catalog}
 
         while True:
             elapsed = time.monotonic() - loop_started
-            # 守卫1：连续失败熔断（>= 5 轮）与总轮数/总时长硬封顶
-            if ctx.should_halt_for_stagnation():
-                self.event("loop_guard", failures=ctx.consecutive_failures)
-                observations.append(
-                    {"assessment": "连续多次调用失败或重复，已自动停止循环并整理现有结果"}
-                )
-                return ""
-            if len(ctx.tool_turns) >= MAX_PLANNER_ROUNDS or elapsed >= MAX_PLANNER_SECONDS:
-                self.event("loop_guard", failures=ctx.consecutive_failures)
-                observations.append(
-                    {"assessment": "已达到单次任务最大轮次或时长上限，已自动停止循环并整理现有结果"}
-                )
-                return ""
 
-            # 守卫2：超 36000 token 或 24 步时滚动压缩旧步骤，保留最近整轮上下文
+            # 2. 守卫 1（防死循环熔断）：连续多轮失败/重复、超过最大轮数或总耗时封顶时主动停机
+            halt_reason = (
+                "连续多次调用失败或重复，已自动停止循环并整理现有结果"
+                if ctx.should_halt_for_stagnation()
+                else (
+                    "已达到单次任务最大轮次或时长上限，已自动停止循环并整理现有结果"
+                    if len(ctx.tool_turns) >= MAX_PLANNER_ROUNDS or elapsed >= MAX_PLANNER_SECONDS
+                    else None
+                )
+            )
+            if halt_reason:
+                self.event("loop_guard", failures=ctx.consecutive_failures)
+                observations.append({"assessment": halt_reason})
+                return ""  # 返回空串，让外层用已收集到的证据/摘要收尾回答
+
+            # 3. 守卫 2（防上下文溢出）：超 token 或步数阈值时滚动压缩早期工具步骤，并通知前端进入下一规划轮
             await ctx.maybe_compact(self.client, catalog, on_event=self.event)
             self.event("planning", round=len(ctx.tool_turns) + 1)
 
+            # 4. 组装 KV-Cache 友好的 messages：静态 system -> 历史 -> 本轮 user(含时间/技能/问题) -> 历次 tool_turns
             messages = ctx.build_tool_messages(
                 planner_prompt,
                 current_time=request_time,
                 extra_context=extra_planner_ctx,
+                skill_instructions=self.skill_instructions,
             )
             try:
-                # 同步 HTTP 调用丢到线程池执行，避免阻塞 FastAPI 主事件循环；规划阶段固定关闭思考模式
+                # 5. 调大模型做工具规划：同步 HTTP 请求丢到线程池防阻塞事件循环；规划阶段关闭思考模式提速
                 response = await asyncio.to_thread(
                     self.client.complete_with_tools,
                     messages,
@@ -444,22 +501,28 @@ class AgentLoop:
                     thinking=False,
                 )
             except (RuntimeError, ValueError, KeyError, TypeError) as exc:
+                # 单次规划报错不直接崩掉整轮问答：记一次失败并重试下一轮（连续失败会触发上方守卫 1 熔断）
                 message = "工具规划未成功：" + error_message(exc)
                 ctx.record_note(message, is_failure=True)
                 observations.append({"assessment": message})
                 continue
 
+            # 累加本轮 prompt_tokens 与缓存命中统计
             ctx.record_usage(response.get("usage"))
             calls = response.get("tool_calls") or []
+
+            # 6. 退出条件：模型决定不再调工具
             if not calls:
                 if response.get("finish_reason") == "length":
+                    # 回复被 max_tokens 截断不完整，返回空串交由外层 writer 重新生成完整答案
                     observations.append(
                         {"assessment": "规划回复因长度截断，转为完整回答生成"}
                     )
                     return ""
-                # 正常退出：模型不再发起工具调用，直接返回本轮回复文本
+                # 正常结束，返回模型本轮的直接回复文本
                 return (response.get("content") or "").strip()
 
+            # 7. 执行模型请求的一批工具（读写分段屏障调度），按剩余总时长收紧单次超时预算
             remaining_seconds = max(0.0, MAX_PLANNER_SECONDS - (time.monotonic() - loop_started))
             tool_cards = await self._execute_batch(
                 calls,
@@ -469,33 +532,11 @@ class AgentLoop:
                 evidence,
                 remaining_seconds=remaining_seconds,
             )
-            raw_tool_calls = response.get("raw_tool_calls") or []
-            if len(raw_tool_calls) != len(calls):
-                raw_tool_calls = [
-                    {
-                        "id": str(c.get("id") or f"call_{idx}"),
-                        "type": "function",
-                        "function": {
-                            "name": str(c.get("name") or ""),
-                            "arguments": (
-                                json.dumps(c.get("arguments"), ensure_ascii=False)
-                                if isinstance(c.get("arguments"), dict)
-                                else str(c.get("arguments") or "{}")
-                            ),
-                        },
-                    }
-                    for idx, c in enumerate(calls)
-                ]
-            else:
-                raw_tool_calls = [
-                    {**item, "id": str(item.get("id") or f"call_{idx}")}
-                    if isinstance(item, dict)
-                    else item
-                    for idx, item in enumerate(raw_tool_calls)
-                ]
+
+            # 8. 将本轮 assistant(tool_calls) 与对应 tool 返回结果成对追加到 ctx.tool_turns，进入下一轮规划
             ctx.append_tool_turn(
                 response.get("content") or "",
-                raw_tool_calls,
+                _normalize_raw_tool_calls(response, calls),
                 tool_cards,
             )
 
@@ -506,38 +547,31 @@ class AgentLoop:
 
         observations: list[dict] = []
         evidence: list[dict] = []
-        effective_question = self._load_explicit_skills(question)
-        ctx = AgentContextManager.create(effective_question, self.history)
+        self._load_explicit_skills()
+        ctx = AgentContextManager.create(question, self.history)
 
         # 纯寒暄且未指定技能时直接短路回复，省去连接 MCP 与规划开销
-        if not self.loaded_skills and is_greeting(effective_question):
-            result = await self.writer.reply(effective_question)
+        if not self.loaded_skills and is_greeting(question):
+            result = await self.writer.reply(question)
             return self._finalize(
                 result,
                 question=question,
                 route="direct",
                 observations=observations,
                 evidence=evidence,
+                artifacts=[],
                 ctx=ctx,
             )
 
         catalog = await self._discover_catalog()
-        local_docs = await asyncio.to_thread(list_local_knowledge_documents)
-        compact_docs = _compact_local_docs(local_docs)
-        planner_prompt = PLAN_PROMPT
-        if self.skill_instructions:
-            planner_prompt += (
-                "\n\nSelected workflow skills (follow when applicable):\n"
-                + self.skill_instructions
-            )
-
+        compact_docs = _compact_local_docs(
+            await asyncio.to_thread(list_local_knowledge_documents)
+        )
         direct_reply = await self._run_tool_loop(
             ctx,
-            planner_prompt=planner_prompt,
+            planner_prompt=PLAN_PROMPT,
             extra_planner_ctx={"local_knowledge_documents": compact_docs} if compact_docs else None,
             catalog=catalog,
-            openai_tools=_to_openai_tools(catalog),
-            allowed_names={item["name"] for item in catalog},
             observations=observations,
             evidence=evidence,
         )
@@ -546,7 +580,7 @@ class AgentLoop:
         primary_evidence = [s for s in evidence if source_is_primary_enough(s)]
         summary = ctx.synthesis_summary() if ctx.step_count > 0 else None
         result, route = await self._synthesize(
-            effective_question,
+            question,
             direct_reply=direct_reply,
             observations=observations,
             primary_evidence=primary_evidence,
@@ -560,18 +594,20 @@ class AgentLoop:
             route=route,
             observations=observations,
             evidence=evidence,
+            artifacts=artifacts,
             ctx=ctx,
         )
 
     def _finalize(
-            self,
-            result: dict,
-            *,
-            question: str,
-            route: str,
-            observations: list[dict],
-            evidence: list[dict],
-            ctx: AgentContextManager,
+        self,
+        result: dict,
+        *,
+        question: str,
+        route: str,
+        observations: list[dict],
+        evidence: list[dict],
+        ctx: AgentContextManager,
+        artifacts: list[dict] | None = None,
     ) -> dict:
         if result.get("validation") == "passed" and result.get("citations"):
             mode = "evidence"
@@ -586,7 +622,7 @@ class AgentLoop:
             answer_mode=mode,
             tool_calls=observations,
             evidence=evidence,
-            artifacts=self._collect_artifacts(observations),
+            artifacts=artifacts if artifacts is not None else self._collect_artifacts(observations),
             context_stats={
                 "total_steps": ctx.step_count,
                 "compaction_count": ctx.compaction_count,

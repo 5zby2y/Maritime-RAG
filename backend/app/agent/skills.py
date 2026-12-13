@@ -8,7 +8,6 @@ from ..core.config import SKILLS_DIR
 
 MAX_SKILL_BYTES = 64 * 1024
 MAX_SELECTED_SKILLS = 3
-_SLASH_TOKEN = re.compile(r"^/([a-z0-9]+(?:-[a-z0-9]+)*)(?:\s+|$)")
 
 
 @dataclass(frozen=True)
@@ -54,24 +53,6 @@ class SkillLoader:
         if len(content.encode("utf-8")) > MAX_SKILL_BYTES:
             raise ValueError(f"Skill 文件不能超过 {MAX_SKILL_BYTES // 1024} KiB")
         return content
-
-    def parse_slash_skills(self, question: str) -> tuple[list[str], str]:
-        """Extract leading `/skill-name` directives that match discovered skills."""
-        available = {skill.name for skill in self.discover()}
-        if not available:
-            return [], question
-        remaining = question.lstrip()
-        matched: list[str] = []
-        while len(matched) < MAX_SELECTED_SKILLS:
-            m = _SLASH_TOKEN.match(remaining)
-            if not m or m.group(1) not in available:
-                break
-            name = m.group(1)
-            if name not in matched:
-                matched.append(name)
-            remaining = remaining[m.end() :]
-        cleaned = remaining.strip()
-        return matched, cleaned or question
 
     def load_selected(self, names: list[str]) -> list[tuple[Skill, str]]:
         """Deterministically load explicitly requested skills by name (zero LLM calls)."""

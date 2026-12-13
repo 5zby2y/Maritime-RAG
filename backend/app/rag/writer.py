@@ -54,22 +54,19 @@ class AnswerWriter:
     def set_skill_instructions(self, instructions: str) -> None:
         self.skill_instructions = instructions
 
-    def _with_skills(self, prompt: str) -> str:
-        if not self.skill_instructions:
-            return prompt
-        return (
-            prompt
-            + "\n\nSelected workflow skills (follow when applicable):\n"
-            + self.skill_instructions
-        )
-
     async def generate(
         self, question, evidence, *, generated_files=None, execution_summary=None
     ):
         """基于证据生成带逐字 quote 的结构化回答；校验失败时最多自动修复 2 次（保持前缀不变以复用 KV 缓存）。"""
         self.event("generating")
-        prompt = self._with_skills(SYSTEM_PROMPT)
-        inputs = {"question": question, "history": self.history, "evidence": evidence}
+        # 层 1：SYSTEM_PROMPT 保持纯静态（跨用户/跨会话共享缓存）
+        prompt = SYSTEM_PROMPT
+        # 层 3（只追加 history）-> 层 4（本轮 skill / question / evidence / 状态）
+        inputs: dict = {"history": self.history}
+        if self.skill_instructions:
+            inputs["selected_workflow_skills"] = self.skill_instructions
+        inputs["question"] = question
+        inputs["evidence"] = evidence
         if execution_summary:
             inputs["execution_summary"] = execution_summary
         if generated_files:
@@ -126,10 +123,15 @@ class AnswerWriter:
     ) -> dict:
         """Produce a natural ChatGPT-style Markdown answer for direct chat or tool-execution results."""
         self.event("generating")
-        prompt = self._with_skills(REPLY_PROMPT)
-        inputs: dict = {"question": question, "history": self.history}
+        # 层 1：REPLY_PROMPT 保持纯静态；inputs 严格按 层 2(本地文档) -> 层 3(history) -> 层 4(skill/question/本轮数据) 排序
+        prompt = REPLY_PROMPT
+        inputs: dict = {}
         if local_knowledge_documents:
             inputs["local_knowledge_documents"] = local_knowledge_documents
+        inputs["history"] = self.history
+        if self.skill_instructions:
+            inputs["selected_workflow_skills"] = self.skill_instructions
+        inputs["question"] = question
         if execution_summary:
             inputs["execution_summary"] = execution_summary
         if evidence:

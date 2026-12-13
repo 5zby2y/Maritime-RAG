@@ -59,6 +59,17 @@ function createChat() {
     onMissingJob: async error => { const sid = state.session; if (sid) await select(sid); report(error); },
     onFinished: async (job, isCurrent) => {
       if (!isCurrent() || state.phase === 'mutating') return;
+      if (job.status === 'complete' && job.result) {
+        patch({
+          turns: [...state.turns, {...job.result, question: job.question}],
+          job: null,
+          phase: 'ready',
+          status: jobLabel(job),
+          failedQuestion: '',
+        });
+        void refreshSessions().catch(report);
+        return;
+      }
       patch({phase: 'loading'});
       try {
         const turns = await api<Answer[]>('/api/sessions/' + encodeURIComponent(state.session!));
