@@ -55,7 +55,7 @@ def normalize_text(text: str) -> str:
     return text.strip()
 
 
-def _safe_ratio(
+def safe_ratio(
     numerator: float,
     denominator: float,
 ) -> float:
@@ -65,17 +65,17 @@ def _safe_ratio(
     return float(numerator / denominator)
 
 
-def _replacement_ratio(text: str) -> float:
+def replacement_ratio(text: str) -> float:
     if not text:
         return 0.0
 
-    return _safe_ratio(
+    return safe_ratio(
         text.count("\ufffd"),
         len(text),
     )
 
 
-def _normalize_repeated_pattern(text: str) -> str:
+def normalize_repeated_pattern(text: str) -> str:
     text = normalize_text(text).lower().replace("\n", " ")
     text = _PAGE_NUM_RE.sub("<num>", text)
     text = _MULTI_SPACE_RE.sub(" ", text).strip()
@@ -83,7 +83,7 @@ def _normalize_repeated_pattern(text: str) -> str:
     return text
 
 
-def _compact_letters(text: str) -> str:
+def compact_letters(text: str) -> str:
     return re.sub(
         r"[^a-z0-9]+",
         "",
@@ -91,17 +91,17 @@ def _compact_letters(text: str) -> str:
     )
 
 
-def _normalize_title_for_match(text: str) -> str:
+def normalize_title_for_match(text: str) -> str:
     return " ".join(
         "".join(char if char.isalnum() else " " for char in text.casefold()).split()
     )
 
 
-def _looks_like_page_number(text: str) -> bool:
+def looks_like_page_number(text: str) -> bool:
     return _ONLY_PAGE_RE.fullmatch(text.strip()) is not None
 
 
-def _looks_like_caption(text: str) -> bool:
+def looks_like_caption(text: str) -> bool:
     text = text.strip()
     if not text or len(text) > 500:
         return False
@@ -120,7 +120,7 @@ def _looks_like_caption(text: str) -> bool:
     return not re.match(r"^(?:的|所示|中(?:的|所示|显示|表明)|显示|表明)", remainder)
 
 
-def _alphabetic_ratio(text: str) -> float:
+def alphabetic_ratio(text: str) -> float:
     if not text:
         return 0.0
 
@@ -134,7 +134,7 @@ def _alphabetic_ratio(text: str) -> float:
     return alpha / len(visible)
 
 
-def _math_score(text: str) -> float:
+def math_score(text: str) -> float:
     stripped = text.strip()
 
     if not stripped:
@@ -149,3 +149,7 @@ def _math_score(text: str) -> float:
     score = 2.0 * math_chars + 0.3 * digits - 0.15 * alpha
 
     return score / max(len(stripped), 1)
+
+
+def is_han(ch: str) -> bool:
+    return "\u4e00" <= ch <= "\u9fff"

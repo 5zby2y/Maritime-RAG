@@ -8,7 +8,34 @@ import pytest
 
 from backend.app.infra.token_counter import TokenCounter
 from backend.app.ingestion.chunker import chunk_directory, chunk_document
+from backend.app.ingestion.chunking.tables import embedding_text, split_table_row
 from backend.app.ingestion.parser import process_pdf
+
+
+def test_oversized_table_preserves_raw_header_and_cell_offsets():
+    header = "船舶类型" * 100
+    raw = "集装箱船<br>散货船\n" * 60
+    counter = TokenCounter()
+    fragments = list(
+        split_table_row(
+            [header],
+            [raw],
+            row_index=4,
+            prefix="Title",
+            caption="Table 1",
+            counter=counter,
+            max_tokens=256,
+        )
+    )
+    assert all(
+        counter.count(embedding_text("Title", text)) <= 256 for text, _ in fragments
+    )
+    cells = [meta["table_cell_fragments"][0] for _, meta in fragments]
+    assert "".join(cell.get("header_text", "") for cell in cells) == header
+    assert "".join(cell.get("cell_text", "") for cell in cells) == raw
+    for cell in cells:
+        if cell["fragment_kind"] == "value":
+            assert raw[cell["char_start"] : cell["char_end"]] == cell["cell_text"]
 
 
 def test_pdf_to_chunks_keeps_provenance(tmp_path):
