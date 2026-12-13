@@ -16,16 +16,14 @@ from ..core.config import PROJECT_ROOT
 from ..infra.embedding_client import MODEL_NAME
 from ..infra.storage import portable_path, sha256_json, sha256_text
 from ..infra.token_counter import TokenCounter
-from .chunking.tables import (
-    embedding_context,
-    embedding_text,
-    split_table,
-)
+from .chunking.tables import split_table
 from .chunking.units import (
     ChunkerConfig,
     Unit,
     clean_text,
     document_units,
+    embedding_context,
+    embedding_text,
     merge_units,
     unique_items,
 )

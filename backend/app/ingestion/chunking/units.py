@@ -8,6 +8,7 @@ from typing import Any
 
 from ...infra.embedding_client import MODEL_NAME
 from ..cleaner import is_han
+from .sections import SectionState
 
 
 @dataclass
@@ -40,6 +41,24 @@ class Unit:
     caption: str = ""
     formula_group: bool = False
     split_reason: str | None = None
+
+
+def embedding_context(title: str, path: tuple[str, ...]) -> str:
+    # Metadata is complete; embedding context is capped to keep room for content.
+    title = title[:240]
+    section = " > ".join(path)[-300:]
+    return "\n".join(
+        x
+        for x in (
+            f"Title: {title}" if title else "",
+            f"Section: {section}" if section else "",
+        )
+        if x
+    )
+
+
+def embedding_text(context: str, text: str) -> str:
+    return f"{context}\n\n{text}" if context else text
 
 
 def clean_text(text: str, *, equation: bool = False) -> str:
@@ -95,62 +114,6 @@ def _in_table(block, table):
     return overlap / area >= 0.35
 
 
-def _heading_path(path: tuple[str, ...], heading: str) -> tuple[str, ...]:
-    match = re.match(r"^\s*(\d+(?:\.\d+)*)\.?\s*(?=[^\W\d_])", heading)
-    if match:
-        level = len(match.group(1).split("."))
-        # Numeric paths cannot nest under Abstract / Keywords front matter.
-        numeric = [h for h in path if re.match(r"^\d", h)]
-        return tuple(numeric[: level - 1] + [heading])
-    return (heading,)
-
-
-def _is_references(path):
-    return bool(
-        path
-        and re.fullmatch(
-            r"(?:\d+(?:\.\d+)*(?:\.\s*|\s+))?(?:references|bibliography|参考文献)\s*[:：]?",
-            path[-1].strip(),
-            re.IGNORECASE,
-        )
-    )
-
-
-def _is_appendix(heading):
-    # Explicit back-matter headings may follow a bibliography. A citation
-    # mistakenly marked as a heading must never reset bibliography state.
-    return bool(
-        re.match(
-            r"^(?:Appendix|Appendices|Annex|Supplementary (?:material|data|information)|附\s*录)(?:\s|[.:：]|$)",
-            heading,
-            re.IGNORECASE,
-        )
-    )
-
-
-def _is_bare_appendix_label(heading: str) -> bool:
-    return bool(
-        re.fullmatch(
-            r"(?:附\s*录|Appendix|Annex)\s*(?:[一二三四五六七八九十百千万\d]+|[IVXLCDM]+|[A-Z])",
-            heading.strip(),
-            re.IGNORECASE,
-        )
-    )
-
-
-def _is_appendix_subtitle(text: str) -> bool:
-    stripped = text.strip()
-    return (
-        2 <= len(stripped) <= 45
-        and "\n" not in stripped
-        and not re.search(r"[。；！？!?]", stripped)
-        and not re.match(
-            r"^(?:\d+[.．、]|[（(][a-zA-ZivxIVX一二三四五六七八九十\d]+[）)])",
-            stripped,
-        )
-    )
-
-
 def _table_caption(blocks, table):
     y0 = table["bbox"][1]
     captions = [
@@ -166,15 +129,155 @@ def _table_caption(blocks, table):
     )
 
 
+def _plain_page(page, assets, sections: SectionState, units: list[Unit]) -> None:
+    paths = [a["image_path"] for a in assets if a.get("kind") == "scan"]
+    for paragraph in re.split(r"\n\s*\n", page["text"]):
+        kept = [
+            line
+            for line in paragraph.splitlines()
+            if sections.keep_plain_line(clean_text(line))
+        ]
+        if text := clean_text("\n".join(kept)):
+            units.append(
+                Unit(
+                    text,
+                    "text",
+                    sections.path,
+                    [int(page["page_num"])],
+                    image_paths=paths,
+                )
+            )
+
+
+def _append_text(units: list[Unit], unit: Unit, continued: bool) -> None:
+    """Only join continuations on consecutive pages of the same section."""
+    previous = units[-1] if units else None
+    if not (
+        continued
+        and previous
+        and previous.kind == "text"
+        and previous.section_path == unit.section_path
+        and previous.pages[-1] == unit.pages[0] - 1
+    ):
+        units.append(unit)
+        return
+    last, first = previous.text.rstrip(), unit.text.lstrip()
+    join = (
+        last and first and (is_han(last[-1]) or last[-1] in "，、") and is_han(first[0])
+    )
+    previous.text = last + ("" if join else " ") + first
+    previous.pages = unique_items(previous.pages + unit.pages)
+    previous.block_refs.extend(unit.block_refs)
+    previous.image_paths = unique_items(previous.image_paths + unit.image_paths)
+
+
+def _page_assets(assets):
+    figures, equations = {}, {}
+    for asset in assets:
+        index = asset.get("caption_block_index")
+        if asset.get("kind") == "equation":
+            equations.setdefault(index, []).append(asset["image_path"])
+        elif asset.get("kind") == "figure" and asset.get("caption"):
+            figures.setdefault(index, []).append(asset)
+    return figures, equations
+
+
+def _structured_page(
+    page, assets, sections: SectionState, doc_id: str, units: list[Unit]
+) -> None:
+    num = int(page["page_num"])
+    blocks = page.get("blocks", [])
+    tables = page.get("native_tables", [])
+    captions = {int(t["table_index"]): _table_caption(blocks, t) for t in tables}
+    figures, equations = _page_assets(assets)
+    emitted_tables, emitted_figures = set(), set()
+
+    def emit_table(table):
+        idx = int(table["table_index"])
+        if idx in emitted_tables:
+            return
+        emitted_tables.add(idx)
+        units.append(
+            Unit(
+                table.get("markdown", ""),
+                "table",
+                sections.path,
+                [num],
+                table_ids=[f"{doc_id[:16]}:p{num}:table{idx}"],
+                table=table,
+                caption=captions[idx],
+            )
+        )
+
+    for block in blocks:
+        role = block.get("role", "body")
+        text = clean_text(block.get("text", ""), equation=role == "equation")
+        if not text:
+            continue
+        role = sections.consume(text, role, block.get("section_level"))
+        if role is None:
+            continue
+        matched = [t for t in tables if role != "caption" and _in_table(block, t)]
+        if matched:
+            for table in matched:
+                emit_table(table)
+            continue
+        index = block.get("block_index")
+        if index not in figures and role == "caption" and text in captions.values():
+            continue
+        ref = {"page": num, "block_index": index, "bbox": list(_rect(block))}
+        if index in figures:
+            emitted_figures.add(index)
+            units.append(
+                Unit(
+                    text,
+                    "figure",
+                    sections.path,
+                    [num],
+                    block_refs=[ref],
+                    image_paths=[a["image_path"] for a in figures[index]],
+                )
+            )
+            continue
+        ref.update(
+            role=role,
+            column=block.get("column"),
+            region_index=block.get("region_index"),
+        )
+        unit = Unit(
+            text,
+            "text",
+            sections.path,
+            [num],
+            block_refs=[ref],
+            image_paths=equations.get(index, []),
+            formula_group=role == "equation",
+        )
+        _append_text(units, unit, block.get("continued_from_previous_page", False))
+
+    if not sections.visible:
+        return
+    for table in tables:
+        emit_table(table)
+    for index, group in figures.items():
+        if index not in emitted_figures:
+            units.append(
+                Unit(
+                    clean_text(group[0]["caption"]),
+                    "figure",
+                    sections.path,
+                    [num],
+                    image_paths=[a["image_path"] for a in group],
+                )
+            )
+
+
 def document_units(
     data: dict[str, Any], config: ChunkerConfig, doc_id: str
 ) -> tuple[list[Unit], list[dict]]:
     units = []
     skipped = []
-    path = ()
-    heading_levels: dict[int, str] = {}
-    pending_appendix_depth: int | None = None
-    in_references = False
+    sections = SectionState(config.include_references)
     for page in data["pages"]:
         num = int(page["page_num"])
         route = page.get("route", "pymupdf")
@@ -199,235 +302,10 @@ def document_units(
             for a in page.get("image_assets", [])
             if not a.get("error") and a.get("display_in_markdown", True)
         ]
-        blocks = page.get("blocks", [])
-        tables = page.get("native_tables", [])
-        if not blocks and not tables:
-            scan_paths = [a["image_path"] for a in assets if a.get("kind") == "scan"]
-            # Text-only sidecars do not provide geometric role labels.
-            for paragraph in re.split(r"\n\s*\n", page["text"]):
-                # Text-only inputs retain line breaks. Detect only
-                # standalone bibliography/appendix headings, not prose mentions.
-                kept = []
-                for line in paragraph.splitlines():
-                    heading = clean_text(line)
-                    if _is_references((heading,)):
-                        in_references = True
-                        path = (heading,)
-                        continue
-                    if in_references and _is_appendix(heading):
-                        in_references = False
-                        path = (heading,)
-                        continue
-                    if not in_references or config.include_references:
-                        kept.append(line)
-                text = clean_text("\n".join(kept))
-                if text:
-                    units.append(
-                        Unit(text, "text", path, [num], image_paths=scan_paths)
-                    )
-            continue
-        emitted = set()
-        emitted_figures = set()
-        captions_by_block = {}
-        equations_by_block = {}
-        for a in assets:
-            index = a.get("caption_block_index")
-            if a.get("kind") == "equation":
-                equations_by_block.setdefault(index, []).append(a)
-            elif a.get("kind") == "figure" and a.get("caption"):
-                captions_by_block.setdefault(index, []).append(a)
-
-        def emit_table(
-            table: dict[str, Any],
-            *,
-            emitted_ids: set[int] = emitted,
-            page_num: int = num,
-            page_blocks: list[dict[str, Any]] = blocks,
-            section_path: tuple[str, ...],
-        ) -> None:
-            idx = int(table["table_index"])
-            if idx in emitted_ids:
-                return
-            emitted_ids.add(idx)
-            tid = f"{doc_id[:16]}:p{page_num}:table{idx}"
-            units.append(
-                Unit(
-                    table.get("markdown", ""),
-                    "table",
-                    section_path,
-                    [page_num],
-                    table_ids=[tid],
-                    table=table,
-                    caption=_table_caption(page_blocks, table),
-                )
-            )
-
-        for block in blocks:
-            role = block.get("role", "body")
-            index = block.get("block_index")
-            text = clean_text(block.get("text", ""), equation=role == "equation")
-            if not text:
-                continue
-            # A bibliography heading can be labeled as a page title by the
-            # parser; detect it before discarding titles.
-            if role not in {"header", "footer", "masthead"} and _is_references((text,)):
-                in_references = True
-                pending_appendix_depth = None
-                path = (text,)
-                continue
-            if role in {"header", "footer", "masthead", "title"}:
-                continue
-            if in_references:
-                if role == "heading" and _is_appendix(text):
-                    in_references = False
-                elif not config.include_references:
-                    continue
-                elif role == "heading":
-                    # Keep misclassified citation text when explicitly including
-                    # references, while preserving its bibliography attribution.
-                    role = "body"
-            if role == "heading":
-                # PDF parser V9.9 supplies semantic legal-section depth.
-                # Keep the parent headings (treaty -> part -> section -> article),
-                # rather than losing them whenever a new Chinese title appears.
-                pending_appendix_depth = None
-                depth = block.get("section_level")
-                if isinstance(depth, int) and 1 <= depth <= 6:
-                    heading_levels = {
-                        k: v for k, v in heading_levels.items() if k < depth
-                    }
-                    heading_levels[depth] = text
-                    path = tuple(heading_levels[k] for k in sorted(heading_levels))
-                    if _is_bare_appendix_label(text):
-                        pending_appendix_depth = depth
-                else:
-                    num_match = re.match(r"^\s*(\d+(?:\.\d+)*)\.?\s*(?=[^\W\d_])", text)
-                    parent_depths = [
-                        k for k, v in heading_levels.items() if not re.match(r"^\d", v)
-                    ]
-                    if num_match and parent_depths:
-                        eff_depth = max(parent_depths) + len(
-                            num_match.group(1).split(".")
-                        )
-                        heading_levels = {
-                            k: v for k, v in heading_levels.items() if k < eff_depth
-                        }
-                        heading_levels[eff_depth] = text
-                        path = tuple(heading_levels[k] for k in sorted(heading_levels))
-                    else:
-                        heading_levels.clear()
-                        path = _heading_path(path, text)
-                        if _is_bare_appendix_label(text):
-                            heading_levels[1] = text
-                            pending_appendix_depth = 1
-                continue
-            if pending_appendix_depth is not None:
-                target_depth = pending_appendix_depth
-                pending_appendix_depth = None
-                if (
-                    role == "body"
-                    and _is_appendix_subtitle(text)
-                    and target_depth in heading_levels
-                ):
-                    heading_levels[target_depth] = (
-                        f"{heading_levels[target_depth]} - {text}"
-                    )
-                    path = tuple(heading_levels[k] for k in sorted(heading_levels))
-                    continue
-            matched = [t for t in tables if role != "caption" and _in_table(block, t)]
-            if matched:
-                for t in matched:
-                    emit_table(t, section_path=path)
-                continue
-            if index in captions_by_block:
-                group = captions_by_block[index]
-                emitted_figures.add(index)
-                units.append(
-                    Unit(
-                        text,
-                        "figure",
-                        path,
-                        [num],
-                        image_paths=[a["image_path"] for a in group],
-                        block_refs=[
-                            {
-                                "page": num,
-                                "block_index": index,
-                                "bbox": list(_rect(block)),
-                            }
-                        ],
-                    )
-                )
-                continue
-            if role == "caption" and any(
-                _table_caption(blocks, t) == clean_text(text) for t in tables
-            ):
-                continue
-            # Unassociated captions remain searchable text. Logos and decorative
-            # image assets have no useful caption and are not separate chunks.
-            unit = Unit(
-                text,
-                "text",
-                path,
-                [num],
-                block_refs=[
-                    {
-                        "page": num,
-                        "block_index": index,
-                        "bbox": list(_rect(block)),
-                        "role": role,
-                        "column": block.get("column"),
-                        "region_index": block.get("region_index"),
-                    }
-                ],
-                image_paths=[
-                    a["image_path"] for a in equations_by_block.get(index, [])
-                ],
-                formula_group=role == "equation",
-            )
-            # The PDF parser marks genuine paragraph continuations across
-            # pages. Do not insert a paragraph break in the middle of a word.
-            if (
-                block.get("continued_from_previous_page")
-                and units
-                and units[-1].kind == "text"
-                and units[-1].section_path == unit.section_path
-                and units[-1].pages[-1] == num - 1
-            ):
-                previous = units[-1]
-                last = previous.text.rstrip()
-                first = unit.text.lstrip()
-
-                sep = (
-                    ""
-                    if last
-                    and first
-                    and (is_han(last[-1]) or last[-1] in "，、")
-                    and is_han(first[0])
-                    else " "
-                )
-                previous.text = last + sep + first
-                previous.pages = unique_items([*previous.pages, num])
-                previous.block_refs.extend(unit.block_refs)
-                previous.image_paths = unique_items(
-                    [*previous.image_paths, *unit.image_paths]
-                )
-            else:
-                units.append(unit)
-        if not in_references or config.include_references:
-            for t in tables:
-                emit_table(t, section_path=path)
-            for index, group in captions_by_block.items():
-                if index not in emitted_figures:
-                    units.append(
-                        Unit(
-                            clean_text(group[0]["caption"]),
-                            "figure",
-                            path,
-                            [num],
-                            image_paths=[a["image_path"] for a in group],
-                        )
-                    )
+        if page.get("blocks") or page.get("native_tables"):
+            _structured_page(page, assets, sections, doc_id, units)
+        else:
+            _plain_page(page, assets, sections, units)
     return _group_equations(units), skipped
 
 

@@ -1,4 +1,4 @@
-"""Format embedding context and split large table rows within token budgets."""
+"""Split large table rows within token budgets."""
 
 from __future__ import annotations
 
@@ -7,25 +7,7 @@ from collections.abc import Iterator
 from dataclasses import replace
 
 from ...infra.token_counter import TokenCounter
-from .units import Unit
-
-
-def embedding_context(title: str, path: tuple[str, ...]) -> str:
-    # Metadata is complete; embedding context is capped to keep room for content.
-    title = title[:240]
-    section = " > ".join(path)[-300:]
-    return "\n".join(
-        x
-        for x in (
-            f"Title: {title}" if title else "",
-            f"Section: {section}" if section else "",
-        )
-        if x
-    )
-
-
-def embedding_text(context: str, text: str) -> str:
-    return f"{context}\n\n{text}" if context else text
+from .units import Unit, embedding_context, embedding_text
 
 
 def table_markdown(headers, rows):

@@ -8,8 +8,66 @@ import pytest
 
 from backend.app.infra.token_counter import TokenCounter
 from backend.app.ingestion.chunker import chunk_directory, chunk_document
-from backend.app.ingestion.chunking.tables import embedding_text, split_table_row
+from backend.app.ingestion.chunking.tables import split_table_row
+from backend.app.ingestion.chunking.units import (
+    ChunkerConfig,
+    document_units,
+    embedding_text,
+)
 from backend.app.ingestion.parser import process_pdf
+
+
+@pytest.mark.parametrize("include_references", [False, True])
+def test_document_sections_survive_page_breaks_and_bibliography(include_references):
+    def page(num, *blocks):
+        return {
+            "page_num": num,
+            "text": "page",
+            "blocks": [
+                {
+                    "x0": 0,
+                    "y0": i * 20,
+                    "x1": 100,
+                    "y1": i * 20 + 10,
+                    "block_index": i,
+                    **block,
+                }
+                for i, block in enumerate(blocks)
+            ],
+        }
+
+    pages = [
+        page(
+            1,
+            {"text": "第一章", "role": "heading", "section_level": 1},
+            {"text": "1.1 适用范围", "role": "heading"},
+            {"text": "船舶应保持"},
+        ),
+        page(
+            2,
+            {"text": "安全航速", "continued_from_previous_page": True},
+            {"text": "参考文献", "role": "title"},
+            {"text": "来源", "role": "heading"},
+        ),
+        page(
+            3,
+            {"text": "附录 A", "role": "heading", "section_level": 1},
+            {"text": "速度表"},
+            {"text": "附录正文"},
+        ),
+    ]
+    config = ChunkerConfig(include_references=include_references)
+    units, skipped = document_units({"pages": pages}, config, "doc")
+    assert not skipped
+    assert units[0].text == "船舶应保持安全航速"
+    assert units[0].pages == [1, 2]
+    assert units[0].section_path == ("第一章", "1.1 适用范围")
+    assert units[-1].section_path == ("附录 A - 速度表",)
+    assert units[-1].text == "附录正文"
+    assert len(units) == (3 if include_references else 2)
+    if include_references:
+        assert units[1].section_path == ("参考文献",)
+        assert units[1].text == "来源"
 
 
 def test_oversized_table_preserves_raw_header_and_cell_offsets():
