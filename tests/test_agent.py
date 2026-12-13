@@ -6,8 +6,107 @@ from types import SimpleNamespace
 import pytest
 
 from backend.app.agent.context import AgentContextManager
+from backend.app.agent.executor import ToolExecutor
 from backend.app.agent.loop import AgentLoop
 from backend.app.agent.skills import SkillLoader
+
+
+def test_writes_separate_parallel_reads_and_cards_follow_request_order():
+    events = []
+
+    class Tools:
+        async def call(self, name, arguments):
+            i = arguments["i"]
+            events.append(("start", i))
+            await asyncio.sleep(0)
+            events.append(("end", i))
+            return {"sources": [{"text": str(i)}]}
+
+    calls = [{"name": "lookup", "id": f"c{i}", "arguments": {"i": i}} for i in range(4)]
+    calls[2]["arguments"]["export_csv"] = "output.csv"
+    ctx = AgentContextManager.create("test")
+    evidence = []
+    executor = ToolExecutor(Tools(), lambda *args, **kwargs: None, web_search=False)
+    cards = asyncio.run(
+        executor.execute(
+            calls + [calls[0]], {"lookup"}, ctx, [], evidence, remaining_seconds=10
+        )
+    )
+    assert events == [
+        ("start", 0),
+        ("start", 1),
+        ("end", 0),
+        ("end", 1),
+        ("start", 2),
+        ("end", 2),
+        ("start", 3),
+        ("end", 3),
+    ]
+    assert [key for key, _ in cards] == ["c0", "c1", "c2", "c3", "c0"]
+    assert [e["text"] for e in evidence] == ["0", "1", "2", "3"]
+    assert "重复" in cards[-1][1]["error"]
+    assert ctx.consecutive_failures == 0
+
+
+def test_failed_lookup_can_be_retried_once_before_deduplication():
+    from unittest.mock import AsyncMock
+
+    tools = SimpleNamespace(
+        call=AsyncMock(side_effect=[RuntimeError("failed"), {"ok": True}])
+    )
+    executor = ToolExecutor(tools, lambda *args, **kwargs: None, web_search=False)
+    ctx = AgentContextManager.create("test")
+    observations = []
+    for _ in range(3):
+        asyncio.run(
+            executor.execute(
+                [{"name": "lookup", "arguments": {}}],
+                {"lookup"},
+                ctx,
+                observations,
+                [],
+                remaining_seconds=10,
+            )
+        )
+    assert tools.call.await_count == 2
+    assert ["error" in o for o in observations] == [True, False, True]
+
+
+def test_compaction_does_not_reset_planning_limit(monkeypatch):
+    from backend.app.agent import loop
+
+    monkeypatch.setattr(loop, "MAX_PLANNER_ROUNDS", 3)
+    ctx = AgentContextManager.create("test", compact_trigger_tokens=1, recent_window=1)
+    rounds = []
+
+    class Planner:
+        def complete_with_tools(self, *args, **kwargs):
+            if len(rounds) > 3:
+                pytest.fail("Loop exceeded round limit")
+            return {"tool_calls": [{"name": "lookup", "arguments": {"i": len(rounds)}}]}
+
+    class Tools:
+        async def call(self, name, arguments):
+            return {"sources": [{"text": str(arguments["i"])}]}
+
+    def on_event(event):
+        if event["stage"] == "planning":
+            rounds.append(event["round"])
+
+    agent = AgentLoop(Tools(), Planner(), on_event=on_event)
+    asyncio.run(
+        agent._run_tool_loop(
+            ctx,
+            planner_prompt="test",
+            extra_planner_ctx=None,
+            catalog=[{"name": "lookup", "description": "", "input_schema": {}}],
+            observations=[],
+            evidence=[],
+        )
+    )
+    assert ctx.compaction_count > 0
+    assert ctx.compacted_memory["verified_facts"]
+    assert rounds == [1, 2, 3]
 
 
 @pytest.fixture(autouse=True)

@@ -3,7 +3,6 @@
 import asyncio
 import json
 import time
-from contextlib import nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -11,8 +10,8 @@ from ..core.exceptions import error_message
 from ..rag.citation import render_answer
 from ..rag.writer import AnswerWriter
 from ..tools.knowledge_tool import list_local_knowledge_documents
-from ..tools.registry import tool_sources
 from .context import AgentContextManager
+from .executor import ToolExecutor, collect_artifacts
 from .routing import is_greeting, is_web_tool, source_is_primary_enough
 from .skills import SkillLoader
 
@@ -57,29 +56,9 @@ def _compact_local_docs(docs: list[dict]) -> list[str | dict]:
             items.append(source_file)
         else:
             items.append({"file": source_file, "title": title})
-    return sorted(items, key=lambda item: item if isinstance(item, str) else item["file"])
-
-
-def _is_concurrency_safe(name: str, arguments: dict) -> bool:
-    """参数感知的并发安全判定：Shell 与带 export_csv 写文件的工具均视为有副作用（屏障串行）。"""
-    return name != "native__shell" and not str(arguments.get("export_csv") or "").strip()
-
-
-def _partition_execution_batches(
-    calls: list[dict], indices: list[int]
-) -> list[tuple[bool, list[int]]]:
-    """按原始顺序将调用切分为「只读并发段」与「副作用串行屏障」：(is_parallel, [idx, ...])。"""
-    batches: list[tuple[bool, list[int]]] = []
-    for idx in indices:
-        call = calls[idx]
-        if _is_concurrency_safe(call["name"], call["arguments"]):
-            if batches and batches[-1][0]:
-                batches[-1][1].append(idx)
-            else:
-                batches.append((True, [idx]))
-        else:
-            batches.append((False, [idx]))
-    return batches
+    return sorted(
+        items, key=lambda item: item if isinstance(item, str) else item["file"]
+    )
 
 
 def _normalize_raw_tool_calls(response: dict, calls: list[dict]) -> list[dict]:
@@ -130,6 +109,7 @@ class AgentLoop:
         self.on_event = on_event
         self.history = [dict(message) for message in (history or [])[-12:]]
         self.web_search = web_search
+        self.executor = ToolExecutor(tools, self.event, web_search=web_search)
         self.requested_skills = list(skills or [])
         self.skill_loader = skill_loader if skill_loader is not None else SkillLoader()
         self.skill_instructions = ""
@@ -151,193 +131,6 @@ class AgentLoop:
             for item in self.tools.catalog()
             if self.web_search or not is_web_tool(item["name"])
         ]
-
-    async def _invoke_one(
-        self,
-        name: str,
-        arguments: dict,
-        *,
-        timeout: float = 180.0,
-        semaphore: asyncio.Semaphore | None = None,
-    ) -> tuple[object | None, list[dict], str | None]:
-        self.event("tool_running", tool=name, arguments=arguments)
-        try:
-            async with semaphore or nullcontext():
-                output = await asyncio.wait_for(
-                    self.tools.call(name, arguments), timeout=timeout
-                )
-            return output, tool_sources(output, name), None
-        except Exception as exc:  # noqa: BLE001
-            return None, [], error_message(exc)
-
-    async def _execute_batch(
-        self,
-        calls: list[dict],
-        allowed_names: set[str],
-        ctx: AgentContextManager,
-        observations: list[dict],
-        evidence: list[dict],
-        *,
-        remaining_seconds: float = MAX_PLANNER_SECONDS,
-    ) -> list[tuple[str, dict]]:
-        """Validate a batch of tool calls, execute read-only calls in parallel, and record cards."""
-        preflight: list[tuple[dict, str | None]] = []
-        runnable_indices: list[int] = []
-        batch_seen: set[str] = set()
-
-        for idx, call in enumerate(calls):
-            name = call.get("name", "")
-            arguments = call.get("arguments")
-            error: str | None = None
-            if call.get("invalid_error"):
-                error = str(call["invalid_error"])
-            elif not self.web_search and is_web_tool(name):
-                error = "联网搜索已关闭"
-            elif name not in allowed_names or not isinstance(arguments, dict):
-                error = "工具不存在、未被允许或参数格式无效"
-            elif dup := ctx.check_duplicate(name, arguments):
-                error = dup
-            else:
-                call_key = json.dumps([name, arguments], sort_keys=True, ensure_ascii=False)
-                if call_key in batch_seen:
-                    error = "同一轮中重复发起了完全相同的工具调用"
-                else:
-                    batch_seen.add(call_key)
-                    runnable_indices.append(idx)
-            preflight.append((call, error))
-
-        # 读写分段屏障调度：相邻只读工具并发执行，遇到 Shell 或 export_csv 等写操作则按序串行屏障
-        batch_started = time.monotonic()
-        semaphore = asyncio.Semaphore(4)
-        outcomes: dict[int, tuple[object | None, list[dict], str | None]] = {}
-
-        for is_parallel, group in _partition_execution_batches(calls, runnable_indices):
-            left = remaining_seconds - (time.monotonic() - batch_started)
-            per_call_timeout = min(180.0, max(5.0, left))
-            if is_parallel and len(group) > 1:
-                results = await asyncio.gather(
-                    *(
-                        self._invoke_one(
-                            calls[i]["name"],
-                            calls[i]["arguments"],
-                            timeout=per_call_timeout,
-                            semaphore=semaphore,
-                        )
-                        for i in group
-                    )
-                )
-                outcomes.update(zip(group, results))
-            else:
-                for i in group:
-                    outcomes[i] = await self._invoke_one(
-                        calls[i]["name"],
-                        calls[i]["arguments"],
-                        timeout=per_call_timeout,
-                    )
-
-        tool_cards: list[tuple[str, dict]] = []
-        had_success = False
-        for idx, (call, pre_error) in enumerate(preflight):
-            call_id = str(call.get("id") or f"call_{idx}")
-            name = call.get("name", "")
-            raw_args = call.get("arguments")
-            arguments = raw_args if isinstance(raw_args, dict) else {}
-            output, sources, run_error = (
-                (None, [], None) if pre_error is not None else outcomes[idx]
-            )
-            error = pre_error or run_error
-
-            if error is not None:
-                card = ctx.record_step(name, arguments, error=error, track_failure=False)
-                observations.append({"tool": name, "error": error})
-                if run_error is not None:
-                    self.event("tool_failed", tool=name, error=run_error)
-                tool_cards.append((call_id, card))
-                continue
-
-            # 仅在工具成功执行后记录去重签名，瞬时报错允许下一轮重试
-            ctx.mark_called(name, arguments)
-            if name != "native__shell" or (
-                isinstance(output, dict)
-                and output.get("exit_code") == 0
-                and not output.get("timed_out")
-            ):
-                had_success = True
-
-            added = (
-                self._append_evidence(evidence, sources, name)
-                if name != "native__shell"
-                else []
-            )
-            artifacts = (
-                list(output["artifacts"][:10])
-                if isinstance(output, dict) and isinstance(output.get("artifacts"), list)
-                else []
-            )
-            card = ctx.record_step(
-                name,
-                arguments,
-                output=output,
-                sources=added,
-                artifacts=artifacts,
-                track_failure=False,
-            )
-            observation: dict = {"tool": name, "arguments": arguments}
-            if added:
-                observation["sources"] = len(added)
-            if artifacts:
-                observation["artifacts"] = artifacts
-            observations.append(observation)
-            self.event("tool_complete", tool=name, sources=len(added))
-            tool_cards.append((call_id, card))
-
-        ctx.record_round_outcome(had_success=had_success)
-        return tool_cards
-
-    @staticmethod
-    def _append_evidence(
-        evidence: list[dict], sources: list[dict], tool_name: str
-    ) -> list[dict]:
-        """去重并按容量上限（最多 35 条、总长 60000 字）将原始证据编入 S1/S2... 证据池。"""
-        added: list[dict] = []
-        seen = {(s.get("text"), s.get("url")) for s in evidence}
-        total_chars = sum(len(s["text"]) for s in evidence)
-
-        for source in sources[:10]:
-            text = source.get("text")
-            if not isinstance(text, str) or not text.strip():
-                continue
-            key = (text, source.get("url"))
-            if key in seen:
-                continue
-            remaining = 60000 - total_chars
-            if len(evidence) >= 35 or remaining < 200:
-                break
-            snippet = text[: min(16000, remaining)]
-            item = {
-                **source,
-                "id": f"S{len(evidence) + 1}",
-                "tool": tool_name,
-                "text": snippet,
-            }
-            if len(snippet) < len(text):
-                item["truncated"] = True
-            evidence.append(item)
-            added.append(item)
-            seen.add(key)
-            total_chars += len(snippet)
-        return added
-
-    @staticmethod
-    def _collect_artifacts(observations: list[dict]) -> list[dict]:
-        seen = set()
-        artifacts = []
-        for observation in observations:
-            for artifact in observation.get("artifacts", []):
-                if isinstance(artifact, dict) and artifact.get("id") not in seen:
-                    seen.add(artifact.get("id"))
-                    artifacts.append(artifact)
-        return artifacts
 
     def _load_explicit_skills(self) -> None:
         """Load explicitly selected skills from options; zero LLM calls."""
@@ -366,7 +159,9 @@ class AgentLoop:
             obs.get("tool") == "native__shell" and not obs.get("error")
             for obs in observations
         )
-        thinking_enabled = getattr(getattr(self.client, "config", None), "thinking", False)
+        thinking_enabled = getattr(
+            getattr(self.client, "config", None), "thinking", False
+        )
         evidence_issue: tuple[str, str, list[str]] | None = None
 
         # 1. Grounded maritime evidence without shell execution -> strict verbatim-citation writer.
@@ -385,7 +180,9 @@ class AgentLoop:
                             "answer": render_answer(data),
                             "status": data["status"],
                             "validation": "passed",
-                            "citations": [s for s in primary_evidence if s["id"] in ids],
+                            "citations": [
+                                s for s in primary_evidence if s["id"] in ids
+                            ],
                         },
                         "agent_evidence",
                     )
@@ -459,7 +256,9 @@ class AgentLoop:
         """
         # 1. 循环前准备：固定当前 UTC 时间戳（保同轮多步 KV Cache 命中），并转换工具定义与白名单
         request_time = datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
-        loop_started = time.monotonic()  # 单调时钟，不受系统校时影响，用于精确控制总时长上限
+        loop_started = (
+            time.monotonic()
+        )  # 单调时钟，不受系统校时影响，用于精确控制总时长上限
         openai_tools = _to_openai_tools(catalog)
         allowed_names = {item["name"] for item in catalog}
 
@@ -472,7 +271,8 @@ class AgentLoop:
                 if ctx.should_halt_for_stagnation()
                 else (
                     "已达到单次任务最大轮次或时长上限，已自动停止循环并整理现有结果"
-                    if len(ctx.tool_turns) >= MAX_PLANNER_ROUNDS or elapsed >= MAX_PLANNER_SECONDS
+                    if ctx.current_turn_index >= MAX_PLANNER_ROUNDS
+                    or elapsed >= MAX_PLANNER_SECONDS
                     else None
                 )
             )
@@ -483,7 +283,7 @@ class AgentLoop:
 
             # 3. 守卫 2（防上下文溢出）：超 token 或步数阈值时滚动压缩早期工具步骤，并通知前端进入下一规划轮
             await ctx.maybe_compact(self.client, catalog, on_event=self.event)
-            self.event("planning", round=len(ctx.tool_turns) + 1)
+            self.event("planning", round=ctx.current_turn_index + 1)
 
             # 4. 组装 KV-Cache 友好的 messages：静态 system -> 历史 -> 本轮 user(含时间/技能/问题) -> 历次 tool_turns
             messages = ctx.build_tool_messages(
@@ -523,8 +323,10 @@ class AgentLoop:
                 return (response.get("content") or "").strip()
 
             # 7. 执行模型请求的一批工具（读写分段屏障调度），按剩余总时长收紧单次超时预算
-            remaining_seconds = max(0.0, MAX_PLANNER_SECONDS - (time.monotonic() - loop_started))
-            tool_cards = await self._execute_batch(
+            remaining_seconds = max(
+                0.0, MAX_PLANNER_SECONDS - (time.monotonic() - loop_started)
+            )
+            tool_cards = await self.executor.execute(
                 calls,
                 allowed_names,
                 ctx,
@@ -570,13 +372,15 @@ class AgentLoop:
         direct_reply = await self._run_tool_loop(
             ctx,
             planner_prompt=PLAN_PROMPT,
-            extra_planner_ctx={"local_knowledge_documents": compact_docs} if compact_docs else None,
+            extra_planner_ctx={"local_knowledge_documents": compact_docs}
+            if compact_docs
+            else None,
             catalog=catalog,
             observations=observations,
             evidence=evidence,
         )
 
-        artifacts = self._collect_artifacts(observations)
+        artifacts = collect_artifacts(observations)
         primary_evidence = [s for s in evidence if source_is_primary_enough(s)]
         summary = ctx.synthesis_summary() if ctx.step_count > 0 else None
         result, route = await self._synthesize(
@@ -607,7 +411,7 @@ class AgentLoop:
         observations: list[dict],
         evidence: list[dict],
         ctx: AgentContextManager,
-        artifacts: list[dict] | None = None,
+        artifacts: list[dict],
     ) -> dict:
         if result.get("validation") == "passed" and result.get("citations"):
             mode = "evidence"
@@ -622,7 +426,7 @@ class AgentLoop:
             answer_mode=mode,
             tool_calls=observations,
             evidence=evidence,
-            artifacts=artifacts if artifacts is not None else self._collect_artifacts(observations),
+            artifacts=artifacts,
             context_stats={
                 "total_steps": ctx.step_count,
                 "compaction_count": ctx.compaction_count,
