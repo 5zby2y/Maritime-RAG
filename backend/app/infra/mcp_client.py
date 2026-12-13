@@ -69,9 +69,7 @@ class MCPManager:
         self.environment = read_settings()
         return self
 
-    async def ensure_tools(
-        self, suffixes=None, *, exclude_servers=None, on_event=None
-    ):
+    async def ensure_tools(self, suffixes=None, *, exclude_servers=None, on_event=None):
         """Connect only servers advertising tools needed by this answer."""
         excluded = set(exclude_servers or ()) | disabled_mcp_servers()
         for server_name, entry in self.servers.items():
@@ -105,7 +103,7 @@ class MCPManager:
                 discovered = await asyncio.wait_for(
                     asyncio.shield(ready), timeout=CONNECT_TIMEOUT_SECONDS + 5
                 )
-            except Exception as exc:
+            except (TimeoutError, RuntimeError) as exc:
                 if not worker.done():
                     worker.cancel()
                 self.errors[server_name] = error_message(exc)
@@ -158,16 +156,14 @@ class MCPManager:
                         result = await client.call_tool(
                             name, arguments, read_timeout_seconds=TOOL_TIMEOUT_SECONDS
                         )
-                    except Exception as exc:
+                    except Exception as exc:  # noqa: BLE001 - relay client failures to the matching caller
                         if not pending.done():
                             pending.set_exception(exc)
                     else:
                         if not pending.done():
                             pending.set_result(result)
                     pending = None
-        except asyncio.CancelledError:
-            raise
-        except BaseException as exc:
+        except Exception as exc:  # noqa: BLE001 - isolate each MCP server, let cancellation propagate
             failure = RuntimeError("MCP服务异常中断：" + error_message(exc))
             self.errors[server_name] = str(failure)
         finally:
@@ -233,18 +229,13 @@ class MCPManager:
                 if attempt or not item["retry_safe"]:
                     raise
                 await asyncio.sleep(0.5)
-        if result.is_error:
-            raise RuntimeError(
-                "MCP工具执行失败："
-                + "\n".join(
-                    c.text for c in result.content if getattr(c, "type", None) == "text"
-                )[:1000]
-            )
-        if result.structured_content is not None:
+        if not result.is_error and result.structured_content is not None:
             return result.structured_content
         content = "\n".join(
             c.text for c in result.content if getattr(c, "type", None) == "text"
         )
+        if result.is_error:
+            raise RuntimeError("MCP工具执行失败：" + content[:1000])
         try:
             return json.loads(content)
         except ValueError:

@@ -35,9 +35,9 @@ class ChatWorker:
         if not 1 <= len(question) <= 2000:
             raise AppError("问题须为1到2000个字符")
         with self.lock:
-            for jid, job in self.jobs.items() if request_id else ():
-                if (job["session"], job["request_id"]) != (sid, request_id):
-                    continue
+            existing = self._find_request(sid, request_id) if request_id else None
+            if existing:
+                jid, job = existing
                 if (job["question"], job["options"]) != (question, options):
                     raise ConflictError("重复请求的问题或回答设置不一致")
                 return jid
@@ -67,66 +67,49 @@ class ChatWorker:
             ]
             for key in finished[:-MAX_FINISHED_JOBS]:
                 del self.jobs[key]
-        threading.Thread(target=self.execute, args=(job, question), daemon=True).start()
+        threading.Thread(target=self._execute, args=(job,), daemon=True).start()
         return jid
 
-    def execute(self, job, question):
+    async def _answer(self, job):
         def event(value):
             with self.lock:
                 job["events"].append(value)
 
-        async def work():
-            result = None
-            try:
-                with self.lock:
-                    job["loop"], job["task"] = (
-                        asyncio.get_running_loop(),
-                        asyncio.current_task(),
-                    )
-                    if job["cancel_requested"]:
-                        raise asyncio.CancelledError()
-                result = await self.answers.answer(
-                    job["session"],
-                    question,
-                    options=job["options"],
-                    on_event=event,
-                )
-            except asyncio.CancelledError:
-                with self.lock:
-                    if result is not None:
-                        job.update(status="complete", result=result)
-                    elif job["cancel_requested"]:
-                        job.update(status="cancelled")
-                    else:
-                        message = "回答因服务连接异常而中断，请重试。"
-                        job["events"].append(
-                            {"stage": "service_failed", "error": message}
-                        )
-                        job.update(status="failed", error=message)
-            except Exception as exc:
-                with self.lock:
-                    job.update(
-                        status="failed" if result is None else "complete",
-                        error=error_message(exc),
-                        result=result,
-                    )
-            else:
-                with self.lock:
-                    job.update(result=result, status="complete")
-            finally:
-                with self.lock:
-                    job["loop"] = job["task"] = None
-
+        with self.lock:
+            if job["cancel_requested"]:
+                raise asyncio.CancelledError()
+            job.update(loop=asyncio.get_running_loop(), task=asyncio.current_task())
         try:
-            asyncio.run(work())
-        except Exception as exc:
+            result = await self.answers.answer(
+                job["session"],
+                job["question"],
+                options=job["options"],
+                on_event=event,
+            )
+            # A persisted answer wins over cancellation during service teardown.
+            with self.lock:
+                job.update(result=result, status="complete")
+        finally:
+            with self.lock:
+                job["loop"] = job["task"] = None
+
+    def _execute(self, job):
+        try:
+            asyncio.run(self._answer(job))
+        except asyncio.CancelledError:
+            with self.lock:
+                if job["status"] not in ACTIVE_STATUSES:
+                    return
+                if job["cancel_requested"]:
+                    job.update(status="cancelled")
+                else:
+                    message = "回答因服务连接异常而中断，请重试。"
+                    job["events"].append({"stage": "service_failed", "error": message})
+                    job.update(status="failed", error=message)
+        except Exception as exc:  # noqa: BLE001 - publish failures from any answer provider
             with self.lock:
                 if job["status"] in ACTIVE_STATUSES:
-                    job.update(
-                        status="failed", error=error_message(exc), loop=None, task=None
-                    )
-                else:
-                    job["loop"] = job["task"] = None
+                    job.update(status="failed", error=error_message(exc))
 
     def _snapshot(self, jid, job):
         return {"id": jid, **deepcopy({k: job[k] for k in PUBLIC_JOB_FIELDS})}
@@ -145,12 +128,16 @@ class ChatWorker:
                 if job["session"] == sid and job["status"] in ACTIVE_STATUSES
             ]
 
+    def _find_request(self, sid, request_id):
+        for jid, job in reversed(self.jobs.items()):
+            if (job["session"], job["request_id"]) == (sid, request_id):
+                return jid, job
+        return None
+
     def find_job_by_request(self, sid, request_id):
         with self.lock:
-            for jid, job in reversed(self.jobs.items()):
-                if job["session"] == sid and job["request_id"] == request_id:
-                    return self._snapshot(jid, job)
-        return None
+            found = self._find_request(sid, request_id)
+            return self._snapshot(*found) if found else None
 
     def cancel(self, jid):
         with self.lock:
@@ -166,8 +153,8 @@ class ChatWorker:
     def ensure_idle(self, sid):
         with self.lock:
             if any(
-                    j["session"] == sid and j["status"] in ACTIVE_STATUSES
-                    for j in self.jobs.values()
+                j["session"] == sid and j["status"] in ACTIVE_STATUSES
+                for j in self.jobs.values()
             ):
                 raise ConflictError("请先停止生成，等待任务结束后再清空或删除会话")
 

@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import sqlite3
-from unittest.mock import Mock
+import threading
+import time
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -97,6 +100,49 @@ def test_clear_and_append_reset_title_and_keep_turn_metadata_authoritative(tmp_p
         repo.append(sid, "missing", {})
 
 
+def finished_job(worker, jid):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        job = worker.snapshot(jid)
+        if job["status"] not in ("running", "cancelling"):
+            return job
+        time.sleep(0.01)
+    pytest.fail("Job did not finish")
+
+
+@pytest.mark.parametrize("saved", [True, False])
+def test_cancel_respects_already_persisted_answer(saved):
+    started = threading.Event()
+
+    async def answer(*_args, **_kwargs):
+        started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            if saved:
+                return {"turn_id": "1", "answer": "ok"}
+            raise
+
+    worker = ChatWorker(Mock(answer=answer))
+    jid = worker.start("s", "q", request_id="req")
+    assert started.wait(timeout=5)
+    assert worker.find_job_by_request("s", "req")["id"] == jid
+    worker.cancel(jid)
+    job = finished_job(worker, jid)
+    assert job["status"] == ("complete" if saved else "cancelled")
+    assert job["result"] == ({"turn_id": "1", "answer": "ok"} if saved else None)
+    assert not worker.active_jobs("s")
+
+
+@pytest.mark.parametrize("failure", [asyncio.CancelledError(), ValueError("oops")])
+def test_interrupted_provider_is_not_a_user_cancellation(failure):
+    worker = ChatWorker(Mock(answer=AsyncMock(side_effect=failure)))
+    job = finished_job(worker, worker.start("s", "q"))
+    assert job["status"] == "failed"
+    assert job["error"]
+    assert not worker.active_jobs("s")
+
+
 def test_job_manager_caps_finished_jobs_to_15():
     class DummyAnswers:
         async def answer(self, sid, question, *, options=None, on_event=None):
@@ -118,12 +164,6 @@ def test_job_manager_caps_finished_jobs_to_15():
             "cancel_requested": False,
         }
     jid = worker.start("s_new", "新问题")
-    # Wait briefly for daemon thread to finish
-    import time
-
-    for _ in range(50):
-        if worker.snapshot(jid)["status"] == "complete":
-            break
-        time.sleep(0.02)
+    assert finished_job(worker, jid)["status"] == "complete"
     # 15 retained prior finished jobs + 1 newly added job = 16
     assert len(worker.jobs) <= 16
