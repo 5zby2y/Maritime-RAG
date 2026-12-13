@@ -1,12 +1,23 @@
 """Choose a final response path and assemble the public answer payload."""
 
 from dataclasses import dataclass, field
+from urllib.parse import urlsplit
 
 from ..rag.citation import render_answer
 from ..rag.writer import AnswerWriter
 from .context import AgentContextManager
 from .observations import collect_artifacts
-from .routing import source_is_primary_enough
+
+
+def source_is_primary_enough(source: dict) -> bool:
+    if source.get("source_type") == "search_snippet":
+        return False
+    if str(source.get("tool", "")).startswith("deepseek__"):
+        url = source.get("url")
+        if not isinstance(url, str) or urlsplit(url).scheme not in ("http", "https"):
+            return False
+        return source.get("source_type") == "webpage"
+    return True
 
 
 def _grounded_answer(data: dict, ids: list[str], sources: list[dict]) -> dict:

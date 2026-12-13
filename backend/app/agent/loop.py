@@ -1,25 +1,35 @@
 """Orchestrate a single question from tool discovery through answer synthesis."""
 
 import asyncio
+import re
 from datetime import UTC, datetime
 
 from ..core.exceptions import error_message
 from ..rag.writer import AnswerWriter
 from ..tools.knowledge_tool import list_local_knowledge_documents
 from .context import AgentContextManager
-from .executor import ToolExecutor
+from .executor import ToolExecutor, is_web_tool
 from .messages import (
     PLAN_PROMPT,
     compact_local_docs,
     normalize_tool_calls,
     openai_tools,
 )
-from .routing import is_greeting, is_web_tool
 from .skills import SkillLoader
 from .synthesis import AnswerSynthesis
 
 MAX_PLANNER_ROUNDS = 16
 MAX_PLANNER_SECONDS = 240.0
+
+
+GREETING = re.compile(
+    r"(?:你好|您好|嗨|哈喽|早上好|下午好|晚上好|谢谢|多谢|再见|hello|hi|hey|thanks|thank you)[!！。.,，?？\s]*",
+    re.IGNORECASE,
+)
+
+
+def is_greeting(question: str) -> bool:
+    return bool(GREETING.fullmatch(question.strip()))
 
 
 def _halt_reason(

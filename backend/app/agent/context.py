@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import dataclass, field
 from typing import Any
 
 from . import messages
-from .memory import compact_memory
 from .observations import (
     MAX_DATA_PREVIEW_CHARS,
     MAX_SHELL_PREVIEW_CHARS,
@@ -24,6 +24,7 @@ __all__ = [
     "AgentContextManager",
     "build_observation_card",
     "call_signature",
+    "compact_memory",
     "estimate_tokens",
 ]
 
@@ -31,6 +32,7 @@ COMPACT_TRIGGER_TOKENS = 36000
 COMPACT_TRIGGER_STEPS = 24
 RECENT_RAW_WINDOW = 8
 MAX_CONSECUTIVE_FAILURES = 5
+MAX_SUMMARY_CHARS = 8000
 
 
 def call_signature(name: str, arguments: dict) -> str:
@@ -315,3 +317,102 @@ class AgentContextManager:
                 else 0.0
             ),
         }
+
+
+def _str_list(items: Any, *, max_len: int, limit: int) -> list[str]:
+    if not isinstance(items, list):
+        return []
+    return [str(x)[:max_len] for x in items[:limit] if isinstance(x, (str, int, float))]
+
+
+def _deterministic_merge(
+    previous_memory: dict | None, older_steps: list[dict], total: int
+) -> dict[str, Any]:
+    base = dict(previous_memory or {})
+    facts = list(base.get("verified_facts") or [])
+    files = list(base.get("artifacts_and_files") or [])
+    failures = list(base.get("failed_attempts") or [])
+    for item in older_steps:
+        tool = item.get("tool") or "step"
+        step_no = item.get("step")
+        if item.get("error"):
+            failures.append(f"Step {step_no} {tool}: {item['error'][:160]}")
+        elif item.get("note"):
+            failures.append(f"Step {step_no}: {str(item['note'])[:160]}")
+        else:
+            src_ids = [s["id"] for s in item.get("sources") or [] if "id" in s]
+            summary = f"Step {step_no} {tool}"
+            if src_ids:
+                summary += f" -> 证据 {', '.join(src_ids)}"
+            elif item.get("shell"):
+                sh = item["shell"]
+                summary += f" (exit={sh.get('exit_code')})"
+            facts.append(summary)
+        for art in item.get("artifacts") or []:
+            if art.get("name") and art["name"] not in files:
+                files.append(art["name"])
+    merged = {
+        "goal_progress": f"已压缩前 {total} 步结果，继续推进任务。",
+        "verified_facts": facts[-30:],
+        "artifacts_and_files": files[-20:],
+        "failed_attempts": failures[-15:],
+        "open_items": list(base.get("open_items") or []),
+    }
+    return _clamp_memory(merged)
+
+
+def _clamp_memory(memory: dict[str, Any]) -> dict[str, Any]:
+    serialized = json.dumps(memory, ensure_ascii=False)
+    if len(serialized) <= MAX_SUMMARY_CHARS:
+        return memory
+    for key in (
+        "failed_attempts",
+        "verified_facts",
+        "artifacts_and_files",
+        "open_items",
+    ):
+        items = memory.get(key)
+        if isinstance(items, list) and len(items) > 8:
+            memory[key] = items[-8:]
+    return memory
+
+
+async def compact_memory(
+    client, question: str, previous_memory: dict | None, older: list[dict], total: int
+) -> dict:
+    """Summarize evicted turns with a local fallback if the model is unavailable."""
+    try:
+        planner = (
+            getattr(client, "complete_planning_json", None) or client.complete_json
+        )
+        response = await asyncio.to_thread(
+            planner,
+            messages.COMPACT_PROMPT,
+            {
+                "question": question,
+                "previous_memory": previous_memory,
+                "older_steps": older,
+            },
+        )
+        data = response["data"]
+        if not any(
+            k in data for k in ("goal_progress", "verified_facts", "open_items")
+        ):
+            raise ValueError("压缩记忆结构无效")
+        return _clamp_memory(
+            {
+                "goal_progress": str(data.get("goal_progress") or "")[:500],
+                "verified_facts": _str_list(
+                    data.get("verified_facts"), max_len=300, limit=30
+                ),
+                "artifacts_and_files": _str_list(
+                    data.get("artifacts_and_files"), max_len=200, limit=20
+                ),
+                "failed_attempts": _str_list(
+                    data.get("failed_attempts"), max_len=240, limit=15
+                ),
+                "open_items": _str_list(data.get("open_items"), max_len=240, limit=15),
+            }
+        )
+    except Exception:  # noqa: BLE001 - keep a local summary when the provider fails
+        return _deterministic_merge(previous_memory, older, total)

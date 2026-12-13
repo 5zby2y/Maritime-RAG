@@ -7,9 +7,8 @@ from ..core.exceptions import error_message
 from ..tools.registry import tool_sources
 from .context import AgentContextManager
 from .observations import append_evidence, collect_artifacts
-from .routing import is_web_tool
 
-__all__ = ["ToolExecutor", "collect_artifacts"]
+__all__ = ["ToolExecutor", "collect_artifacts", "is_web_tool"]
 
 MAX_CONCURRENT_CALLS = 4
 MAX_TOOL_SECONDS = 180.0
@@ -20,6 +19,10 @@ class _ToolOutcome:
     output: object | None = None
     sources: list[dict] | None = None
     error: str | None = None
+
+
+def is_web_tool(name: str) -> bool:
+    return name.endswith(("__web_search", "__web_fetch"))
 
 
 def _is_concurrency_safe(name: str, arguments: dict) -> bool:
