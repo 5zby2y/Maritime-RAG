@@ -1,12 +1,25 @@
 """Tool validation, ordered execution and recording of evidence and artifacts."""
 
 import asyncio
-import time
+from dataclasses import dataclass
 
 from ..core.exceptions import error_message
 from ..tools.registry import tool_sources
-from .context import AgentContextManager, call_signature
+from .context import AgentContextManager
+from .observations import append_evidence, collect_artifacts
 from .routing import is_web_tool
+
+__all__ = ["ToolExecutor", "collect_artifacts"]
+
+MAX_CONCURRENT_CALLS = 4
+MAX_TOOL_SECONDS = 180.0
+
+
+@dataclass(frozen=True)
+class _ToolOutcome:
+    output: object | None = None
+    sources: list[dict] | None = None
+    error: str | None = None
 
 
 def _is_concurrency_safe(name: str, arguments: dict) -> bool:
@@ -36,51 +49,6 @@ def _partition_execution_batches(
     return batches
 
 
-def _append_evidence(
-    evidence: list[dict], sources: list[dict], tool_name: str
-) -> list[dict]:
-    """去重并按容量上限（最多 35 条、总长 60000 字）将原始证据编入 S1/S2... 证据池。"""
-    added: list[dict] = []
-    seen = {(s.get("text"), s.get("url")) for s in evidence}
-    total_chars = sum(len(s["text"]) for s in evidence)
-
-    for source in sources[:10]:
-        text = source.get("text")
-        if not isinstance(text, str) or not text.strip():
-            continue
-        key = (text, source.get("url"))
-        if key in seen:
-            continue
-        remaining = 60000 - total_chars
-        if len(evidence) >= 35 or remaining < 200:
-            break
-        snippet = text[: min(16000, remaining)]
-        item = {
-            **source,
-            "id": f"S{len(evidence) + 1}",
-            "tool": tool_name,
-            "text": snippet,
-        }
-        if len(snippet) < len(text):
-            item["truncated"] = True
-        evidence.append(item)
-        added.append(item)
-        seen.add(key)
-        total_chars += len(snippet)
-    return added
-
-
-def collect_artifacts(observations: list[dict]) -> list[dict]:
-    seen = set()
-    artifacts = []
-    for observation in observations:
-        for artifact in observation.get("artifacts", []):
-            if isinstance(artifact, dict) and artifact.get("id") not in seen:
-                seen.add(artifact.get("id"))
-                artifacts.append(artifact)
-    return artifacts
-
-
 class ToolExecutor:
     """Run tools within one planning round and record outcomes in request order."""
 
@@ -89,74 +57,101 @@ class ToolExecutor:
         self.event = event
         self.web_search = web_search
 
-    def _validate(self, calls, allowed_names, ctx):
+    def _validate(
+        self, calls: list[dict], allowed_names: set[str], ctx: AgentContextManager
+    ) -> tuple[list[int], dict[int, str]]:
         errors: dict[int, str] = {}
         runnable_indices: list[int] = []
         batch_seen: set[str] = set()
-
         for idx, call in enumerate(calls):
             name = call.get("name", "")
             arguments = call.get("arguments")
-            error: str | None = None
             if call.get("invalid_error"):
                 error = str(call["invalid_error"])
             elif not self.web_search and is_web_tool(name):
                 error = "联网搜索已关闭"
             elif name not in allowed_names or not isinstance(arguments, dict):
                 error = "工具不存在、未被允许或参数格式无效"
-            elif dup := ctx.check_duplicate(name, arguments):
-                error = dup
             else:
-                call_key = call_signature(name, arguments)
-                if call_key in batch_seen:
-                    error = "同一轮中重复发起了完全相同的工具调用"
-                else:
-                    batch_seen.add(call_key)
-                    runnable_indices.append(idx)
-            if error is not None:
+                error = ctx.check_duplicate(name, arguments, batch_seen=batch_seen)
+            if error is None:
+                runnable_indices.append(idx)
+            else:
                 errors[idx] = error
         return runnable_indices, errors
 
     async def _invoke_one(
         self,
-        name: str,
-        arguments: dict,
-        *,
-        timeout: float,
+        call: dict,
         semaphore: asyncio.Semaphore,
-    ) -> tuple[object | None, list[dict], str | None]:
-        self.event("tool_running", tool=name, arguments=arguments)
+        deadline: float,
+    ) -> _ToolOutcome:
+        name, arguments = call["name"], call["arguments"]
         try:
-            async with semaphore:
-                output = await asyncio.wait_for(
-                    self.tools.call(name, arguments), timeout=timeout
-                )
-            return output, tool_sources(output, name), None
-        except Exception as exc:  # noqa: BLE001
-            return None, [], error_message(exc)
+            # Queueing counts against the common deadline. An uncontended semaphore
+            # can be acquired without yielding, so check the clock before dispatch.
+            async with asyncio.timeout_at(deadline) as budget, semaphore:
+                now = asyncio.get_running_loop().time()
+                if now >= deadline:
+                    raise TimeoutError
+                budget.reschedule(min(deadline, now + MAX_TOOL_SECONDS))
+                self.event("tool_running", tool=name, arguments=arguments)
+                output = await self.tools.call(name, arguments)
+            return _ToolOutcome(output, tool_sources(output, name))
+        except Exception as exc:  # noqa: BLE001 - isolate a tool failure, propagate cancellation
+            return _ToolOutcome(error=error_message(exc))
 
-    async def _run(self, calls, runnable_indices, remaining_seconds):
-        # 读写分段屏障调度：相邻只读工具并发执行，遇到 Shell 或 export_csv 等写操作则按序串行屏障
-        batch_started = time.monotonic()
-        semaphore = asyncio.Semaphore(4)
-        outcomes: dict[int, tuple[object | None, list[dict], str | None]] = {}
-
+    async def _run(
+        self, calls: list[dict], runnable_indices: list[int], deadline: float
+    ) -> dict[int, _ToolOutcome]:
+        semaphore = asyncio.Semaphore(MAX_CONCURRENT_CALLS)
+        outcomes: dict[int, _ToolOutcome] = {}
         for group in _partition_execution_batches(calls, runnable_indices):
-            left = remaining_seconds - (time.monotonic() - batch_started)
-            per_call_timeout = min(180.0, max(5.0, left))
             results = await asyncio.gather(
-                *(
-                    self._invoke_one(
-                        calls[i]["name"],
-                        calls[i]["arguments"],
-                        timeout=per_call_timeout,
-                        semaphore=semaphore,
-                    )
-                    for i in group
-                )
+                *(self._invoke_one(calls[i], semaphore, deadline) for i in group)
             )
-            outcomes.update(zip(group, results))
+            outcomes.update(zip(group, results, strict=True))
         return outcomes
+
+    def _record_result(
+        self,
+        call: dict,
+        outcome: _ToolOutcome,
+        ctx: AgentContextManager,
+        observations: list[dict],
+        evidence: list[dict],
+    ) -> dict:
+        """Store returned results in request order for stable evidence IDs."""
+        name, arguments = call["name"], call["arguments"]
+        output = outcome.output
+        ctx.mark_called(name, arguments)
+        added = (
+            append_evidence(evidence, outcome.sources, name)
+            if name != "native__shell" and outcome.sources
+            else []
+        )
+        files = output.get("artifacts") if isinstance(output, dict) else None
+        artifacts = files[:10] if isinstance(files, list) else []
+        card = ctx.record_step(
+            name,
+            arguments,
+            output=output,
+            sources=added,
+            artifacts=artifacts,
+            track_failure=False,
+        )
+        observation = {"tool": name, "arguments": arguments}
+        if added:
+            observation["sources"] = len(added)
+        if artifacts:
+            observation["artifacts"] = artifacts
+        observations.append(observation)
+        if card["status"] == "error":
+            observation["error"] = card["error"]
+            self.event("tool_failed", tool=name, error=card["error"])
+        else:
+            self.event("tool_complete", tool=name, sources=len(added))
+        return card
 
     async def execute(
         self,
@@ -169,66 +164,31 @@ class ToolExecutor:
         remaining_seconds: float,
     ) -> list[tuple[str, dict]]:
         """Validate a batch of tool calls, execute read-only calls in parallel, and record cards."""
+        deadline = asyncio.get_running_loop().time() + remaining_seconds
         runnable, errors = self._validate(calls, allowed_names, ctx)
-        outcomes = await self._run(calls, runnable, remaining_seconds)
+        outcomes = await self._run(calls, runnable, deadline)
         tool_cards: list[tuple[str, dict]] = []
         had_success = False
         for idx, call in enumerate(calls):
-            pre_error = errors.get(idx)
             call_id = str(call.get("id") or f"call_{idx}")
             name = call.get("name", "")
-            raw_args = call.get("arguments")
-            arguments = raw_args if isinstance(raw_args, dict) else {}
-            output, sources, run_error = (
-                (None, [], None) if pre_error is not None else outcomes[idx]
-            )
-            error = pre_error or run_error
-
-            if error is not None:
+            error = errors[idx] if idx in errors else outcomes[idx].error
+            if error is None:
+                card = self._record_result(
+                    call, outcomes[idx], ctx, observations, evidence
+                )
+                had_success |= card["status"] == "ok"
+            else:
+                arguments = call.get("arguments")
                 card = ctx.record_step(
-                    name, arguments, error=error, track_failure=False
+                    name,
+                    arguments if isinstance(arguments, dict) else {},
+                    error=error,
+                    track_failure=False,
                 )
                 observations.append({"tool": name, "error": error})
-                if run_error is not None:
-                    self.event("tool_failed", tool=name, error=run_error)
-                tool_cards.append((call_id, card))
-                continue
-
-            # 仅在工具成功执行后记录去重签名，瞬时报错允许下一轮重试
-            ctx.mark_called(name, arguments)
-            if name != "native__shell" or (
-                isinstance(output, dict)
-                and output.get("exit_code") == 0
-                and not output.get("timed_out")
-            ):
-                had_success = True
-
-            added = (
-                _append_evidence(evidence, sources, name)
-                if name != "native__shell"
-                else []
-            )
-            artifacts = (
-                list(output["artifacts"][:10])
-                if isinstance(output, dict)
-                and isinstance(output.get("artifacts"), list)
-                else []
-            )
-            card = ctx.record_step(
-                name,
-                arguments,
-                output=output,
-                sources=added,
-                artifacts=artifacts,
-                track_failure=False,
-            )
-            observation: dict = {"tool": name, "arguments": arguments}
-            if added:
-                observation["sources"] = len(added)
-            if artifacts:
-                observation["artifacts"] = artifacts
-            observations.append(observation)
-            self.event("tool_complete", tool=name, sources=len(added))
+                if idx in outcomes:
+                    self.event("tool_failed", tool=name, error=error)
             tool_cards.append((call_id, card))
 
         ctx.record_round_outcome(had_success=had_success)

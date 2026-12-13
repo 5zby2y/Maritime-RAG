@@ -48,6 +48,73 @@ def test_writes_separate_parallel_reads_and_cards_follow_request_order():
     assert ctx.consecutive_failures == 0
 
 
+@pytest.mark.parametrize(("seconds", "expected"), [(0, []), (0.1, [0])])
+def test_deadline_prevents_queued_reads_and_later_writes(
+    monkeypatch, seconds, expected
+):
+    monkeypatch.setattr("backend.app.agent.executor.MAX_CONCURRENT_CALLS", 1)
+    started = []
+    running = []
+
+    class Tools:
+        async def call(self, name, arguments):
+            started.append(arguments["i"])
+            await asyncio.Event().wait()
+
+    def event(stage, **details):
+        if stage == "tool_running":
+            running.append(details["arguments"]["i"])
+
+    calls = [
+        {"name": "lookup", "arguments": {"i": 0}},
+        {"name": "lookup", "arguments": {"i": 1}},
+        {"name": "lookup", "arguments": {"i": 2, "export_csv": "file.csv"}},
+        {"name": "native__shell", "arguments": {"i": 3}},
+    ]
+    executor = ToolExecutor(Tools(), event, web_search=False)
+    ctx = AgentContextManager.create("test")
+    cards = asyncio.run(
+        executor.execute(
+            calls, {"lookup", "native__shell"}, ctx, [], [], remaining_seconds=seconds
+        )
+    )
+    assert running == started == expected
+    assert [key for key, _ in cards] == [f"call_{i}" for i in range(4)]
+    assert all("超时" in card["error"] for _, card in cards)
+    assert not ctx.readonly_called
+    assert ctx.consecutive_failures == 1
+
+
+def test_cancelling_tool_batch_propagates_to_caller():
+    started = asyncio.Event()
+
+    class Tools:
+        async def call(self, name, arguments):
+            started.set()
+            await asyncio.Event().wait()
+
+    async def cancel_running_batch():
+        executor = ToolExecutor(Tools(), lambda *args, **kwargs: None, web_search=False)
+        ctx = AgentContextManager.create("test")
+        task = asyncio.create_task(
+            executor.execute(
+                [{"name": "lookup", "arguments": {}}],
+                {"lookup"},
+                ctx,
+                [],
+                [],
+                remaining_seconds=10,
+            )
+        )
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not ctx.working_steps
+
+    asyncio.run(cancel_running_batch())
+
+
 def test_failed_lookup_can_be_retried_once_before_deduplication():
     from unittest.mock import AsyncMock
 
@@ -107,6 +174,31 @@ def test_compaction_does_not_reset_planning_limit(monkeypatch):
     assert ctx.compaction_count > 0
     assert ctx.compacted_memory["verified_facts"]
     assert rounds == [1, 2, 3]
+
+
+def test_planning_errors_consume_the_round_limit(monkeypatch):
+    from unittest.mock import Mock
+
+    monkeypatch.setattr("backend.app.agent.loop.MAX_PLANNER_ROUNDS", 2)
+    events = []
+    planner = Mock()
+    planner.complete_with_tools.side_effect = ValueError("retry")
+    planner.complete_json.return_value = {"data": {"answer": "no progress"}}
+    agent = AgentLoop(Mock(catalog=list), planner, on_event=events.append)
+    asyncio.run(agent.answer("plan"))
+    assert [e["round"] for e in events if e["stage"] == "planning"] == [1, 2]
+    assert planner.complete_with_tools.call_count == 2
+
+
+def test_long_sources_keep_one_id_across_rounds():
+    from backend.app.agent.observations import append_evidence
+
+    evidence = []
+    source = {"url": "a", "text": "x" * 19000}
+    append_evidence(evidence, [source], "search")
+    append_evidence(evidence, [{"text": "b" * 15000}, {"text": "c" * 15000}], "search")
+    assert not append_evidence(evidence, [source], "search")
+    assert len(evidence) == 3
 
 
 @pytest.fixture(autouse=True)

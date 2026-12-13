@@ -1,4 +1,4 @@
-"""Enterprise long-horizon context management: observation slimming, token-budget compaction, and loop guard."""
+"""Per-question history, progress and compaction state for the planner."""
 
 from __future__ import annotations
 
@@ -6,13 +6,30 @@ import json
 from dataclasses import dataclass, field
 from typing import Any
 
+from . import messages
 from .memory import compact_memory
+from .observations import (
+    MAX_DATA_PREVIEW_CHARS,
+    MAX_SHELL_PREVIEW_CHARS,
+    build_observation_card,
+)
+
+__all__ = [
+    "COMPACT_TRIGGER_STEPS",
+    "COMPACT_TRIGGER_TOKENS",
+    "MAX_CONSECUTIVE_FAILURES",
+    "MAX_DATA_PREVIEW_CHARS",
+    "MAX_SHELL_PREVIEW_CHARS",
+    "RECENT_RAW_WINDOW",
+    "AgentContextManager",
+    "build_observation_card",
+    "call_signature",
+    "estimate_tokens",
+]
 
 COMPACT_TRIGGER_TOKENS = 36000
 COMPACT_TRIGGER_STEPS = 24
 RECENT_RAW_WINDOW = 8
-MAX_SHELL_PREVIEW_CHARS = 2400
-MAX_DATA_PREVIEW_CHARS = 3600
 MAX_CONSECUTIVE_FAILURES = 5
 
 
@@ -28,125 +45,6 @@ def estimate_tokens(value: Any) -> int:
     ascii_chars = sum(1 for ch in text if ord(ch) < 128)
     non_ascii = len(text) - ascii_chars
     return int(ascii_chars * 0.28 + non_ascii * 1.45) + 1
-
-
-def _head_tail(text: str, max_chars: int) -> tuple[str, bool]:
-    if len(text) <= max_chars:
-        return text, False
-    head = int(max_chars * 0.65)
-    tail = max_chars - head
-    omitted = len(text) - max_chars
-    return (
-        f"{text[:head]}\n... [已省略中间 {omitted} 字符，完整输出保留在工作区/证据池] ...\n{text[-tail:]}",
-        True,
-    )
-
-
-def _compact_arguments(arguments: dict) -> dict:
-    """Bound large argument values (e.g. inline shell scripts) stored in working_steps."""
-    if not isinstance(arguments, dict):
-        return {}
-    compacted: dict[str, Any] = {}
-    for key, val in arguments.items():
-        if isinstance(val, str) and len(val) > 300:
-            compacted[key], _ = _head_tail(val, 300)
-        else:
-            compacted[key] = val
-    return compacted
-
-
-def _compact_ais_output(output: Any) -> Any:
-    """Drop bulky raw coordinate/row arrays from preview when full data is already exported to CSV."""
-    if not isinstance(output, dict) or not output.get("exported_csv"):
-        return output
-    trimmed = {k: v for k, v in output.items() if k not in ("points", "rows")}
-    trimmed["data_note"] = (
-        f"完整明细已导出至 {output['exported_csv']}，请直接读取该 CSV 处理，无需依赖预览明细"
-    )
-    return trimmed
-
-
-def build_observation_card(
-    step: int,
-    name: str,
-    arguments: dict,
-    *,
-    output: Any = None,
-    sources: list[dict] | None = None,
-    artifacts: list[dict] | None = None,
-    error: str | None = None,
-) -> dict:
-    """Build a bounded working-memory card so large raw tool outputs never flood the planner."""
-    card: dict[str, Any] = {
-        "step": step,
-        "tool": name,
-        "arguments": _compact_arguments(arguments),
-    }
-    if error:
-        card["status"] = "error"
-        card["error"] = error[:600]
-        return card
-
-    card["status"] = "ok"
-    if artifacts:
-        card["artifacts"] = [
-            {"name": a.get("name"), "id": a.get("id")}
-            for a in artifacts[:10]
-            if isinstance(a, dict)
-        ]
-
-    if name == "native__shell" and isinstance(output, dict):
-        stdout, out_cut = _head_tail(
-            str(output.get("stdout") or ""), MAX_SHELL_PREVIEW_CHARS
-        )
-        stderr, err_cut = _head_tail(
-            str(output.get("stderr") or ""), MAX_SHELL_PREVIEW_CHARS // 2
-        )
-        card["shell"] = {
-            "exit_code": output.get("exit_code"),
-            "timed_out": output.get("timed_out", False),
-            "work_dir": output.get("work_dir"),
-            "stdout": stdout,
-            "stderr": stderr,
-            "file_errors": output.get("file_errors") or [],
-            "preview_truncated": out_cut or err_cut or bool(output.get("truncated")),
-        }
-        return card
-
-    is_ais = name.startswith("ais__")
-    if sources:
-        if is_ais:
-            # AIS structured payload is carried in result_preview; keep only lightweight citation refs here.
-            card["sources"] = [
-                {
-                    "id": src["id"],
-                    "title": src.get("title") or src.get("source_file") or name,
-                    "source_type": src.get("source_type"),
-                }
-                for src in sources[:10]
-            ]
-        else:
-            card["sources"] = [
-                {
-                    "id": src["id"],
-                    "title": src.get("title") or src.get("source_file") or name,
-                    "url": src.get("url"),
-                    "source_type": src.get("source_type"),
-                    "pages": src.get("pages"),
-                    "snippet": (src.get("text") or "")[:1000],
-                }
-                for src in sources[:10]
-            ]
-
-    if is_ais or not sources:
-        preview_obj = _compact_ais_output(output) if is_ais else output
-        raw_preview = json.dumps(preview_obj, ensure_ascii=False, default=str)
-        preview, cut = _head_tail(raw_preview, MAX_DATA_PREVIEW_CHARS)
-        card["result_preview"] = preview
-        if cut:
-            card["preview_truncated"] = True
-
-    return card
 
 
 @dataclass
@@ -190,15 +88,21 @@ class AgentContextManager:
             recent_window=recent_window,
         )
 
-    def check_duplicate(self, name: str, arguments: dict) -> str | None:
+    def check_duplicate(
+        self, name: str, arguments: dict, *, batch_seen: set[str] | None = None
+    ) -> str | None:
+        """Reject repeated successful calls and reserve valid calls within this batch."""
         key = call_signature(name, arguments)
         if name == "native__shell":
-            # Allow re-running a shell command after intermediate edits, but block identical back-to-back loops.
+            # After an intervening edit a command may need to run again.
             if key == self.last_call_key:
                 return "连续重复执行了完全相同的 Shell 命令，请根据已有输出调整操作或结束任务"
-            return None
-        if key in self.readonly_called:
+        elif key in self.readonly_called:
             return "完全相同的查询调用已执行过，请直接使用已有结果或调整查询参数"
+        if batch_seen is not None:
+            if key in batch_seen:
+                return "同一轮中重复发起了完全相同的工具调用"
+            batch_seen.add(key)
         return None
 
     def mark_called(self, name: str, arguments: dict) -> None:
@@ -231,15 +135,7 @@ class AgentContextManager:
         card["turn_index"] = self.current_turn_index
         self.working_steps.append(card)
         if track_failure:
-            if error:
-                self.consecutive_failures += 1
-            elif name == "native__shell" and isinstance(output, dict):
-                if output.get("exit_code") == 0 and not output.get("timed_out"):
-                    self.consecutive_failures = 0
-                else:
-                    self.consecutive_failures += 1
-            else:
-                self.consecutive_failures = 0
+            self.record_round_outcome(had_success=card["status"] == "ok")
         return card
 
     def record_round_outcome(self, *, had_success: bool) -> None:
@@ -265,48 +161,28 @@ class AgentContextManager:
         raw_tool_calls: list[dict],
         tool_cards: list[tuple[str, dict]],
     ) -> None:
-        turn: list[dict] = [
-            {
-                "role": "assistant",
-                "content": assistant_content or "",
-                "tool_calls": raw_tool_calls,
-            }
-        ]
-        for call_id, card in tool_cards:
-            # assistant.tool_calls directly above already holds full arguments linked by tool_call_id.
-            tool_payload = {
-                k: v for k, v in card.items() if k not in ("arguments", "turn_index")
-            }
-            turn.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": call_id,
-                    "content": json.dumps(
-                        tool_payload, ensure_ascii=False, default=str
-                    ),
-                }
-            )
-        self.tool_turns.append(turn)
+        self.tool_turns.append(
+            messages.tool_turn(assistant_content, raw_tool_calls, tool_cards)
+        )
         self._tool_turn_ids.append(self.current_turn_index)
         self.current_turn_index += 1
 
     def record_usage(self, usage: dict | None) -> None:
-        if isinstance(usage, dict):
-            prompt_tokens = usage.get("prompt_tokens")
-            if isinstance(prompt_tokens, int) and prompt_tokens > 0:
-                self.last_prompt_tokens = prompt_tokens
-                self.total_prompt_tokens += prompt_tokens
-            completion_tokens = usage.get("completion_tokens")
-            if isinstance(completion_tokens, int) and completion_tokens > 0:
-                self.total_completion_tokens += completion_tokens
-            cache_hit = usage.get("prompt_cache_hit_tokens")
-            if not isinstance(cache_hit, int):
-                details = usage.get("prompt_tokens_details")
-                cache_hit = (
-                    details.get("cached_tokens") if isinstance(details, dict) else 0
-                )
-            if isinstance(cache_hit, int) and cache_hit > 0:
-                self.total_cache_hit_tokens += cache_hit
+        if not isinstance(usage, dict):
+            return
+        prompt_tokens = usage.get("prompt_tokens")
+        if isinstance(prompt_tokens, int) and prompt_tokens > 0:
+            self.last_prompt_tokens = prompt_tokens
+            self.total_prompt_tokens += prompt_tokens
+        completion_tokens = usage.get("completion_tokens")
+        if isinstance(completion_tokens, int) and completion_tokens > 0:
+            self.total_completion_tokens += completion_tokens
+        cache_hit = usage.get("prompt_cache_hit_tokens")
+        if not isinstance(cache_hit, int):
+            details = usage.get("prompt_tokens_details")
+            cache_hit = details.get("cached_tokens") if isinstance(details, dict) else 0
+        if isinstance(cache_hit, int) and cache_hit > 0:
+            self.total_cache_hit_tokens += cache_hit
 
     def build_tool_messages(
         self,
@@ -316,61 +192,23 @@ class AgentContextManager:
         extra_context: dict | None = None,
         skill_instructions: str = "",
     ) -> list[dict]:
-        """按 4 层 KV-Cache 友好顺序拼装消息（变化频率由低到高）：
-        层 1（几乎不变）：静态核心 system_prompt（跨用户/跨会话共享）
-        层 2（单会话不变）：extra_context（本地知识库目录/背景，sort_keys 保证序列化稳定）
-        层 3（只追加不改）：历史对话 history + 本轮追加的 tool_turns
-        层 4（每轮才变）：当前时间 / 临时选中的 Skill / 本轮用户问题 / 末尾循环提醒
-        """
-        # 层 1 + 层 2：静态核心 System Prompt 在前，单会话稳定背景紧随其后
-        system_sections = [system_prompt]
-        if extra_context:
-            system_sections.append(
-                "可用背景信息：\n"
-                + json.dumps(extra_context, ensure_ascii=False, sort_keys=True)
+        """Append turn-specific messages after the stable system and history prefix."""
+        result = [messages.system_message(system_prompt, extra_context)]
+        result.extend(
+            {"role": msg["role"], "content": str(msg.get("content") or "")}
+            for msg in self.history
+            if msg.get("role") in ("user", "assistant")
+        )
+        result.append(
+            messages.question_message(
+                self.question, current_time, skill_instructions, self.compacted_memory
             )
-        messages: list[dict] = [
-            {"role": "system", "content": "\n\n".join(system_sections)}
-        ]
-
-        # 层 3（跨轮只追加）：历史对话按原样顺序放入，不回改旧消息
-        for msg in self.history:
-            role = msg.get("role")
-            if role in ("user", "assistant"):
-                messages.append(
-                    {"role": role, "content": str(msg.get("content") or "")}
-                )
-
-        # 层 4（每轮变化项）：放于 history 之后，确保切换 Skill 或时间变化不打断前 3 层缓存
-        user_sections = [f"当前 UTC 时间：{current_time}"]
-        if skill_instructions:
-            user_sections.append(
-                "已选工作流技能（适用时请严格遵循）：\n" + skill_instructions
-            )
-        user_sections.append(f"用户问题：{self.question}")
-        if self.compacted_memory is not None:
-            user_sections.append(
-                "历史压缩记忆（compacted_memory）：\n"
-                + json.dumps(self.compacted_memory, ensure_ascii=False, sort_keys=True)
-            )
-        messages.append({"role": "user", "content": "\n\n".join(user_sections)})
-
-        # 层 3（本轮只追加）：历次工具调用与结果仅在尾部追加，本轮多步循环共享前缀缓存
+        )
         for turn in self.tool_turns:
-            messages.extend(turn)
-
-        # 层 4（动态状态提醒）：仅追加在最末尾，不污染前文任何已缓存区块
+            result.extend(turn)
         if self.consecutive_failures >= 2:
-            messages.append(
-                {
-                    "role": "user",
-                    "content": (
-                        f"【循环提醒】已连续出现 {self.consecutive_failures} 次失败或无效操作。"
-                        "请切换策略、修正参数，或若问题已无法继续推进，直接停止调用工具并如实说明情况。"
-                    ),
-                }
-            )
-        return messages
+            result.append(messages.retry_message(self.consecutive_failures))
+        return result
 
     def working_tokens(self, catalog: list[dict]) -> int:
         if self.last_prompt_tokens > 0:
@@ -407,6 +245,15 @@ class AgentContextManager:
         kept_ids.reverse()
         return kept_turns, kept_ids, kept_calls
 
+    def _retained_step_start(self, kept_ids: list[int], keep_steps: int) -> int:
+        """Align the retained window with its first full turn, including trailing notes."""
+        if kept_ids:
+            for idx, step in enumerate(self.working_steps):
+                turn = step.get("turn_index")
+                if turn is not None and turn >= kept_ids[0]:
+                    return idx
+        return max(0, len(self.working_steps) - keep_steps)
+
     async def maybe_compact(
         self, client, catalog: list[dict], *, on_event=None
     ) -> bool:
@@ -421,24 +268,11 @@ class AgentContextManager:
             return False
 
         kept_turns, kept_ids, keep_steps = self._select_recent_turns()
-        split_idx: int | None = None
-        if kept_ids:
-            cutoff_turn = kept_ids[0]
-            for idx, step in enumerate(self.working_steps):
-                t_idx = step.get("turn_index")
-                if t_idx is not None and t_idx >= cutoff_turn:
-                    split_idx = idx
-                    break
-        if split_idx is None:
-            if keep_steps >= len(self.working_steps):
-                return False
-            split_idx = len(self.working_steps) - keep_steps
-        if split_idx <= 0:
+        split_idx = self._retained_step_start(kept_ids, keep_steps)
+        if not split_idx:
             return False
         older = self.working_steps[:split_idx]
         recent = self.working_steps[split_idx:]
-        if not older:
-            return False
         if on_event:
             on_event(
                 "compacting_context",
@@ -467,4 +301,17 @@ class AgentContextManager:
             "compaction_count": self.compaction_count,
             "compacted_memory": self.compacted_memory,
             "recent_steps": self.working_steps,
+        }
+
+    def statistics(self) -> dict:
+        return {
+            "total_steps": self.step_count,
+            "compaction_count": self.compaction_count,
+            "prompt_tokens": self.total_prompt_tokens,
+            "cache_hit_tokens": self.total_cache_hit_tokens,
+            "cache_hit_rate": (
+                round(self.total_cache_hit_tokens / self.total_prompt_tokens, 4)
+                if self.total_prompt_tokens > 0
+                else 0.0
+            ),
         }
