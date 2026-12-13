@@ -1,0 +1,81 @@
+"""Exercise search on a single simulated PostgreSQL snapshot without loading a model."""
+
+from unittest.mock import MagicMock, Mock
+
+import pytest
+
+from backend.app.rag import retriever
+
+
+@pytest.fixture
+def engine(monkeypatch):
+    config = MagicMock()
+    cursor = config.connect.return_value.__enter__.return_value.cursor.return_value.__enter__.return_value
+    cursor.fetchone.side_effect = [
+        {"name": "vector", "extversion": "0.8.0"},
+        {
+            "run_id": "r",
+            "model_id": "m",
+            "dimension": 1024,
+            "manifest": {"config": {"model": "m"}, "cache_namespace": "m"},
+        },
+        {"exists": True},
+    ]
+    cursor.fetchall.return_value = []
+    search = retriever.SearchEngine(config)
+    monkeypatch.setattr(search, "_encode_query", Mock(return_value="[0]"))
+    row = {"chunk_id": "a", "document_id": "v", "title": "SOLAS"}
+    monkeypatch.setattr(
+        retriever, "vector_search", Mock(return_value=[dict(row, score=0.8)])
+    )
+    monkeypatch.setattr(
+        retriever, "keyword_search", Mock(return_value=[dict(row, lexical_score=0.3)])
+    )
+    return search, cursor
+
+
+@pytest.mark.parametrize("strategy", ["dense", "lexical", "hybrid"])
+def test_search_channels(engine, strategy):
+    search, _ = engine
+    result = search.search("SOLAS", strategy=strategy, top_k=1, neighbor_window=0)
+    assert search.config.connect.call_count == 1
+    assert result["strategy"] == result["results"][0]["retrieval_method"] == strategy
+    assert result["results"][0]["rank"] == 1
+    assert result["channel_counts"] == {
+        "dense": int(strategy != "lexical"),
+        "lexical": int(strategy != "dense"),
+    }
+    assert bool(result["fusion"]) == (strategy == "hybrid")
+    assert bool(result["lexical_query"]) == (strategy != "dense")
+
+
+def test_hnsw_falls_back_to_exact(engine):
+    search, _ = engine
+    result = search.search(
+        "SOLAS", strategy="dense", mode="hnsw", top_k=2, neighbor_window=0
+    )
+    assert result["mode"] == "exact_fallback"
+    assert [c.kwargs["mode"] for c in retriever.vector_search.call_args_list] == [
+        "hnsw",
+        "exact",
+    ]
+
+
+@pytest.mark.parametrize("strategy", ["lexical", "hybrid"])
+def test_missing_lexical_index(engine, strategy):
+    search, cursor = engine
+    extension, run, _ = cursor.fetchone.side_effect
+    cursor.fetchone.side_effect = [extension, run, None]
+    if strategy == "lexical":
+        with pytest.raises(RuntimeError, match="词法索引"):
+            search.search("SOLAS", strategy=strategy)
+    else:
+        result = search.search("SOLAS", strategy=strategy, neighbor_window=0)
+        assert result["strategy"] == "dense_fallback_no_lexical_index"
+        assert result["results"][0]["retrieval_method"] == "dense"
+        assert result["fusion"] is None
+
+
+def test_hybrid_threshold_applies_to_original_dense_score(engine):
+    search, _ = engine
+    assert search.search("SOLAS", min_score=0.85)["results"] == []
