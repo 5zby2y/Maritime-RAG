@@ -5,8 +5,9 @@ import asyncio
 from ..core.config import CONFIG_DIR
 from ..core.exceptions import error_message
 from ..core.options import AnswerOptions
-from ..infra.llm_client import DeepSeekClient, ModelProvider
+from ..infra.llm_client import DeepSeekClient
 from ..infra.mcp_client import MCPManager
+from ..infra.model_provider import ModelProvider
 from ..tools.native_tools import register_native_tools
 from ..tools.registry import MCPToolAdapter, ToolRegistry
 from .loop import AgentLoop

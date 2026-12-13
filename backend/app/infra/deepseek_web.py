@@ -4,7 +4,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from .llm_client import DeepSeekConfig
+from .model_provider import DeepSeekConfig
 
 
 class DeepSeekWeb:

@@ -16,7 +16,8 @@ class KnowledgeSearchArgs(BaseModel):
 
 
 def search_knowledge(arguments: KnowledgeSearchArgs) -> dict:
-    from ..infra.llm_client import DeepSeekClient, DeepSeekConfig
+    from ..infra.llm_client import DeepSeekClient
+    from ..infra.model_provider import DeepSeekConfig
     from ..rag.citation import prepare_evidence
     from ..rag.comparison import retrieve_evidence
     from ..rag.query_rewrite import is_comparison_question
