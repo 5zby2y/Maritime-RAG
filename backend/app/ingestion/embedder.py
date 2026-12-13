@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import logging
 import shutil
@@ -12,7 +11,8 @@ import tempfile
 import uuid
 from collections.abc import Iterable
 from dataclasses import asdict
-from datetime import datetime, timezone
+from datetime import UTC, datetime
+from itertools import batched
 from pathlib import Path
 from time import perf_counter
 
@@ -26,15 +26,13 @@ from ..infra.embedding_client import (
     BGEBackend,
     EmbeddingBackend,
     EmbeddingConfig,
-    _batches,
-    _close_matrix,
     model_identity,
     normalize_vectors,
-    read_chunks,
     resolve_model,
     runtime_environment,
 )
-from ..infra.storage import atomic_json, sha256_file, sha256_text
+from ..infra.embedding_store import read_chunks
+from ..infra.storage import atomic_json, sha256_file, sha256_json, sha256_text
 from ..infra.token_counter import TokenCounter
 
 logger = logging.getLogger(__name__)
@@ -109,6 +107,14 @@ class VectorCache:
         self.connection.close()
 
 
+def _close_matrix(matrix) -> None:
+    if matrix is not None:
+        try:
+            matrix.flush()
+        finally:
+            matrix._mmap.close()
+
+
 def _snapshot_input(source: Path, destination: Path) -> int:
     seen = set()
     with destination.open("w", encoding="utf-8") as stream:
@@ -175,9 +181,7 @@ def _build_locked(
         lengths = _validate_lengths(chunks, counter, config)
         if identity is None:
             identity = model_identity(resolved, config)
-        namespace = hashlib.sha256(
-            json.dumps(identity, sort_keys=True, ensure_ascii=False).encode()
-        ).hexdigest()
+        namespace = sha256_json(identity)
         if config.cache_enabled:
             cache = VectorCache(root / "cache.sqlite3", namespace, config.dimension)
         matrix = np.lib.format.open_memmap(
@@ -188,7 +192,7 @@ def _build_locked(
         )
         processed = hits = computed = 0
         inference_seconds = 0.0
-        for batch in _batches(read_chunks(chunks), config.work_window):
+        for batch in batched(read_chunks(chunks), config.work_window):
             texts = list(dict.fromkeys(row["embedding_text"] for row in batch))
             vectors = cache.get_many(texts) if cache is not None else {}
             hits += sum(row["embedding_text"] in vectors for row in batch)
@@ -204,10 +208,10 @@ def _build_locked(
                     owned_backend = backend = BGEBackend(resolved, config)
                 # Group similar lengths to reduce padding, but commit every
                 # inference batch so interruption never loses a whole window.
-                for pending in _batches(missing, config.batch_size):
+                for pending in batched(missing, config.batch_size):
                     inference_started = perf_counter()
                     encoded = normalize_vectors(
-                        backend.encode(pending), len(pending), config.dimension
+                        backend.encode(list(pending)), len(pending), config.dimension
                     )
                     inference_seconds += perf_counter() - inference_started
                     vectors.update(zip(pending, encoded))
@@ -238,7 +242,7 @@ def _build_locked(
         matrix = None
         manifest = {
             "embedding_version": EMBEDDING_VERSION,
-            "created_at": datetime.now(timezone.utc).isoformat(),
+            "created_at": datetime.now(UTC).isoformat(),
             "model": config.model_name,
             "resolved_model": str(resolved) if resolved else None,
             "model_identity": identity,

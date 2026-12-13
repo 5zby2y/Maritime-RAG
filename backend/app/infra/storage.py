@@ -27,6 +27,11 @@ def sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def sha256_json(value: dict) -> str:
+    """Keep document IDs and model fingerprints stable across JSON key ordering."""
+    return sha256_text(json.dumps(value, sort_keys=True, ensure_ascii=False))
+
+
 def atomic_json(path: Path, data: dict) -> None:
     """Publish only a flushed file; preserve the previous file on failure."""
     temporary = None

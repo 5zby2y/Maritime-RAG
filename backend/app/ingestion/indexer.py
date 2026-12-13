@@ -7,7 +7,6 @@ Existing identical runs are verified and reused. No embedding model is loaded.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import logging
 import re
@@ -22,8 +21,14 @@ from psycopg.types.json import Jsonb
 from ..core.config import ENV_FILE, PROJECT_ROOT
 from ..infra.db import DatabaseConfig, inspect_database
 from ..infra.document_repo import read_catalog, register_version
-from ..infra.embedding_client import _published_run, read_chunks
-from ..infra.storage import portable_path, resolve_source, sha256_file, sha256_text
+from ..infra.embedding_store import published_run, read_chunks
+from ..infra.storage import (
+    portable_path,
+    resolve_source,
+    sha256_file,
+    sha256_json,
+    sha256_text,
+)
 
 logger = logging.getLogger(__name__)
 CHUNK_COLUMNS = (
@@ -119,7 +124,8 @@ def _chunk_values(row: dict) -> tuple:
     for key in JSON_COLUMNS - {"metadata", "table_headers"}:
         values[key] = row.get(key, [])
         if not isinstance(values[key], list):
-            raise ValueError(f"{row['chunk_id']} 的 {key} 必须为列表")
+            # The CLI handles malformed external JSON as validation failures.
+            raise ValueError(f"{row['chunk_id']} 的 {key} 必须为列表")  # noqa: TRY004
     result = tuple(
         _json(values[key])
         if key in JSON_COLUMNS and values.get(key) is not None
@@ -133,7 +139,7 @@ def _chunk_values(row: dict) -> tuple:
 @contextmanager
 def validated_generation(root: str | Path) -> Iterator[tuple]:
     """Pin current.json once; validate every row before opening a write transaction."""
-    run, manifest = _published_run(root)
+    run, manifest = published_run(root)
     # Read the pinned run directly to avoid a concurrent current.json switch.
     for filename, key in (
         ("chunks.jsonl", "chunks_sha256"),
@@ -149,10 +155,9 @@ def validated_generation(root: str | Path) -> Iterator[tuple]:
     ):
         raise ValueError("数据库要求归一化 float32 1024 维 inner_product 向量")
     identity = manifest.get("model_identity")
-    model_id = hashlib.sha256(
-        json.dumps(identity, sort_keys=True, ensure_ascii=False).encode()
-    ).hexdigest()
-    if not isinstance(identity, dict) or model_id != manifest.get("cache_namespace"):
+    if not isinstance(identity, dict) or sha256_json(identity) != manifest.get(
+        "cache_namespace"
+    ):
         raise ValueError("模型身份与 cache_namespace 不一致")
     vectors = np.load(run / "vectors.npy", mmap_mode="r", allow_pickle=False)
     try:
@@ -313,14 +318,12 @@ def import_vectors(
     *,
     config: DatabaseConfig | None = None,
 ) -> dict:
-    # Report missing local prerequisites before attempting a DB connection.
-    _published_run(embedding_dir)
-    config = config or DatabaseConfig.load()
-    if not inspect_database(config)["ready"]:
-        raise RuntimeError(
-            "数据库未初始化，请先运行 python -m backend.app.cli database --init"
-        )
     with validated_generation(embedding_dir) as (run, manifest, chunks, vectors):
+        config = config or DatabaseConfig.load()
+        if not inspect_database(config)["ready"]:
+            raise RuntimeError(
+                "数据库未初始化，请先运行 python -m backend.app.cli database --init"
+            )
         documents, assets = _documents_and_assets(chunks)
         catalog = read_catalog()
         run_id, model_id = run.name, manifest["cache_namespace"]
@@ -350,9 +353,7 @@ def import_vectors(
             )
             if existing:
                 if existing != expected:
-                    raise RuntimeError(
-                        "该 run_id 已存在但数据或状态不同，未覆盖原批次"
-                    )
+                    raise RuntimeError("该 run_id 已存在但数据或状态不同，未覆盖原批次")
                 _verify_run(cursor, run_id, chunks, vectors)
                 logger.info("该批次已完整入库，跳过重复写入。")
             else:
@@ -440,9 +441,7 @@ def import_vectors(
                         # pgvector accepts its textual representation with exact float32 values.
                         vector = (
                             "["
-                            + ",".join(
-                                str(float(value)) for value in vectors[index]
-                            )
+                            + ",".join(str(float(value)) for value in vectors[index])
                             + "]"
                         )
                         copy.write_row(

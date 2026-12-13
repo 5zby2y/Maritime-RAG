@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import logging
 import os
@@ -15,7 +14,7 @@ from typing import Any
 
 from ..core.config import PROJECT_ROOT
 from ..infra.embedding_client import MODEL_NAME
-from ..infra.storage import portable_path
+from ..infra.storage import portable_path, sha256_json, sha256_text
 from ..infra.token_counter import TokenCounter
 from .chunking.tables import (
     embedding_context,
@@ -184,12 +183,7 @@ def chunk_document(
     source = Path(source_json).resolve()
     metadata = data.get("metadata") or {}
     title = clean_text(metadata.get("title") or Path(data["file_name"]).stem)
-    doc_id = (
-        data.get("sha256")
-        or hashlib.sha256(
-            json.dumps(data, sort_keys=True, ensure_ascii=False).encode()
-        ).hexdigest()
-    )
+    doc_id = data.get("sha256") or sha256_json(data)
     units, skipped = document_units(data, config, doc_id)
     chunks = []
 
@@ -214,7 +208,7 @@ def chunk_document(
             ],
             ensure_ascii=False,
         )
-        cid = f"{doc_id[:16]}_{index:06d}_{hashlib.sha256(signature.encode()).hexdigest()[:12]}"
+        cid = f"{doc_id[:16]}_{index:06d}_{sha256_text(signature)[:12]}"
         image_paths = unique_items(u.image_paths)
         chunks.append(
             {

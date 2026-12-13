@@ -6,8 +6,8 @@ import importlib.metadata
 import json
 import logging
 import os
-from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
+from itertools import batched
 from pathlib import Path
 from time import perf_counter
 from typing import Any, Protocol
@@ -15,6 +15,7 @@ from typing import Any, Protocol
 import numpy as np
 
 from ..core.config import PROJECT_ROOT, read_settings
+from .embedding_store import published_run
 from .model_cache import CACHE_HUB, local_model_path, missing_model_files
 from .storage import sha256_file
 from .token_counter import TokenCounter
@@ -74,44 +75,6 @@ def config_from_manifest(values: dict) -> EmbeddingConfig:
 
 class EmbeddingBackend(Protocol):
     def encode(self, texts: list[str]) -> Any: ...
-
-
-def _close_matrix(matrix) -> None:
-    if matrix is not None:
-        try:
-            matrix.flush()
-        finally:
-            matrix._mmap.close()
-
-
-def read_chunks(path: str | Path) -> Iterator[dict[str, Any]]:
-    """Preserve all provenance fields, use embedding_text before plain text."""
-    with Path(path).open(encoding="utf-8-sig") as stream:
-        for line_number, line in enumerate(stream, 1):
-            if not line.strip():
-                continue
-            try:
-                row = json.loads(line)
-            except json.JSONDecodeError as exc:
-                raise ValueError(f"JSONL 第 {line_number} 行格式错误") from exc
-            if not row.get("chunk_id"):
-                raise ValueError(f"JSONL 第 {line_number} 行缺少 chunk_id")
-            text = (row.get("embedding_text") or row.get("text") or "").strip()
-            if not text:
-                raise ValueError(f"chunk {row['chunk_id']} 文本为空")
-            row["embedding_text"] = text
-            yield row
-
-
-def _batches(rows: Iterable[dict], size: int) -> Iterator[list[dict]]:
-    batch = []
-    for row in rows:
-        batch.append(row)
-        if len(batch) == size:
-            yield batch
-            batch = []
-    if batch:
-        yield batch
 
 
 def normalize_vectors(vectors, rows: int, dimension: int) -> np.ndarray:
@@ -248,8 +211,8 @@ class BGEBackend:
         if not texts:
             return np.empty((0, self.config.dimension), dtype=np.float32)
         result = []
-        for batch in _batches(texts, self.config.batch_size):
-            result.append(self._encode_batch(batch, torch))
+        for batch in batched(texts, self.config.batch_size):
+            result.append(self._encode_batch(list(batch), torch))
         return np.concatenate(result, axis=0)
 
     def _encode_batch(self, texts: list[str], torch) -> np.ndarray:
@@ -303,35 +266,6 @@ class BGEBackend:
                 torch.cuda.empty_cache()
 
 
-def _published_run(output_dir: str | Path) -> tuple[Path, dict]:
-    root = Path(output_dir).expanduser().resolve()
-    if not (root / "current.json").is_file():
-        raise RuntimeError(
-            f"尚无完整发布的向量批次：{root / 'current.json'} 不存在。"
-            "请先运行 python -m backend.app.cli embed --local-only，成功后再运行 "
-            "python -m backend.app.cli import。cache.sqlite3 只是计算缓存，不能直接入库；"
-            "current.json 仅在整批向量生成成功后自动创建，请勿手动创建。"
-        )
-    pointer = json.loads((root / "current.json").read_text(encoding="utf-8"))
-    run = (root / pointer["run"]).resolve()
-    if run.parent != root / "runs":
-        raise ValueError("非法 embedding generation 路径")
-    manifest = json.loads((run / "manifest.json").read_text(encoding="utf-8"))
-    if (
-        not isinstance(manifest.get("rows"), int)
-        or manifest["rows"] < 1
-        or not isinstance(manifest.get("dimension"), int)
-        or manifest["dimension"] < 1
-    ):
-        raise ValueError("manifest 中的向量数量或维度不合法")
-    if (
-        pointer.get("rows") != manifest["rows"]
-        or pointer.get("dimension") != manifest["dimension"]
-    ):
-        raise ValueError("current.json 与 manifest 的向量数量或维度不一致")
-    return run, manifest
-
-
 DEFAULT_EMBEDDING_API_URL = "https://api.siliconflow.cn/v1/embeddings"
 DEFAULT_EMBEDDING_API_MODEL = "BAAI/bge-m3"
 EMBEDDING_API_RETRY_STATUS = frozenset((429, 500, 502, 503, 504))
@@ -368,7 +302,9 @@ class RemoteEmbeddingBackend:
                 )
             except requests.RequestException:
                 if attempt == 2:
-                    raise RuntimeError("云端 Embedding API 请求失败或超时，请检查网络") from None
+                    raise RuntimeError(
+                        "云端 Embedding API 请求失败或超时，请检查网络"
+                    ) from None
                 time.sleep(delay)
                 delay *= 2
                 continue
@@ -376,7 +312,9 @@ class RemoteEmbeddingBackend:
                 try:
                     raw = resp.json()
                     items = sorted(raw["data"], key=lambda x: x.get("index", 0))
-                    vectors = np.asarray([item["embedding"] for item in items], dtype=np.float32)
+                    vectors = np.asarray(
+                        [item["embedding"] for item in items], dtype=np.float32
+                    )
                 except (ValueError, KeyError, TypeError):
                     raise RuntimeError("云端 Embedding API 返回格式无效") from None
                 if vectors.shape != (len(texts), self.dimension):
@@ -425,7 +363,7 @@ class QueryEncoder:
         if manifest is None:
             if output_dir is None:
                 raise ValueError("需要 embedding 输出目录或已固定的 manifest")
-            _, manifest = _published_run(output_dir)
+            _, manifest = published_run(output_dir)
         elif output_dir is not None:
             raise ValueError("output_dir 与 manifest 不能同时指定")
         # A database reader can supply its transaction-pinned manifest without
@@ -482,7 +420,10 @@ class QueryEncoder:
         for text in values:
             if not isinstance(text, str) or not text.strip():
                 raise ValueError("查询为空或不是字符串")
-            if self.counter is not None and self.counter.count(text) > self.config.max_length:
+            if (
+                self.counter is not None
+                and self.counter.count(text) > self.config.max_length
+            ):
                 raise ValueError("查询超过 max_length，未截断文本")
         if self.backend is None:
             self.backend = BGEBackend(self.resolved, self.config)
