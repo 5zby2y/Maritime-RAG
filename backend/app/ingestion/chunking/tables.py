@@ -45,6 +45,112 @@ def _fragment_end(
     return low
 
 
+def _header_fragments(
+    header: str,
+    column: int,
+    row_index: int,
+    label: str,
+    prefix: str,
+    counter: TokenCounter,
+    max_tokens: int,
+) -> Iterator[tuple[str, dict]]:
+    start = 0
+    while start < len(header):
+        end = _fragment_end(header, start, label, prefix, counter, max_tokens)
+        if end == start:
+            raise ValueError(f"表格上下文超过预算：row={row_index}, column={column}")
+        part = header[start:end]
+        yield (
+            label + part,
+            {
+                "column_index": column,
+                "header": header,
+                "fragment_kind": "header",
+                "header_text": part,
+                "header_char_start": start,
+                "header_char_end": end,
+            },
+        )
+        start = end
+
+
+def _value_end(
+    raw: str,
+    start: int,
+    label: str,
+    prefix: str,
+    counter: TokenCounter,
+    max_tokens: int,
+) -> int:
+    if counter.count(embedding_text(prefix, label + raw[start:])) <= max_tokens:
+        return len(raw)
+    end = _fragment_end(raw, start, label, prefix, counter, max_tokens)
+    # Prefer an intact HTML line boundary for extracted numeric cells.
+    minimum = (end - start) * 0.65
+    breaks = re.finditer(r"<br\s*/?>|\n", raw[start:end], re.IGNORECASE)
+    end = max((start + m.end() for m in breaks if m.end() >= minimum), default=end)
+    while (
+        end > start
+        and counter.count(embedding_text(prefix, label + raw[start:end])) > max_tokens
+    ):
+        end -= 1
+    return end
+
+
+def _cell_fragments(
+    header: str,
+    raw: str,
+    *,
+    row_index: int,
+    column: int,
+    prefix: str,
+    caption: str,
+    counter: TokenCounter,
+    max_tokens: int,
+) -> Iterator[tuple[str, dict]]:
+    context = f"{caption}Extracted table row {row_index + 1}, column {column + 1}: "
+    label = f"{context}{header}\nCell fragment; merged-cell values are not aligned to other columns.\n"
+    if counter.count(embedding_text(prefix, label)) > max_tokens - 32:
+        yield from _header_fragments(
+            header,
+            column,
+            row_index,
+            context + "HEADER fragment\n",
+            prefix,
+            counter,
+            max_tokens,
+        )
+        label = (
+            context
+            + "VALUE fragment\nHeader is split separately; merged-cell values are not realigned.\n"
+        )
+
+    # An empty cell still has a column and must remain reconstructible.
+    start = 0
+    while True:
+        end = _value_end(raw, start, label, prefix, counter, max_tokens)
+        if end == start and (
+            raw or counter.count(embedding_text(prefix, label)) > max_tokens
+        ):
+            raise ValueError(
+                f"表格列标题或图注超过预算：row={row_index}, column={column}，请缩短上下文或增加 max_tokens"
+            )
+        yield (
+            label + raw[start:end],
+            {
+                "column_index": column,
+                "header": header,
+                "fragment_kind": "value",
+                "char_start": start,
+                "char_end": end,
+                "cell_text": raw[start:end],
+            },
+        )
+        if end == len(raw):
+            break
+        start = end
+
+
 def split_table_row(
     headers,
     row,
@@ -63,106 +169,21 @@ def split_table_row(
     """
     fragments = []
     for column, value in enumerate(row):
-        raw = str(value if value is not None else "")
         header = (
             str(headers[column]) if column < len(headers) else f"Column_{column + 1}"
         )
-        full_label = (
-            f"Extracted table row {row_index + 1}, column {column + 1}: {header}\n"
-            "Cell fragment; merged-cell values are not aligned to other columns.\n"
-        )
-        long_header = (
-            counter.count(embedding_text(prefix, caption + full_label))
-            > max_tokens - 32
-        )
-        if long_header:
-            # Abnormally merged headers can exceed the entire budget too.
-            # Preserve their text as separately labeled fragments rather than
-            # repeat it verbatim in each value fragment or discard it.
-            header_label = f"Extracted table row {row_index + 1}, column {column + 1}: HEADER fragment\n"
-            header_start = 0
-            while header_start < len(header):
-                end = _fragment_end(
-                    header,
-                    header_start,
-                    caption + header_label,
-                    prefix,
-                    counter,
-                    max_tokens,
-                )
-                if end == header_start:
-                    raise ValueError(
-                        f"表格上下文超过预算：row={row_index}, column={column}"
-                    )
-                part = header[header_start:end]
-                fragments.append(
-                    (
-                        caption + header_label + part,
-                        {
-                            "column_index": column,
-                            "header": header,
-                            "fragment_kind": "header",
-                            "header_text": part,
-                            "header_char_start": header_start,
-                            "header_char_end": end,
-                        },
-                    )
-                )
-                header_start = end
-        start = 0
-        while start < len(raw) or (not raw and start == 0):
-            label = (
-                (
-                    f"Extracted table row {row_index + 1}, column {column + 1}: VALUE fragment\n"
-                    "Header is split separately; merged-cell values are not realigned.\n"
-                )
-                if long_header
-                else full_label
+        fragments.extend(
+            _cell_fragments(
+                header,
+                str(value if value is not None else ""),
+                row_index=row_index,
+                column=column,
+                prefix=prefix,
+                caption=caption,
+                counter=counter,
+                max_tokens=max_tokens,
             )
-
-            def render(end, *, _label=label, _raw=raw, _start=start):
-                return caption + _label + _raw[_start:end]
-
-            if counter.count(embedding_text(prefix, render(len(raw)))) <= max_tokens:
-                end = len(raw)
-            else:
-                end = _fragment_end(
-                    raw, start, caption + label, prefix, counter, max_tokens
-                )
-                # Prefer an intact HTML line boundary for extracted numeric cells.
-                breaks = list(
-                    re.finditer(r"<br\s*/?>|\n", raw[start:end], re.IGNORECASE)
-                )
-                suitable = [
-                    start + m.end() for m in breaks if m.end() >= (end - start) * 0.65
-                ]
-                if suitable:
-                    end = suitable[-1]
-                while (
-                    end > start
-                    and counter.count(embedding_text(prefix, render(end))) > max_tokens
-                ):
-                    end -= 1
-                if end == start:
-                    raise ValueError(
-                        f"表格列标题或图注超过预算：row={row_index}, column={column}，请缩短上下文或增加 max_tokens"
-                    )
-            fragments.append(
-                (
-                    render(end),
-                    {
-                        "column_index": column,
-                        "header": header,
-                        "fragment_kind": "value",
-                        "char_start": start,
-                        "char_end": end,
-                        "cell_text": raw[start:end],
-                    },
-                )
-            )
-            if end == len(raw):
-                break
-            start = end
+        )
     total = len(fragments)
     for index, (text, cell) in enumerate(fragments):
         yield (

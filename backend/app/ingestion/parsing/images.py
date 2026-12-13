@@ -355,6 +355,107 @@ def _export_vector_figures(
             logger.exception("矢量图导出失败 | page=%s", parsed.page_num)
 
 
+def _render_crop(
+    page: pymupdf.Page, asset: ImageAsset, assets_dir: Path, scan_dpi: int
+) -> None:
+    asset.extraction_method = "rendered_crop"
+    try:
+        clip = pymupdf.Rect(asset.bbox) * page.rotation_matrix
+        pixmap = page.get_pixmap(dpi=scan_dpi, clip=clip, alpha=False)
+        pixmap.save(assets_dir / Path(asset.image_path).name)
+        asset.width, asset.height = pixmap.width, pixmap.height
+    except (RuntimeError, ValueError, OSError) as fallback_exc:
+        asset.error = str(fallback_exc)
+        logger.exception(
+            "图片导出失败 | page=%s | image=%s", asset.page_num, asset.image_index
+        )
+
+
+def _export_scan(
+    page: pymupdf.Page, parsed: Any, assets_dir: Path, scan_dpi: int
+) -> None:
+    name = f"page_{parsed.page_num:03d}_scan.png"
+    scan = ImageAsset(
+        parsed.page_num,
+        0,
+        tuple(page.rect * page.derotation_matrix),
+        f"assets/{name}",
+        kind="scan",
+        extraction_method="rendered_page",
+    )
+    parsed.image_assets.append(scan)
+    try:
+        pixmap = page.get_pixmap(dpi=scan_dpi, alpha=False)
+        pixmap.save(assets_dir / name)
+        scan.width, scan.height = pixmap.width, pixmap.height
+    except Exception as exc:
+        scan.error = str(exc)
+        logger.exception("扫描页导出失败 | page=%s", parsed.page_num)
+
+
+def _export_rasters(
+    pdf: pymupdf.Document,
+    page: pymupdf.Page,
+    parsed: Any,
+    assets_dir: Path,
+    scan_dpi: int,
+    *,
+    is_scan: bool,
+) -> None:
+    infos = page.get_image_info(xrefs=True)
+    masks = {item[0]: item[1] for item in page.get_images(full=True)}
+    inline_images = None
+    for index, info in enumerate(infos, start=1):
+        bbox = tuple(float(v) for v in info["bbox"])
+        name = f"page_{parsed.page_num:03d}_img_{index:02d}"
+        asset = ImageAsset(
+            parsed.page_num,
+            index,
+            bbox,
+            f"assets/{name}.png",
+            kind="scan_source" if is_scan else "image",
+            xref=info.get("xref", 0),
+            transform=tuple(info["transform"]),
+        )
+        parsed.image_assets.append(asset)
+        try:
+            if asset.xref:
+                raw = pdf.extract_image(asset.xref)
+                if not raw or not raw.get("image"):
+                    raise ValueError(f"Cannot extract xref {asset.xref}")
+            else:
+                if inline_images is None:
+                    inline_images = {
+                        b["number"]: b
+                        for b in page.get_text("dict")["blocks"]
+                        if b["type"] == 1
+                    }
+                raw = inline_images[info["number"]]
+            pixmap = pymupdf.Pixmap(raw["image"])
+            if asset.xref and masks.get(asset.xref):
+                mask = pymupdf.Pixmap(pdf, masks[asset.xref])
+                pixmap = pymupdf.Pixmap(pixmap, mask)
+            if pixmap.colorspace and pixmap.colorspace.n != 3:
+                pixmap = pymupdf.Pixmap(pymupdf.csRGB, pixmap)
+            pixmap.save(assets_dir / f"{name}.png")
+            asset.width, asset.height = pixmap.width, pixmap.height
+            # Clean only earlier source copies for this exact image,
+            # after confirming its replacement PNG is readable.
+            pymupdf.Pixmap(assets_dir / f"{name}.png")
+            for source_copy in assets_dir.glob(f"{name}_source.*"):
+                if source_copy.resolve().parent != assets_dir.resolve():
+                    raise ValueError("原始副本清理路径超出 assets 目录")
+                source_copy.unlink()
+        except (RuntimeError, ValueError, OSError, KeyError) as exc:
+            logger.warning(
+                "原始图片提取失败，使用区域截图 | page=%s | image=%s | %s",
+                parsed.page_num,
+                index,
+                exc,
+            )
+            _render_crop(page, asset, assets_dir, scan_dpi)
+
+
 def export_document_assets(
     document: Any, output_markdown: str | Path, *, scan_dpi: int = 220
 ) -> None:
@@ -371,87 +472,10 @@ def export_document_assets(
         for parsed in document.pages:
             page = pdf[parsed.page_num - 1]
             parsed.image_assets = []
-            infos = page.get_image_info(xrefs=True)
-            masks = {item[0]: item[1] for item in page.get_images(full=True)}
-            inline_images = None
             is_scan = parsed.quality.is_scanned or "scanned" in parsed.route_reasons
-            for index, info in enumerate(infos, start=1):
-                bbox = tuple(float(v) for v in info["bbox"])
-                name = f"page_{parsed.page_num:03d}_img_{index:02d}"
-                asset = ImageAsset(
-                    parsed.page_num,
-                    index,
-                    bbox,
-                    f"assets/{name}.png",
-                    kind="scan_source" if is_scan else "image",
-                    xref=info.get("xref", 0),
-                    transform=tuple(info["transform"]),
-                )
-                parsed.image_assets.append(asset)
-                try:
-                    if asset.xref:
-                        raw = pdf.extract_image(asset.xref)
-                        if not raw or not raw.get("image"):
-                            raise ValueError(f"Cannot extract xref {asset.xref}")
-                    else:
-                        if inline_images is None:
-                            inline_images = {
-                                b["number"]: b
-                                for b in page.get_text("dict")["blocks"]
-                                if b["type"] == 1
-                            }
-                        raw = inline_images[info["number"]]
-                    pixmap = pymupdf.Pixmap(raw["image"])
-                    if asset.xref and masks.get(asset.xref):
-                        mask = pymupdf.Pixmap(pdf, masks[asset.xref])
-                        pixmap = pymupdf.Pixmap(pixmap, mask)
-                    if pixmap.colorspace and pixmap.colorspace.n != 3:
-                        pixmap = pymupdf.Pixmap(pymupdf.csRGB, pixmap)
-                    pixmap.save(assets_dir / f"{name}.png")
-                    asset.width, asset.height = pixmap.width, pixmap.height
-                    # Clean only earlier source copies for this exact image,
-                    # after confirming its replacement PNG is readable.
-                    pymupdf.Pixmap(assets_dir / f"{name}.png")
-                    for source_copy in assets_dir.glob(f"{name}_source.*"):
-                        if source_copy.resolve().parent != assets_dir.resolve():
-                            raise ValueError("原始副本清理路径超出 assets 目录")
-                        source_copy.unlink()
-                except (RuntimeError, ValueError, OSError, KeyError) as exc:
-                    logger.warning(
-                        "原始图片提取失败，使用区域截图 | page=%s | image=%s | %s",
-                        parsed.page_num,
-                        index,
-                        exc,
-                    )
-                    asset.extraction_method = "rendered_crop"
-                    try:
-                        clip = pymupdf.Rect(bbox) * page.rotation_matrix
-                        pixmap = page.get_pixmap(dpi=scan_dpi, clip=clip, alpha=False)
-                        pixmap.save(assets_dir / f"{name}.png")
-                        asset.width, asset.height = pixmap.width, pixmap.height
-                    except (RuntimeError, ValueError, OSError) as fallback_exc:
-                        asset.error = str(fallback_exc)
-                        logger.exception(
-                            "图片导出失败 | page=%s | image=%s", parsed.page_num, index
-                        )
+            _export_rasters(pdf, page, parsed, assets_dir, scan_dpi, is_scan=is_scan)
             if is_scan:
-                name = f"page_{parsed.page_num:03d}_scan.png"
-                scan = ImageAsset(
-                    parsed.page_num,
-                    0,
-                    tuple(page.rect * page.derotation_matrix),
-                    f"assets/{name}",
-                    kind="scan",
-                    extraction_method="rendered_page",
-                )
-                parsed.image_assets.append(scan)
-                try:
-                    pixmap = page.get_pixmap(dpi=scan_dpi, alpha=False)
-                    pixmap.save(assets_dir / name)
-                    scan.width, scan.height = pixmap.width, pixmap.height
-                except Exception as exc:
-                    scan.error = str(exc)
-                    logger.exception("扫描页导出失败 | page=%s", parsed.page_num)
+                _export_scan(page, parsed, assets_dir, scan_dpi)
             else:
                 _associate_captions(parsed.image_assets, parsed.blocks)
                 _export_vector_figures(page, parsed, assets_dir, scan_dpi)
