@@ -16,14 +16,8 @@ from psycopg.rows import dict_row
 from ..infra.db import DatabaseConfig
 from ..infra.embedding_client import QueryEncoder, RemoteEmbeddingBackend
 from ..infra.storage import resolve_source
-from .channels import (
-    DEFAULT_RRF_K,
-    _mark_single_channel,
-    fetch_neighbor_chunks,
-    keyword_search,
-    rrf_fuse,
-    vector_search,
-)
+from .channels import fetch_neighbor_chunks, keyword_search, vector_search
+from .fusion import DEFAULT_RRF_K, rank_results
 from .neighbors import (
     DEFAULT_NEIGHBOR_WINDOW,
     MAX_NEIGHBOR_WINDOW,
@@ -32,10 +26,10 @@ from .neighbors import (
 )
 from .query_rewrite import (
     build_lexical_terms,
+    format_lexical_terms,
     has_multiple_document_references,
     is_comparison_question,
     match_query_documents,
-    prepare_lexical_query,
 )
 
 RETRIEVAL_VERSION = "hybrid-bm25-cjk-3"
@@ -96,7 +90,9 @@ def _vector_literal(value: Any) -> str:
 def _validate_run(run: dict) -> dict:
     manifest = run.get("manifest")
     if not isinstance(manifest, dict) or not manifest.get("config"):
-        raise ValueError("当前批次缺少有效 manifest 或查询编码配置，请重新生成并导入向量")
+        raise ValueError(
+            "当前批次缺少有效 manifest 或查询编码配置，请重新生成并导入向量"
+        )
     if run["dimension"] != 1024 or manifest.get("cache_namespace") != run["model_id"]:
         raise ValueError("当前批次与数据库模型身份不一致")
     return manifest
@@ -116,6 +112,69 @@ def _decorate_results(results: list[dict]) -> None:
             for path in row.get("image_files", [])
             if (resolved := resolve_source(path)) is not None
         ]
+
+
+def _open_snapshot(cursor) -> tuple[dict, dict, dict]:
+    """Use the same ready run for the catalog, both channels and neighbor expansion."""
+    cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+    cursor.execute(
+        "SELECT n.nspname AS name, e.extversion FROM pg_extension e "
+        "JOIN pg_namespace n ON n.oid=e.extnamespace WHERE e.extname='vector'"
+    )
+    extension = cursor.fetchone()
+    if extension is None:
+        raise RuntimeError(
+            "数据库缺少 pgvector，请先运行 python -m backend.app.cli database --init"
+        )
+    cursor.execute(
+        sql.SQL("SET LOCAL search_path TO maritime_rag_v2_lite, {}, pg_catalog").format(
+            sql.Identifier(extension["name"])
+        )
+    )
+    cursor.execute("""SELECT r.run_id, r.model_id, r.expected_rows, r.manifest,
+        r.chunks_sha256, r.vectors_sha256, m.model_identity,
+        m.dimension, m.normalized, m.metric, m.embedding_version
+        FROM maritime_rag_v2_lite.embedding_runs r
+        JOIN maritime_rag_v2_lite.embedding_models m ON m.model_id=r.model_id
+        WHERE r.is_current AND r.status='ready' AND r.completed_at IS NOT NULL""")
+    run = cursor.fetchone()
+    if run is None:
+        raise RuntimeError(
+            "没有可检索的当前 ready 批次，请先运行 python -m backend.app.cli import"
+        )
+    manifest = _validate_run(run)
+    return run, manifest, extension
+
+
+def _resolve_strategy(cursor, strategy: str) -> str:
+    cursor.execute("""SELECT 1 FROM information_schema.columns
+        WHERE table_schema='maritime_rag_v2_lite' AND table_name='chunks'
+          AND column_name='search_tsv' """)
+    if cursor.fetchone() is not None:
+        return strategy
+    if strategy == "lexical":
+        raise RuntimeError(
+            "数据库尚未建立词法索引；请先运行 python -m backend.app.cli database --init"
+        )
+    return "dense_fallback_no_lexical_index"
+
+
+def _dense_search(cursor, run, vector, channel_k, options, mode, pool, extversion):
+    if mode == "hnsw":
+        cursor.execute(
+            "SELECT set_config('hnsw.ef_search', %s, true)",
+            (str(max(100, pool)),),
+        )
+        version = tuple(int(x) for x in extversion.split(".")[:3])
+        if version >= (0, 8, 0):
+            cursor.execute("SET LOCAL hnsw.iterative_scan = 'strict_order'")
+    dense_rows = vector_search(cursor, run, vector, channel_k, mode=mode, **options)
+    if mode == "hnsw" and len(dense_rows) < channel_k:
+        dense_rows = vector_search(
+            cursor, run, vector, channel_k, mode="exact", **options
+        )
+        mode = "exact_fallback"
+    return dense_rows, mode
 
 
 class SearchEngine:
@@ -210,7 +269,9 @@ class SearchEngine:
             return False
         # Avoid ASCII alphanumeric/dot prefix overlap (e.g. "202" matching "2020", "2.0" matching "2.0.1").
         return bool(
-            re.search(rf"(?<![A-Za-z0-9.]){escaped}(?![A-Za-z0-9.])", query, re.IGNORECASE)
+            re.search(
+                rf"(?<![A-Za-z0-9.]){escaped}(?![A-Za-z0-9.])", query, re.IGNORECASE
+            )
         )
 
     @staticmethod
@@ -295,35 +356,7 @@ class SearchEngine:
             self.config.connect() as connection,
             connection.cursor(row_factory=dict_row) as cursor,
         ):
-            cursor.execute(
-                "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"
-            )
-            cursor.execute(
-                "SELECT n.nspname AS name, e.extversion FROM pg_extension e "
-                "JOIN pg_namespace n ON n.oid=e.extnamespace WHERE e.extname='vector'"
-            )
-            extension = cursor.fetchone()
-            if extension is None:
-                raise RuntimeError(
-                    "数据库缺少 pgvector，请先运行 python -m backend.app.cli database --init"
-                )
-            cursor.execute(
-                sql.SQL(
-                    "SET LOCAL search_path TO maritime_rag_v2_lite, {}, pg_catalog"
-                ).format(sql.Identifier(extension["name"]))
-            )
-            cursor.execute("""SELECT r.run_id, r.model_id, r.expected_rows, r.manifest,
-                r.chunks_sha256, r.vectors_sha256, m.model_identity,
-                m.dimension, m.normalized, m.metric, m.embedding_version
-                FROM maritime_rag_v2_lite.embedding_runs r
-                JOIN maritime_rag_v2_lite.embedding_models m ON m.model_id=r.model_id
-                WHERE r.is_current AND r.status='ready' AND r.completed_at IS NOT NULL""")
-            run = cursor.fetchone()
-            if run is None:
-                raise RuntimeError(
-                    "没有可检索的当前 ready 批次，请先运行 python -m backend.app.cli import"
-                )
-            manifest = _validate_run(run)
+            run, manifest, extension = _open_snapshot(cursor)
             catalog = self._documents(cursor, run)
 
             if auto_scope and not document_id and not source_file:
@@ -334,61 +367,39 @@ class SearchEngine:
                     options["document_id"] = scoped_id
 
             scoped_filter = bool(options["document_id"] or options["source_file"])
-            lexical_terms = (
-                build_lexical_terms(query, scoped=scoped_filter, bilingual=bilingual)
-                if strategy in ("hybrid", "lexical")
-                else []
-            )
-            lexical_query = (
-                prepare_lexical_query(query, scoped=scoped_filter, bilingual=bilingual)
-                if strategy in ("hybrid", "lexical")
-                else None
-            )
-            cursor.execute("""SELECT 1 FROM information_schema.columns
-                WHERE table_schema='maritime_rag_v2_lite' AND table_name='chunks'
-                  AND column_name='search_tsv' """)
-            lexical_ready = cursor.fetchone() is not None
-
-            if strategy in ("hybrid", "lexical") and not lexical_ready:
-                if strategy == "lexical":
-                    raise RuntimeError(
-                        "数据库尚未建立词法索引；请先运行 python -m backend.app.cli database --init"
-                    )
-                actual_strategy = "dense_fallback_no_lexical_index"
-
-            use_dense = (
-                strategy == "dense"
-                or actual_strategy.startswith("dense_fallback")
-                or (strategy == "hybrid" and dense_weight > 0)
-            )
-            use_lexical = lexical_ready and (
-                strategy == "lexical"
-                or (strategy == "hybrid" and lexical_weight > 0)
+            lexical_terms = []
+            lexical_query = None
+            if strategy != "dense":
+                lexical_terms = build_lexical_terms(
+                    query, scoped=scoped_filter, bilingual=bilingual
+                )
+                lexical_query = format_lexical_terms(lexical_terms)
+                actual_strategy = _resolve_strategy(cursor, strategy)
+            use_dense = actual_strategy in (
+                "dense",
+                "dense_fallback_no_lexical_index",
+            ) or (actual_strategy == "hybrid" and dense_weight > 0)
+            use_lexical = actual_strategy == "lexical" or (
+                actual_strategy == "hybrid" and lexical_weight > 0
             )
             channel_k = pool if strategy == "hybrid" else top_k
 
             if use_dense:
                 vector = self._encode_query(run, manifest, query)
-                if mode == "hnsw":
-                    cursor.execute(
-                        "SELECT set_config('hnsw.ef_search', %s, true)",
-                        (str(max(100, pool)),),
-                    )
-                    version = tuple(
-                        int(x) for x in extension["extversion"].split(".")[:3]
-                    )
-                    if version >= (0, 8, 0):
-                        cursor.execute(
-                            "SET LOCAL hnsw.iterative_scan = 'strict_order'"
-                        )
-                dense_rows = vector_search(
-                    cursor, run, vector, channel_k, mode=mode, **options
+                dense_rows, actual_mode = _dense_search(
+                    cursor,
+                    run,
+                    vector,
+                    channel_k,
+                    options,
+                    mode,
+                    pool,
+                    extension["extversion"],
                 )
-                if mode == "hnsw" and len(dense_rows) < channel_k:
-                    dense_rows = vector_search(
-                        cursor, run, vector, channel_k, mode="exact", **options
-                    )
-                    actual_mode = "exact_fallback"
+                if actual_strategy != "hybrid" and min_score is not None:
+                    dense_rows = [
+                        row for row in dense_rows if row["score"] >= min_score
+                    ]
 
             if use_lexical:
                 lexical_rows = keyword_search(
@@ -400,37 +411,22 @@ class SearchEngine:
                     **options,
                 )
 
-            if strategy == "hybrid" and actual_strategy == "hybrid":
-                results = rrf_fuse(
-                    dense_rows,
-                    lexical_rows,
-                    top_k=pool,
-                    rrf_k=rrf_k,
-                    dense_weight=dense_weight,
-                    lexical_weight=lexical_weight,
-                )
-                if min_score is not None:
-                    results = [
-                        row
-                        for row in results
-                        if row.get("dense_score") is not None
-                        and row["dense_score"] >= min_score
-                    ]
-                results = results[:top_k]
-            elif strategy == "lexical":
-                results = _mark_single_channel(lexical_rows[:top_k], "lexical")
-            else:
-                if min_score is not None:
-                    dense_rows = [
-                        row for row in dense_rows if row["score"] >= min_score
-                    ]
-                results = _mark_single_channel(dense_rows[:top_k], "dense")
+            results = rank_results(
+                dense_rows,
+                lexical_rows,
+                strategy=actual_strategy,
+                top_k=top_k,
+                pool=pool,
+                min_score=min_score,
+                rrf_k=rrf_k,
+                dense_weight=dense_weight,
+                lexical_weight=lexical_weight,
+            )
 
-            if neighbor_window > 0 and results:
-                pairs = neighbor_pairs(results, neighbor_window)
-                if pairs:
-                    neighbors = fetch_neighbor_chunks(cursor, run, pairs)
-                    expand_neighbors(results, neighbors, neighbor_window)
+            pairs = neighbor_pairs(results, neighbor_window)
+            if pairs:
+                neighbors = fetch_neighbor_chunks(cursor, run, pairs)
+                expand_neighbors(results, neighbors, neighbor_window)
 
         _decorate_results(results)
         names = {doc["document_id"]: doc["canonical_title"] for doc in catalog}
@@ -471,7 +467,7 @@ class SearchEngine:
                     "dense_weight": dense_weight,
                     "lexical_weight": lexical_weight,
                 }
-                if strategy == "hybrid" and actual_strategy == "hybrid"
+                if actual_strategy == "hybrid"
                 else None
             ),
             "elapsed_seconds": round(perf_counter() - started, 3),

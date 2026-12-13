@@ -79,3 +79,23 @@ def test_missing_lexical_index(engine, strategy):
 def test_hybrid_threshold_applies_to_original_dense_score(engine):
     search, _ = engine
     assert search.search("SOLAS", min_score=0.85)["results"] == []
+
+
+@pytest.mark.parametrize("strategy", ["hybrid", "lexical", "dense"])
+def test_lexical_summary_reuses_channel_terms(engine, monkeypatch, strategy):
+    search, cursor = engine
+    build = Mock(wraps=retriever.build_lexical_terms)
+    monkeypatch.setattr(retriever, "build_lexical_terms", build)
+    result = search.search("SOLAS 安全航速", strategy=strategy, neighbor_window=0)
+    if strategy == "dense":
+        build.assert_not_called()
+        assert not any(
+            "information_schema.columns" in str(c.args[0])
+            for c in cursor.execute.call_args_list
+        )
+    else:
+        build.assert_called_once()
+        terms = retriever.keyword_search.call_args.kwargs["terms"]
+        assert result["lexical_query"] == " | ".join(
+            f"{t.display}({t.kind}:{t.weight:g})" for t in terms[:12]
+        )

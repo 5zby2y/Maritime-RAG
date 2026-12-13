@@ -388,13 +388,8 @@ def build_lexical_terms(
     return kept
 
 
-def prepare_lexical_query(
-    query: str, *, scoped: bool = False, bilingual: bool = True
-) -> str:
-    """Return human-readable summary of extracted lexical BM25 terms."""
-    terms = build_lexical_terms(query, scoped=scoped, bilingual=bilingual)
-    if not terms:
-        return ""
+def format_lexical_terms(terms: list[LexicalTerm]) -> str:
+    """Summarize the very same terms supplied to PostgreSQL."""
     return " | ".join(f"{t.display}({t.kind}:{t.weight:g})" for t in terms[:12])
 
 

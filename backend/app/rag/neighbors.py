@@ -29,14 +29,18 @@ def dedupe_join(left: str, right: str) -> str:
     return left_s + "\n\n" + right_s
 
 
-def neighbor_pairs(results: list[dict], window: int) -> list[tuple[str, int]]:
-    if window <= 0 or not results:
-        return []
-    selected = {
+def _selected_chunks(results: list[dict]) -> set[tuple[str, int]]:
+    return {
         (row["version_id"], int(row["chunk_index"]))
         for row in results
         if row.get("version_id") and row.get("chunk_index") is not None
     }
+
+
+def neighbor_pairs(results: list[dict], window: int) -> list[tuple[str, int]]:
+    if window <= 0 or not results:
+        return []
+    selected = _selected_chunks(results)
     pairs: list[tuple[str, int]] = []
     seen: set[tuple[str, int]] = set()
     for row in results:
@@ -68,11 +72,7 @@ def expand_neighbors(
     """Expand retrieved chunks with same-section adjacent text chunks (Small-to-Big)."""
     if window <= 0 or not results or not neighbors:
         return
-    selected = {
-        (row["version_id"], int(row["chunk_index"]))
-        for row in results
-        if row.get("version_id") and row.get("chunk_index") is not None
-    }
+    selected = _selected_chunks(results)
     claimed: set[tuple[str, int]] = set()
 
     for row in results:
