@@ -7,6 +7,7 @@ import pymupdf
 import pytest
 
 from backend.app.infra.token_counter import TokenCounter
+from backend.app.ingestion import parser
 from backend.app.ingestion.chunker import chunk_directory, chunk_document
 from backend.app.ingestion.chunking.tables import split_table_row
 from backend.app.ingestion.chunking.units import (
@@ -119,6 +120,39 @@ def test_pdf_to_chunks_keeps_provenance(tmp_path):
     assert report["document_id"] == hashlib.sha256(source.read_bytes()).hexdigest()
     assert {p for row in rows for p in row["pages"]} == {1, 2}
     assert all(row["chunk_id"].startswith(report["document_id"][:16]) for row in rows)
+
+
+def test_page_failure_keeps_original_page_numbers_and_skips_bad_text(
+    tmp_path, monkeypatch
+):
+    source = tmp_path / "three-pages.pdf"
+    with pymupdf.open() as pdf:
+        for number, topic in enumerate(("navigation", "visibility", "weather"), 1):
+            page = pdf.new_page()
+            page.insert_text(
+                (72, 350),
+                f"The section on page {number} describes {topic} observations.",
+            )
+        pdf.save(source)
+
+    classify = parser.classify_page_lines
+
+    def fail_second_page(lines, **kwargs):
+        if kwargs["page_num"] == 2:
+            raise ValueError("page layout error")
+        return classify(lines, **kwargs)
+
+    monkeypatch.setattr(parser, "classify_page_lines", fail_second_page)
+    document = parser.parse_pdf(source, extract_tables=False)
+    assert [page.page_num for page in document.pages] == [1, 2, 3]
+    assert document.pages[1].error == "page layout error"
+    assert document.pages[1].quality.status == "error"
+    assert "page 3" in document.pages[2].text
+    units, skipped = document_units(
+        document.to_dict(), ChunkerConfig(), document.sha256
+    )
+    assert skipped == [{"page": 2, "reason": "page layout error"}]
+    assert {page for unit in units for page in unit.pages} == {1, 3}
 
 
 def test_sidecar_without_checksum_has_stable_ids(tmp_path):

@@ -6,6 +6,7 @@ import logging
 import re
 import statistics
 from collections import Counter
+from dataclasses import dataclass
 from itertools import pairwise
 
 import pymupdf
@@ -22,7 +23,7 @@ from ..models import TextBlock
 from .layout import vertical_overlap_ratio_coords
 from .lines import VisualLine
 from .patterns import BROWSER_STAMP_RE, EXTRA_PAGE_NUM_RE, PURE_ENUM_CHROME_RE
-from .tables import NativeTable
+from .tables import NativeTable, extract_native_tables
 
 logger = logging.getLogger(__name__)
 
@@ -315,3 +316,39 @@ def tag_table_lines(lines: list[VisualLine], tables: list[NativeTable]) -> None:
             continue
         if any(_rect_inside_table(ln.x0, ln.y0, ln.x1, ln.y1, t) for t in tables):
             ln.in_table = True
+
+
+@dataclass
+class ExtractedPage:
+    page_num: int
+    width: float
+    height: float
+    lines: list[VisualLine]
+    image_count: int
+    image_area_ratio: float
+    tables: list[NativeTable]
+    detected_tables: int
+
+
+def extract_page(page: pymupdf.Page, *, extract_tables: bool) -> ExtractedPage:
+    """Collect the inputs for a second pass that uses whole-document metrics."""
+    try:
+        lines = extract_raw_lines(page)
+    except Exception:
+        logger.exception("提取文本行失败: page=%s", page.number + 1)
+        lines = []
+    tables, detected = [], 0
+    if extract_tables:
+        tables, detected = extract_native_tables(page)
+        tag_table_lines(lines, tables)
+    count, ratio = image_stats(page)
+    return ExtractedPage(
+        page_num=page.number + 1,
+        width=float(page.rect.width),
+        height=float(page.rect.height),
+        lines=lines,
+        image_count=count,
+        image_area_ratio=ratio,
+        tables=tables,
+        detected_tables=detected,
+    )

@@ -14,29 +14,22 @@ import pymupdf
 from ..core.config import PROJECT_ROOT
 from ..infra.storage import sha256_file
 from .cleaner import normalize_text, normalize_title_for_match
-from .models import LayoutRegion, PageQuality, ParsedDocument, ParsedPage, ParserConfig
+from .models import PageQuality, ParsedDocument, ParsedPage, ParserConfig
 from .parsing.exporter import export_equation_sources, save_json, save_markdown
 from .parsing.extraction import (
+    ExtractedPage,
     detect_repeated_chrome,
     estimate_body_metrics,
-    extract_raw_lines,
-    image_stats,
+    extract_page,
     mark_chrome_lines,
-    tag_table_lines,
 )
 from .parsing.headings import classify_page_lines
 from .parsing.images import export_document_assets
-from .parsing.layout import (
-    assign_and_order_region_lines,
-    infer_region_gutter,
-    merge_same_baseline_lines,
-    segment_vertical_regions,
-)
-from .parsing.lines import DocProfile, VisualLine
+from .parsing.layout import order_page_lines
+from .parsing.lines import DocProfile
 from .parsing.patterns import JUNK_METADATA_TITLE_RE
 from .parsing.quality import decide_page_route, evaluate_quality
 from .parsing.reflow import mark_cross_page_continuations, reflow_page_blocks
-from .parsing.tables import NativeTable, extract_native_tables
 
 PARSER_VERSION = "11.0.0-native"
 
@@ -104,6 +97,79 @@ def _extract_toc_index(document: pymupdf.Document) -> dict[int, list[tuple[int, 
     return by_page
 
 
+def _parse_page(
+    page: ExtractedPage,
+    profile: DocProfile,
+    config: ParserConfig,
+    title: str | None,
+) -> ParsedPage:
+    """Apply document-wide typography and header detection to one page."""
+    mark_chrome_lines(
+        page.lines,
+        page_height=page.height,
+        body_font_size=profile.body_font_size,
+        repeated_chrome=profile.repeated_chrome,
+        metadata_title=title,
+    )
+    lines, regions, layout = order_page_lines(
+        page.lines,
+        width=page.width,
+        image_area_ratio=page.image_area_ratio,
+        body_font_size=profile.body_font_size,
+    )
+    classify_page_lines(
+        lines,
+        page_num=page.page_num,
+        page_height=page.height,
+        profile=profile,
+        metadata_title=title,
+    )
+    blocks = reflow_page_blocks(lines, profile=profile)
+    text = normalize_text("\n\n".join(b.text for b in blocks if b.text.strip()))
+    parsed = ParsedPage(
+        page_num=page.page_num,
+        width=round(page.width, 2),
+        height=round(page.height, 2),
+        layout=layout,
+        text=text,
+        blocks=blocks,
+        regions=regions,
+        quality=evaluate_quality(
+            text=text,
+            block_count=len(blocks),
+            image_count=page.image_count,
+            image_area_ratio=page.image_area_ratio,
+            min_text_chars=config.min_text_chars,
+        ),
+        native_tables=page.tables,
+    )
+    decide_page_route(config, parsed, detected_table_count=page.detected_tables)
+    return parsed
+
+
+def _failed_page(page: ExtractedPage, error: Exception) -> ParsedPage:
+    return ParsedPage(
+        page_num=page.page_num,
+        width=round(page.width, 2),
+        height=round(page.height, 2),
+        layout="unknown",
+        text="",
+        blocks=[],
+        regions=[],
+        quality=PageQuality(
+            status="error",
+            text_length=0,
+            text_block_count=0,
+            image_count=page.image_count,
+            image_area_ratio=page.image_area_ratio,
+            printable_ratio=0.0,
+            replacement_char_ratio=0.0,
+            is_scanned=False,
+        ),
+        error=str(error),
+    )
+
+
 def parse_pdf(
     pdf_path: str | Path,
     *,
@@ -132,28 +198,9 @@ def parse_pdf(
             metadata = _extract_metadata(pdf)
             toc_by_page = _extract_toc_index(pdf)
 
-            raw_lines_by_page: list[list[VisualLine]] = []
-            page_sizes: list[tuple[float, float]] = []
-            image_stats_by_page: list[tuple[int, float]] = []
-            tables_by_page: list[tuple[list[NativeTable], int]] = []
-
-            for page in pdf:
-                try:
-                    lines = extract_raw_lines(page)
-                except Exception:
-                    logger.exception("提取文本行失败: page=%s", page.number + 1)
-                    lines = []
-                if extract_tables:
-                    tables, detected_count = extract_native_tables(page)
-                    tag_table_lines(lines, tables)
-                else:
-                    tables, detected_count = [], 0
-                raw_lines_by_page.append(lines)
-                page_sizes.append((float(page.rect.width), float(page.rect.height)))
-                image_stats_by_page.append(image_stats(page))
-                tables_by_page.append((tables, detected_count))
-
-            page_heights = [h for _, h in page_sizes]
+            pages = [extract_page(page, extract_tables=extract_tables) for page in pdf]
+            raw_lines_by_page = [page.lines for page in pages]
+            page_heights = [page.height for page in pages]
             body_font_size, median_line_gap = estimate_body_metrics(
                 raw_lines_by_page, page_heights
             )
@@ -166,123 +213,14 @@ def parse_pdf(
             )
 
             parsed_pages: list[ParsedPage] = []
-            for idx, lines in enumerate(raw_lines_by_page):
-                page_num = idx + 1
-                width, height = page_sizes[idx]
-                image_count, image_area_ratio = image_stats_by_page[idx]
-                native_tables, detected_table_count = tables_by_page[idx]
+            title = metadata.get("title") or metadata.get("raw_title")
+            for page in pages:
                 try:
-                    mark_chrome_lines(
-                        lines,
-                        page_height=height,
-                        body_font_size=body_font_size,
-                        repeated_chrome=repeated_chrome,
-                        metadata_title=metadata.get("title")
-                        or metadata.get("raw_title"),
-                    )
-                    raw_regions = segment_vertical_regions(
-                        lines, body_font_size=body_font_size
-                    )
-                    ordered_lines: list[VisualLine] = []
-                    layout_regions: list[LayoutRegion] = []
-                    layouts_seen: set[str] = set()
-                    for r_idx, r_lines in enumerate(raw_regions):
-                        gutter, gutter_source = infer_region_gutter(
-                            r_lines,
-                            page_width=width,
-                            image_area_ratio=image_area_ratio,
-                        )
-                        region_layout = (
-                            "two_column" if gutter is not None else "single_column"
-                        )
-                        layouts_seen.add(region_layout)
-                        ordered_region = assign_and_order_region_lines(
-                            r_lines, gutter=gutter, region_index=r_idx
-                        )
-                        ordered_lines.extend(ordered_region)
-                        layout_regions.append(
-                            LayoutRegion(
-                                region_index=r_idx,
-                                y0=round(min(x.y0 for x in r_lines), 2),
-                                y1=round(max(x.y1 for x in r_lines), 2),
-                                layout=region_layout,
-                                gutter_x0=round(gutter[0], 2) if gutter else None,
-                                gutter_x1=round(gutter[1], 2) if gutter else None,
-                                gutter_source=gutter_source,
-                                block_count=len(r_lines),
-                            )
-                        )
-
-                    if not layouts_seen or layouts_seen == {"single_column"}:
-                        page_layout = "single_column"
-                    elif layouts_seen == {"two_column"}:
-                        page_layout = "two_column"
-                    else:
-                        page_layout = "mixed"
-
-                    visual_lines = merge_same_baseline_lines(
-                        ordered_lines, body_font_size=body_font_size
-                    )
-                    classify_page_lines(
-                        visual_lines,
-                        page_num=page_num,
-                        page_height=height,
-                        profile=profile,
-                        metadata_title=metadata.get("title")
-                        or metadata.get("raw_title"),
-                    )
-                    blocks = reflow_page_blocks(visual_lines, profile=profile)
-                    text = normalize_text(
-                        "\n\n".join(b.text for b in blocks if b.text.strip())
-                    )
-                    quality = evaluate_quality(
-                        text=text,
-                        block_count=len(blocks),
-                        image_count=image_count,
-                        image_area_ratio=image_area_ratio,
-                        min_text_chars=min_text_chars,
-                    )
-                    parsed_page = ParsedPage(
-                        page_num=page_num,
-                        width=round(width, 2),
-                        height=round(height, 2),
-                        layout=page_layout,
-                        text=text,
-                        blocks=blocks,
-                        regions=layout_regions,
-                        quality=quality,
-                        native_tables=native_tables,
-                    )
-                    decide_page_route(
-                        config,
-                        parsed_page,
-                        detected_table_count=detected_table_count,
-                    )
-                    parsed_pages.append(parsed_page)
+                    parsed = _parse_page(page, profile, config, title)
                 except Exception as exc:
-                    logger.exception("页面后处理失败: page=%s", page_num)
-                    parsed_pages.append(
-                        ParsedPage(
-                            page_num=page_num,
-                            width=round(width, 2),
-                            height=round(height, 2),
-                            layout="unknown",
-                            text="",
-                            blocks=[],
-                            regions=[],
-                            quality=PageQuality(
-                                status="error",
-                                text_length=0,
-                                text_block_count=0,
-                                image_count=image_count,
-                                image_area_ratio=image_area_ratio,
-                                printable_ratio=0.0,
-                                replacement_char_ratio=0.0,
-                                is_scanned=False,
-                            ),
-                            error=str(exc),
-                        )
-                    )
+                    logger.exception("页面后处理失败: page=%s", page.page_num)
+                    parsed = _failed_page(page, exc)
+                parsed_pages.append(parsed)
 
             mark_cross_page_continuations(parsed_pages)
 

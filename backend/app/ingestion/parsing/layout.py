@@ -7,6 +7,7 @@ from collections.abc import Iterable
 from itertools import pairwise
 
 from ..cleaner import is_han
+from ..models import LayoutRegion
 from .lines import VisualLine
 from .patterns import TOC_LEADER_RE
 
@@ -343,3 +344,53 @@ def estimate_column_bounds(
         right = x1s[min(len(x1s) - 1, int(len(x1s) * 0.85))]
         bounds[key] = (left, right)
     return bounds
+
+
+def order_page_lines(
+    lines: list[VisualLine],
+    *,
+    width: float,
+    image_area_ratio: float,
+    body_font_size: float,
+) -> tuple[list[VisualLine], list[LayoutRegion], str]:
+    """Order each vertical region and summarize the resulting page layout."""
+    raw_regions = segment_vertical_regions(lines, body_font_size=body_font_size)
+    ordered_lines: list[VisualLine] = []
+    layout_regions: list[LayoutRegion] = []
+    layouts_seen: set[str] = set()
+    for r_idx, r_lines in enumerate(raw_regions):
+        gutter, gutter_source = infer_region_gutter(
+            r_lines,
+            page_width=width,
+            image_area_ratio=image_area_ratio,
+        )
+        region_layout = "two_column" if gutter is not None else "single_column"
+        layouts_seen.add(region_layout)
+        ordered_region = assign_and_order_region_lines(
+            r_lines, gutter=gutter, region_index=r_idx
+        )
+        ordered_lines.extend(ordered_region)
+        layout_regions.append(
+            LayoutRegion(
+                region_index=r_idx,
+                y0=round(min(x.y0 for x in r_lines), 2),
+                y1=round(max(x.y1 for x in r_lines), 2),
+                layout=region_layout,
+                gutter_x0=round(gutter[0], 2) if gutter else None,
+                gutter_x1=round(gutter[1], 2) if gutter else None,
+                gutter_source=gutter_source,
+                block_count=len(r_lines),
+            )
+        )
+
+    if not layouts_seen or layouts_seen == {"single_column"}:
+        page_layout = "single_column"
+    elif layouts_seen == {"two_column"}:
+        page_layout = "two_column"
+    else:
+        page_layout = "mixed"
+
+    visual_lines = merge_same_baseline_lines(
+        ordered_lines, body_font_size=body_font_size
+    )
+    return visual_lines, layout_regions, page_layout
