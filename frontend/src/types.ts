@@ -10,6 +10,7 @@ export interface Artifact {
   id: string; name: string; media_type: string; download_url: string;
 }
 export interface Answer {
+  turn_id?: string;
   question: string; answer: string; status?: string; answer_mode?: string;
   validation?: string; citations?: Source[];
   artifacts?: Artifact[];
@@ -18,7 +19,7 @@ export interface Answer {
 }
 interface JobEvent { stage: string; tool?: string; skill?: string; error?: string; round?: number; pages?: number }
 export interface Job {
-  id: string | null; question: string; status: string; events: JobEvent[];
+  id: string | null; question: string; status: 'running' | 'cancelling' | 'complete' | 'failed' | 'cancelled'; events: JobEvent[];
   request_id?: string; result?: Answer; error?: string;
 }
 export interface ChatState {

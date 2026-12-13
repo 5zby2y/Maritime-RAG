@@ -2,34 +2,10 @@
 
 from ..agent.runtime import AgentHarness
 from ..core.config import CONFIG_DIR
-from ..core.exceptions import AppError, NotFoundError
+from ..core.exceptions import NotFoundError
+from ..core.options import AnswerOptions
 from ..infra.conversation_repo import ConversationRepository
-from ..infra.llm_client import CHAT_MODELS
 from .job_manager import ChatWorker
-
-_ALLOWED_MODELS = {item[0] for item in CHAT_MODELS}
-
-
-def answer_options(value: dict | None = None) -> dict:
-    opts = value or {}
-    model = opts.get("model", "")
-    if model not in _ALLOWED_MODELS:
-        raise AppError("请选择列表中的模型")
-    raw_skills = opts.get("skills") or []
-    skills: list[str] = []
-    if isinstance(raw_skills, list):
-        for item in raw_skills:
-            name = str(item).strip()
-            if name and name not in skills:
-                skills.append(name)
-            if len(skills) >= 3:
-                break
-    return {
-        "model": model,
-        "thinking": bool(opts.get("thinking", False)),
-        "web_search": bool(opts.get("web_search", True)),
-        "skills": skills,
-    }
 
 
 class ChatService:
@@ -40,12 +16,9 @@ class ChatService:
             repository if repository is not None else ConversationRepository()
         )
         self.answers = (
-            answers
-            if answers is not None
-            else AgentHarness(self.repository, config)
+            answers if answers is not None else AgentHarness(self.repository, config)
         )
         self.jobs = ChatWorker(self.answers)
-
 
     def prepare(self):
         return self.answers.prepare()
@@ -60,7 +33,7 @@ class ChatService:
         return self.repository.turns(sid)
 
     def ask(self, sid, question, request_id=None, *, options=None):
-        options = answer_options(options)
+        options = AnswerOptions.from_input(options)
         with self.jobs.lock:
             if not self.repository.exists(sid):
                 raise NotFoundError("会话不存在")

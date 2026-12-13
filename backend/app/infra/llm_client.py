@@ -14,6 +14,7 @@ from pathlib import Path
 import requests
 
 from ..core.config import ENV_FILE, read_env
+from ..core.options import AnswerOptions
 
 logger = logging.getLogger(__name__)
 
@@ -25,12 +26,6 @@ RETRY_MAX_DELAY = 30.0
 DEFAULT_MAX_TOKENS = 8192
 DEFAULT_THINKING_MAX_TOKENS = 32768
 MAX_OUTPUT_TOKENS_LIMIT = 393216
-
-CHAT_MODELS = (
-    ("", "默认模型"),
-    ("deepseek-flash", "DeepSeek Flash"),
-    ("deepseek-v4-pro", "DeepSeek V4 Pro"),
-)
 
 
 def local_settings(env_file: Path) -> dict:
@@ -240,12 +235,12 @@ class ModelProvider:
                 return False
         return True
 
-    def select(self, options):
+    def select(self, options: AnswerOptions):
         if not self.prepare():
             raise RuntimeError(str(self.model_config_error)) from None
         base = self.model_config
         return replace(
             base,
-            model=options["model"] or base.model,
-            thinking=options["thinking"],
+            model=options.model or base.model,
+            thinking=options.thinking,
         )

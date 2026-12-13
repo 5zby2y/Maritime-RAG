@@ -5,9 +5,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..core.config import SKILLS_DIR
+from ..core.options import MAX_SELECTED_SKILLS
 
 MAX_SKILL_BYTES = 64 * 1024
-MAX_SELECTED_SKILLS = 3
 
 
 @dataclass(frozen=True)

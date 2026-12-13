@@ -2,6 +2,7 @@
   "name": "maritime-rag",
   "private": true,
   "scripts": {
+    "test": "npm --prefix frontend test",
     "dev": "npm --prefix frontend run dev",
     "build": "npm --prefix frontend run build",
     "preview": "npm --prefix frontend run preview",

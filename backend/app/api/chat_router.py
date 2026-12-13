@@ -5,7 +5,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Request
 
 from ..agent.skills import SkillLoader
-from ..infra.llm_client import CHAT_MODELS
+from ..core.options import CHAT_MODELS
 from ..services.chat_service import ChatService
 from .schemas import AskRequest, CancelRequest, Identifier, SessionRequest
 
@@ -70,7 +70,7 @@ def ask(body: AskRequest, chat: Chat):
             body.session,
             body.question,
             body.request_id,
-            options=body.options.model_dump() if body.options else None,
+            options=body.options,
         )
     }
 

@@ -2,17 +2,11 @@
 
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr
+from pydantic import BaseModel, ConfigDict, Field, StrictStr
+
+from ..core.options import AnswerOptions
 
 Identifier = Annotated[StrictStr, Field(min_length=1, max_length=128)]
-
-
-class AnswerOptions(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    model: StrictStr = ""
-    thinking: StrictBool = False
-    web_search: StrictBool = True
-    skills: list[StrictStr] = Field(default_factory=list, max_length=3)
 
 
 class AskRequest(BaseModel):

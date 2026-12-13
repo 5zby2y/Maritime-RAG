@@ -1,5 +1,6 @@
 import { Fragment, useEffect, useRef, useState } from 'react';
-import { eventLabel, jobLabel, useChat } from './lib/chat';
+import { useChat } from './lib/chat';
+import { eventLabel, jobLabel } from './lib/jobLabels';
 import AnswerMessage from './components/Answer';
 import Icon from './components/Icon';
 import Sidebar from './components/Sidebar';
@@ -62,7 +63,7 @@ export default function App() {
           <div className="suggestions">{suggestions.map(([label, title, question]) => <button type="button" key={label} disabled={locked || state.phase === 'error'} onClick={() => { chat.setDraft(question); input.current?.focus(); }}><span>{label}</span><strong>{title}</strong><span className="suggestion-arrow">↗</span></button>)}</div>
         </section>}
         <div className="thread">
-          {state.turns.map((turn, i) => <Fragment key={state.session + '-' + i}><article className="message user">{turn.question}</article><AnswerMessage answer={turn} prefix={'turn-' + i} report={chat.report}/></Fragment>)}
+          {state.turns.map((turn, i) => <Fragment key={state.session + '-' + (turn.turn_id ?? i)}><article className="message user">{turn.question}</article><AnswerMessage answer={turn} prefix={'turn-' + i} report={chat.report}/></Fragment>)}
           {state.failedQuestion && <><article className="message user">{state.failedQuestion}</article><div className="transient-message">{state.notice || '回答已停止。你可以修改问题后重新发送。'}</div></>}
           {state.job && <><article className="message user">{state.job.question}</article><article className="message assistant">
             <div className="pending-label"><span className="spinner"/><span>{jobLabel(state.job)}</span></div>

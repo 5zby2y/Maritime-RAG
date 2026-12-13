@@ -72,7 +72,7 @@ class ConversationRepository:
                 raise NotFoundError("会话不存在")
             rows = []
             for r in conn.execute(
-                "SELECT question,result FROM turns WHERE session_id=? ORDER BY id",
+                "SELECT id,question,result FROM turns WHERE session_id=? ORDER BY id",
                 (sid,),
             ):
                 try:
@@ -81,7 +81,9 @@ class ConversationRepository:
                     parsed = {}
                 if not isinstance(parsed, dict):
                     parsed = {}
-                rows.append({**parsed, "question": r["question"]})
+                rows.append(
+                    {**parsed, "question": r["question"], "turn_id": str(r["id"])}
+                )
             return rows
 
     def history(self, sid):
@@ -100,27 +102,32 @@ class ConversationRepository:
             )
         return history
 
-    def append(self, sid, question, result):
-        data = {k: v for k, v in result.items() if k != "question"}
+    def append(self, sid, question, result) -> str:
+        data = {k: v for k, v in result.items() if k not in ("question", "turn_id")}
         with self.connect() as conn:
             if not conn.execute(
                 "SELECT id FROM sessions WHERE id=?", (sid,)
             ).fetchone():
                 raise NotFoundError("会话不存在")
-            count = conn.execute(
-                "SELECT count(*) FROM turns WHERE session_id=?", (sid,)
-            ).fetchone()[0]
-            conn.execute(
+            first_turn = (
+                conn.execute(
+                    "SELECT 1 FROM turns WHERE session_id=? LIMIT 1", (sid,)
+                ).fetchone()
+                is None
+            )
+            insert = conn.execute(
                 "INSERT INTO turns(session_id,question,result) VALUES (?,?,?)",
                 (sid, question, json.dumps(data, ensure_ascii=False)),
             )
             conn.execute(
                 "UPDATE sessions SET updated=CURRENT_TIMESTAMP WHERE id=?", (sid,)
             )
-            if not count:
+            if first_turn:
                 conn.execute(
                     "UPDATE sessions SET title=? WHERE id=?", (question[:60], sid)
                 )
+
+            return str(insert.lastrowid)
 
     def clear(self, sid):
         with self.connect() as conn:

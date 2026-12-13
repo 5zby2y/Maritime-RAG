@@ -1,6 +1,6 @@
 import type { AnswerOptions, Job } from '../types';
 
-type Api = <T>(path: string, data?: unknown) => Promise<T>;
+export type Api = <T>(path: string, data?: unknown) => Promise<T>;
 type FlowError = Error & {status?: number};
 interface SubmitContext { question: string; session: string | null; request_id: string }
 interface FlowConfig {
@@ -11,7 +11,6 @@ interface FlowConfig {
   setJob: (job: Job | null) => void;
   setPhase: (phase: string) => void;
   onSessionCreated?: (session: string) => void;
-  onJobChange?: (job: Job | null) => void;
   onAccepted?: (question: string, session: string) => void;
   onSubmitFailure?: (error: FlowError, context: SubmitContext) => void;
   onPollError?: (error: FlowError, failures: number) => void;
@@ -23,13 +22,16 @@ interface FlowConfig {
   requestId?: () => string;
 }
 
-const terminal = new Set(['complete', 'failed', 'cancelled']);
+const terminal = ['complete', 'failed', 'cancelled'] as const;
+export function isTerminal(status: Job['status']): status is typeof terminal[number] {
+  return terminal.some(value => value === status);
+}
 const pause = (milliseconds: number) => new Promise<void>(resolve => setTimeout(resolve, milliseconds));
 const flowError = (error: unknown): FlowError => error instanceof Error ? error : new Error(String(error));
 
 export function createQuestionFlow({
   api, getSession, getJob, setSession, setJob, setPhase,
-  onSessionCreated = () => {}, onJobChange = () => {}, onAccepted = () => {},
+  onSessionCreated = () => {}, onAccepted = () => {},
   onSubmitFailure = () => {}, onPollError = () => {}, onPollRecovered = () => {},
   onMissingJob = async () => {}, onFinished = async () => {}, onCancelError = () => {},
   delay = pause,
@@ -37,11 +39,6 @@ export function createQuestionFlow({
 }: FlowConfig) {
   let pollGeneration = 0;
   let submitting = false;
-
-  function publishJob(job: Job | null) {
-    setJob(job);
-    onJobChange(job);
-  }
 
   async function watch(id: string) {
     const generation = ++pollGeneration;
@@ -52,8 +49,8 @@ export function createQuestionFlow({
         if (generation !== pollGeneration) return;
         if (failures) onPollRecovered();
         failures = 0;
-        publishJob(job);
-        if (terminal.has(job.status)) {
+        setJob(job);
+        if (isTerminal(job.status)) {
           await onFinished(job, () => generation === pollGeneration && getJob()?.id === id);
           return;
         }
@@ -75,7 +72,7 @@ export function createQuestionFlow({
     let session = getSession();
     const payload = {session, question, request_id, options: {...options}};
     setPhase('sending');
-    publishJob({id: null, question, status: 'running', events: []});
+    setJob({id: null, question, status: 'running', events: []});
 
     try {
       if (!session) {
@@ -112,14 +109,14 @@ export function createQuestionFlow({
       if (gen !== pollGeneration) return false;
       if (typeof response?.job !== 'string' || !response.job) throw new Error('服务没有返回任务编号，请重试');
       onAccepted(question, session);
-      publishJob(response.snapshot || {id: response.job, question, status: 'running', events: []});
+      setJob(response.snapshot || {id: response.job, question, status: 'running', events: []});
       setPhase('ready');
       void watch(response.job);
       return true;
     } catch (error) {
       if (gen !== pollGeneration) return false;
       pollGeneration++;
-      publishJob(null);
+      setJob(null);
       setPhase('ready');
       onSubmitFailure(flowError(error), {question, session, request_id});
       return false;
@@ -128,7 +125,7 @@ export function createQuestionFlow({
 
   function resume(job: Job) {
     if (!job.id) return;
-    publishJob(job);
+    setJob(job);
     void watch(job.id);
   }
 
@@ -138,9 +135,27 @@ export function createQuestionFlow({
     try {
       await api('/api/cancel', {job: job.id});
       const current = getJob();
-      if (current?.id === job.id) publishJob({...current, status: 'cancelling'});
+      if (current?.id === job.id) setJob({...current, status: 'cancelling'});
     } catch (error) { onCancelError(flowError(error)); }
   }
 
-  return {submit, resume, cancel, invalidate() { pollGeneration++; }};
+  async function cancelSessionJobs(session: string) {
+    const jobs = await api<Job[]>('/api/jobs?session=' + encodeURIComponent(session));
+    for (const job of jobs) {
+      if (!job.id) continue;
+      try {
+        await api('/api/cancel', {job: job.id});
+        const deadline = Date.now() + 20000;
+        const path = '/api/jobs/' + encodeURIComponent(job.id);
+        while (!isTerminal((await api<Job>(path)).status)) {
+          if (Date.now() > deadline) throw new Error('任务还在停止中，会话尚未删除，请稍后重试');
+          await delay(250);
+        }
+      } catch (error) {
+        if (flowError(error).status !== 404) throw error;
+      }
+    }
+  }
+
+  return {submit, resume, cancel, cancelSessionJobs, invalidate() { pollGeneration++; }};
 }

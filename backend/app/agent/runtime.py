@@ -4,6 +4,7 @@ import asyncio
 
 from ..core.config import CONFIG_DIR
 from ..core.exceptions import error_message
+from ..core.options import AnswerOptions
 from ..infra.llm_client import DeepSeekClient, ModelProvider
 from ..infra.mcp_client import MCPManager
 from ..tools.native_tools import register_native_tools
@@ -35,10 +36,7 @@ class AgentHarness:
 
     async def answer(self, sid, question, *, options=None, on_event=None):
         """完整执行一轮问答；结果落盘后若清理 MCP 偶发异常，不会丢弃已保存的回答。"""
-        # 延迟导入以规避 services.chat_service <-> agent.runtime 循环依赖
-        from ..services.chat_service import answer_options
-
-        options = answer_options(options)
+        options = AnswerOptions.from_input(options)
         emit = on_event or (lambda _event: None)
         history = self.repository.history(sid)
         saved = False
@@ -54,13 +52,13 @@ class AgentHarness:
                     client,
                     history=history,
                     on_event=emit,
-                    web_search=options["web_search"],
-                    skills=options["skills"],
+                    web_search=options.web_search,
+                    skills=options.skills,
                     discover_tools=mcp.discover,
                 )
                 result = await agent.answer(question)
                 result["service_warnings"] = dict(mcp_tools.errors)
-                self.repository.append(sid, question, result)
+                result["turn_id"] = self.repository.append(sid, question, result)
                 saved = True
                 emit({"stage": "complete"})
         except asyncio.CancelledError:
