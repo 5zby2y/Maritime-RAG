@@ -1,11 +1,10 @@
 """Chat session orchestration backed by the unified Agent harness."""
 
 from ..agent.runtime import AgentHarness
-from ..core.config import CONFIG_DIR
+from ..core.config import CONFIG_DIR, AnswerOptions
 from ..core.exceptions import NotFoundError
-from ..core.options import AnswerOptions
-from ..infra.conversation_repo import ConversationRepository
-from .job_manager import ChatWorker
+from ..database.conversations import ConversationRepository
+from .jobs import ChatWorker
 
 
 def answer_options(value: dict | None = None) -> dict:

@@ -9,7 +9,7 @@ from pathlib import Path
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..core.config import PROJECT_ROOT
-from ..infra.storage import LocalFileStorage
+from ..core.storage import LocalFileStorage
 
 SHELL_WORKSPACE = PROJECT_ROOT / "workspace"
 _SENSITIVE_ENV_PREFIXES = ("DEEPSEEK_", "EMBEDDING_", "PG", "DATABASE_", "DB_")
@@ -79,7 +79,10 @@ class ShellExecutor:
             timed_out = True
             await self._terminate(process)
             try:
-                (stdout, out_truncated), (stderr, err_truncated) = await asyncio.wait_for(
+                (
+                    (stdout, out_truncated),
+                    (stderr, err_truncated),
+                ) = await asyncio.wait_for(
                     asyncio.gather(out_task, err_task), timeout=2.0
                 )
             except TimeoutError:

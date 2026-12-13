@@ -18,20 +18,18 @@ import numpy as np
 from filelock import FileLock, Timeout
 
 from ..core.config import PROJECT_ROOT
-from ..infra.embedding_store import read_chunks
-from ..infra.embeddings.cache import VectorCache
-from ..infra.embeddings.config import (
+from ..core.storage import atomic_json, sha256_file, sha256_json
+from ..models.batch import VectorCache, read_chunks
+from ..models.config import (
     EMBEDDING_VERSION,
     MODEL_NAME,
     EmbeddingConfig,
+    TokenCounter,
     model_identity,
     resolve_model,
     runtime_environment,
 )
-from ..infra.embeddings.local import BGEBackend
-from ..infra.embeddings.vectors import EmbeddingBackend, normalize_vectors
-from ..infra.storage import atomic_json, sha256_file, sha256_json
-from ..infra.token_counter import TokenCounter
+from ..models.embeddings import BGEBackend, EmbeddingBackend, normalize_vectors
 
 logger = logging.getLogger(__name__)
 

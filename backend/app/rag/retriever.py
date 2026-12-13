@@ -1,23 +1,35 @@
-"""Orchestrate each search inside a single read-only database snapshot."""
+"""Plan, execute and report a search in one database snapshot."""
 
 from __future__ import annotations
 
 import threading
+from dataclasses import dataclass, field
 from pathlib import Path
 from time import perf_counter
 
 from psycopg.rows import dict_row
 
-from ..infra.db import DatabaseConfig
-from .channels import fetch_neighbor_chunks, keyword_search, vector_search
-from .encoding import EncoderCache
-from .fusion import DEFAULT_RRF_K
-from .neighbors import DEFAULT_NEIGHBOR_WINDOW, expand_neighbors, neighbor_pairs
+from ..core.storage import resolve_source
+from ..database.postgres import DatabaseConfig
+from ..models.encoder import EncoderCache
+from .channels import (
+    fetch_neighbor_chunks,
+    keyword_search,
+    open_snapshot,
+    read_catalog,
+    resolve_strategy,
+    vector_search,
+)
+from .fusion import (
+    DEFAULT_NEIGHBOR_WINDOW,
+    DEFAULT_RRF_K,
+    MAX_NEIGHBOR_WINDOW,
+    expand_neighbors,
+    neighbor_pairs,
+    rank_results,
+)
+from .query_rewrite import auto_scope as resolve_scope
 from .query_rewrite import build_lexical_terms, format_lexical_terms
-from .scope import auto_scope as resolve_scope
-from .search_plan import CONTENT_TYPES, STRATEGIES, VECTOR_MODES, SearchPlan
-from .search_results import RETRIEVAL_VERSION, ChannelResults, search_response
-from .snapshot import open_snapshot, read_catalog, resolve_strategy
 
 __all__ = [
     "CONTENT_TYPES",
@@ -25,9 +37,175 @@ __all__ = [
     "STRATEGIES",
     "VECTOR_MODES",
     "SearchEngine",
+    "SearchPlan",
     "close_shared_engine",
     "get_shared_engine",
 ]
+
+
+RETRIEVAL_VERSION = "hybrid-bm25-cjk-3"
+
+
+CONTENT_TYPES = ("text", "table", "figure")
+STRATEGIES = ("hybrid", "dense", "lexical")
+VECTOR_MODES = ("exact", "hnsw")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class SearchPlan:
+    query: str
+    top_k: int
+    content_type: str | None
+    document_id: str | None
+    source_file: str | None
+    min_score: float | None
+    mode: str
+    strategy: str
+    candidate_k: int | None
+    dense_weight: float
+    lexical_weight: float
+    rrf_k: int
+    auto_scope: bool
+    bilingual: bool
+    neighbor_window: int
+
+    def __post_init__(self) -> None:
+        if not self.query or not self.query.strip():
+            raise ValueError("查询不能为空")
+        if not 1 <= self.top_k <= 1000:
+            raise ValueError("top_k 必须是 1 到 1000 的整数")
+        if self.content_type is not None and self.content_type not in CONTENT_TYPES:
+            raise ValueError("content_type 必须是 text、table 或 figure")
+        if self.min_score is not None:
+            if self.strategy == "lexical":
+                raise ValueError("lexical 检索没有 dense 相似度，不能使用 min_score")
+            if not -1 <= self.min_score <= 1:
+                raise ValueError("min_score 必须在 -1 到 1 之间")
+        if self.mode not in VECTOR_MODES:
+            raise ValueError("mode 必须是 exact 或 hnsw")
+        if self.strategy not in STRATEGIES:
+            raise ValueError("strategy 必须是 hybrid、dense 或 lexical")
+        if self.candidate_k is not None and not self.top_k <= self.candidate_k <= 1000:
+            raise ValueError("candidate_k 必须是不小于 top_k、且不超过 1000 的整数")
+        if self.dense_weight < 0 or self.lexical_weight < 0:
+            raise ValueError("检索权重必须是非负数")
+        if (
+            self.strategy == "hybrid"
+            and self.dense_weight == 0
+            and self.lexical_weight == 0
+        ):
+            raise ValueError("hybrid 至少一个检索权重必须大于 0")
+        if not 1 <= self.rrf_k <= 10000:
+            raise ValueError("rrf_k 必须是 1 到 10000 的整数")
+        if not 0 <= self.neighbor_window <= MAX_NEIGHBOR_WINDOW:
+            raise ValueError(
+                f"neighbor_window 必须是 0 到 {MAX_NEIGHBOR_WINDOW} 的整数"
+            )
+
+    @property
+    def pool(self) -> int:
+        return self.candidate_k or min(1000, max(20, self.top_k * 4))
+
+    @property
+    def channel_k(self) -> int:
+        # Hybrid fallback keeps the original candidate pool.
+        return self.pool if self.strategy == "hybrid" else self.top_k
+
+    def use_dense(self, strategy: str) -> bool:
+        return strategy in {"dense", "dense_fallback_no_lexical_index"} or (
+            strategy == "hybrid" and self.dense_weight > 0
+        )
+
+    def use_lexical(self, strategy: str) -> bool:
+        return strategy == "lexical" or (
+            strategy == "hybrid" and self.lexical_weight > 0
+        )
+
+
+def _decorate_results(results: list[dict]) -> None:
+    for row in results:
+        row.setdefault("canonical_title", row["title"])
+        metadata = row.get("chunk_metadata") or {}
+        if metadata.get("source_url"):
+            row["source_url"] = metadata["source_url"]
+            row["pages"] = []  # Internal synthetic page 1 is not a real PDF page.
+        for key in ("source_pdf", "source_json", "markdown_path"):
+            resolved = resolve_source(row.get(key))
+            row[key] = str(resolved) if resolved else None
+        row["image_files"] = [
+            str(resolved)
+            for path in row.get("image_files", [])
+            if (resolved := resolve_source(path)) is not None
+        ]
+
+
+@dataclass(slots=True)
+class ChannelResults:
+    strategy: str
+    mode: str
+    dense: list[dict] = field(default_factory=list)
+    lexical: list[dict] = field(default_factory=list)
+    lexical_query: str | None = None
+
+    def rank(self, plan: SearchPlan) -> list[dict]:
+        return rank_results(
+            self.dense,
+            self.lexical,
+            strategy=self.strategy,
+            top_k=plan.top_k,
+            pool=plan.pool,
+            min_score=plan.min_score,
+            rrf_k=plan.rrf_k,
+            dense_weight=plan.dense_weight,
+            lexical_weight=plan.lexical_weight,
+        )
+
+
+def search_response(
+    plan: SearchPlan,
+    run: dict,
+    channels: ChannelResults,
+    results: list[dict],
+    *,
+    filters: dict,
+    matched: list[dict],
+    scope_reason: str | None,
+    started: float,
+) -> dict:
+    _decorate_results(results)
+    counts = {"dense": len(channels.dense), "lexical": len(channels.lexical)}
+    return {
+        "retrieval_version": RETRIEVAL_VERSION,
+        "query": plan.query,
+        "run_id": run["run_id"],
+        "model_id": run["model_id"],
+        "strategy": channels.strategy,
+        "mode": channels.mode,
+        "top_k": plan.top_k,
+        "candidate_k": plan.channel_k,
+        "neighbor_window": plan.neighbor_window,
+        "min_score": plan.min_score,
+        "filters": filters,
+        "scope_reason": scope_reason,
+        "matched_documents": [
+            {key: doc[key] for key in ("document_id", "source_file", "canonical_title")}
+            for doc in matched
+        ],
+        "bilingual": plan.bilingual,
+        "lexical_query": channels.lexical_query,
+        "channel_counts": counts,
+        "active_channels": [name for name, count in counts.items() if count],
+        "fusion": {
+            "method": "rrf",
+            "rrf_k": plan.rrf_k,
+            "dense_weight": plan.dense_weight,
+            "lexical_weight": plan.lexical_weight,
+        }
+        if channels.strategy == "hybrid"
+        else None,
+        "elapsed_seconds": round(perf_counter() - started, 3),
+        "results": results,
+    }
 
 
 def _dense_search(

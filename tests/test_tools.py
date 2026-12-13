@@ -7,8 +7,9 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from backend.app.infra import ais_db, storage
-from backend.app.infra.llm_client import DeepSeekClient, DeepSeekConfig
+from backend.app.core import storage
+from backend.app.models.llm import DeepSeekClient, DeepSeekConfig
+from backend.app.tools import ais_db
 from backend.app.tools.registry import ToolRegistry, ToolSpec, tool_sources
 from backend.app.tools.shell_tool import ShellArgs, _sanitized_env
 

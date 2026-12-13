@@ -4,8 +4,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..core.config import SKILLS_DIR
-from ..core.options import MAX_SELECTED_SKILLS
+from ..core.config import MAX_SELECTED_SKILLS, SKILLS_DIR
 
 MAX_SKILL_BYTES = 64 * 1024
 
@@ -47,7 +46,10 @@ class SkillLoader:
 
     def load(self, skill: Skill) -> str:
         resolved = skill.path.resolve()
-        if not resolved.is_relative_to(self.root.resolve()) or resolved.name != "SKILL.md":
+        if (
+            not resolved.is_relative_to(self.root.resolve())
+            or resolved.name != "SKILL.md"
+        ):
             raise ValueError("Skill 文件必须位于配置目录下")
         content = resolved.read_text(encoding="utf-8")
         if len(content.encode("utf-8")) > MAX_SKILL_BYTES:

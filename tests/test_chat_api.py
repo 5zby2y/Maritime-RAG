@@ -11,10 +11,10 @@ from fastapi.testclient import TestClient
 
 from backend.app.agent.loop import AgentLoop
 from backend.app.agent.runtime import AgentHarness
-from backend.app.api.chat_router import router
-from backend.app.api.exception_handlers import install_exception_handlers
-from backend.app.core.options import AnswerOptions
-from backend.app.infra.conversation_repo import ConversationRepository
+from backend.app.api.middleware import install_exception_handlers
+from backend.app.api.routes import chat_router
+from backend.app.core.config import AnswerOptions
+from backend.app.database.conversations import ConversationRepository
 from backend.app.services.chat_service import ChatService
 
 
@@ -35,7 +35,7 @@ def client(tmp_path, monkeypatch):
     )
     app = FastAPI()
     install_exception_handlers(app)
-    app.include_router(router)
+    app.include_router(chat_router)
     app.state.chat = ChatService(repository=repo, answers=runtime)
     with TestClient(app) as http:
         yield http

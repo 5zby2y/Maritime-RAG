@@ -8,11 +8,10 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 
-from backend.app.infra.embedding_client import EmbeddingConfig
-from backend.app.infra.token_counter import TokenCounter
 from backend.app.ingestion import indexer
 from backend.app.ingestion.chunker import chunk_document
 from backend.app.ingestion.embedder import build_embeddings
+from backend.app.models.config import EmbeddingConfig, TokenCounter
 
 IDENTITY = {"name": "离线测试", "identity_version": 2}
 

@@ -6,16 +6,16 @@ import json
 import pymupdf
 import pytest
 
-from backend.app.infra.token_counter import TokenCounter
-from backend.app.ingestion import parser
 from backend.app.ingestion.chunker import chunk_directory, chunk_document
-from backend.app.ingestion.chunking.tables import split_table_row
-from backend.app.ingestion.chunking.units import (
+from backend.app.ingestion.chunker.tables import split_table_row
+from backend.app.ingestion.chunker.units import (
     ChunkerConfig,
     document_units,
     embedding_text,
 )
+from backend.app.ingestion.parser import engine as parser
 from backend.app.ingestion.parser import process_pdf
+from backend.app.models.config import TokenCounter
 
 
 @pytest.mark.parametrize("include_references", [False, True])

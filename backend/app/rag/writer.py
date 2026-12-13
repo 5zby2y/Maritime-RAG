@@ -79,7 +79,9 @@ class AnswerWriter:
             }
         validation_errors: list[str] = []
         try:
-            response = await asyncio.to_thread(self.client.complete_json, prompt, inputs)
+            response = await asyncio.to_thread(
+                self.client.complete_json, prompt, inputs
+            )
         except RuntimeError as exc:
             validation_errors.append(str(exc))
             return None, validation_errors
@@ -152,12 +154,14 @@ class AnswerWriter:
         try:
             answer = general_answer_text(response["data"])
         except ValueError:
-            raw = response["data"].get("answer") if isinstance(response["data"], dict) else None
+            raw = (
+                response["data"].get("answer")
+                if isinstance(response["data"], dict)
+                else None
+            )
             if not isinstance(raw, str):
                 raise
-            cleaned = re.sub(
-                r"[ \t]*" + CITATION_TAG_RE.pattern, "", raw
-            ).strip()
+            cleaned = re.sub(r"[ \t]*" + CITATION_TAG_RE.pattern, "", raw).strip()
             if not cleaned:
                 raise
             answer = cleaned

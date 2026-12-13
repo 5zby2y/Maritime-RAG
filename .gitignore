@@ -11,6 +11,9 @@ __pycache__/
 *.local
 *.tsbuildinfo
 models/
+!backend/app/models/
+backend/app/models/*
+!backend/app/models/*.py
 data/
 workspace/
 *.sqlite3

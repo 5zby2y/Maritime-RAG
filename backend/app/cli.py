@@ -10,9 +10,9 @@ COMMANDS = {
     "chunk": (".ingestion.chunker", "结构化切块"),
     "embed": (".ingestion.embedder", "向量化并发布完整批次"),
     "import": (".ingestion.indexer", "导入已发布的向量批次"),
-    "database": (".infra.db", "初始化或检查 V2-Lite 数据库"),
+    "database": (".database.postgres", "初始化或检查 V2-Lite 数据库"),
     "catalog-sync": (
-        ".services.knowledge_service",
+        ".database.documents",
         "更新文档版本、别名与状态（--execute）",
     ),
     "serve": (".main", "启动 FastAPI 后端服务"),

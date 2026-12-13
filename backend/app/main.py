@@ -1,9 +1,9 @@
-"""FastAPI server exposing Maritime-RAG API and built React frontend."""
+"""Assemble the FastAPI service, MCP servers and built frontend."""
 
 import argparse
 import logging
 import os
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
@@ -12,18 +12,41 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
-from .api import chat_router, knowledge_router
-from .api.exception_handlers import install_exception_handlers
-from .api.middleware import install_browser_boundary
-from .core.config import (
-    CONFIG_DIR,
-    FRONTEND_DIST_DIR,
-    configure_logging,
-    read_settings,
-)
+from .api.middleware import install_browser_boundary, install_exception_handlers
+from .api.routes import chat_router, knowledge_router
+from .core.config import CONFIG_DIR, FRONTEND_DIST_DIR, configure_logging, read_settings
 from .rag.retriever import close_shared_engine
 from .services.chat_service import ChatService
-from .tools.mcp_server import mcp_lifespan, mount_mcp_servers
+from .tools import ais_mcp, web
+
+MCP_SERVERS = {
+    "ais": ais_mcp.server,
+    "deepseek": web.server,
+}
+
+
+def mount_mcp_servers(api: FastAPI, prefix: str = "/mcp") -> list:
+    """Mount all Streamable HTTP MCP apps on a FastAPI app and return their servers."""
+    base = prefix.rstrip("/")
+    mounted = []
+    for name, server in MCP_SERVERS.items():
+        sub_app = server.streamable_http_app(
+            streamable_http_path="/",
+            json_response=True,
+            stateless_http=True,
+        )
+        api.mount(f"{base}/{name}", sub_app, name=f"mcp-{name}")
+        mounted.append(server)
+    return mounted
+
+
+@asynccontextmanager
+async def mcp_lifespan(servers: list):
+    """Run Streamable HTTP session managers for the lifetime of the host process."""
+    async with AsyncExitStack() as stack:
+        for server in servers:
+            await stack.enter_async_context(server.session_manager.run())
+        yield
 
 
 def _mount_frontend(api: FastAPI, dist_dir: Path) -> None:
@@ -91,8 +114,8 @@ def create_app(service=None, *, origins=None, frontend_dist: Path = FRONTEND_DIS
 
     install_browser_boundary(api, allowed)
     install_exception_handlers(api)
-    api.include_router(chat_router.router)
-    api.include_router(knowledge_router.router)
+    api.include_router(chat_router)
+    api.include_router(knowledge_router)
     mounted_mcp.extend(mount_mcp_servers(api))
     _mount_frontend(api, frontend_dist)
     return api

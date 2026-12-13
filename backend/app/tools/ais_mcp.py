@@ -9,7 +9,7 @@ from typing import Any
 from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
-from ..infra.ais_db import AISDatabase
+from .ais_db import AISDatabase
 
 server = MCPServer("Maritime AIS PostgreSQL tools")
 
@@ -49,7 +49,12 @@ def get_vessel_track(
 ) -> dict:
     """按 MMSI 查询单艘船舶的 AIS 汇总统计和均匀抽样轨迹点。dataset 可选 ship_ais 或 typhoon；传入 export_csv（如 'track_212654000.csv'）可将完整轨迹导出到 workspace 目录供绘图。"""
     return _db().get_vessel_track(
-        mmsi, dataset=dataset, start_time=start_time, end_time=end_time, limit=limit, export_csv=export_csv
+        mmsi,
+        dataset=dataset,
+        start_time=start_time,
+        end_time=end_time,
+        limit=limit,
+        export_csv=export_csv,
     )
 
 
@@ -67,8 +72,15 @@ def query_area_vessels(
 ) -> dict:
     """按经纬度矩形区域与时间窗口查询海域内的船舶列表、船型、航速及点位统计。dataset 可选 ship_ais 或 typhoon。"""
     return _db().query_area_vessels(
-        min_lon, max_lon, min_lat, max_lat,
-        dataset=dataset, start_time=start_time, end_time=end_time, ship_type=ship_type, limit=limit,
+        min_lon,
+        max_lon,
+        min_lat,
+        max_lat,
+        dataset=dataset,
+        start_time=start_time,
+        end_time=end_time,
+        ship_type=ship_type,
+        limit=limit,
     )
 
 
@@ -83,7 +95,12 @@ def query_port_activity(
 ) -> dict:
     """查询指定港口的船舶靠泊/停靠统计与各船型数量（中文港名，如 厦门港、高雄港、台中港）。dataset 可选 typhoon 或 ship_ais。"""
     return _db().query_port_activity(
-        port_name, dataset=dataset, start_time=start_time, end_time=end_time, ship_type=ship_type, limit=limit
+        port_name,
+        dataset=dataset,
+        start_time=start_time,
+        end_time=end_time,
+        ship_type=ship_type,
+        limit=limit,
     )
 
 
@@ -99,13 +116,15 @@ def query_typhoon_impact(
     """查询台风路径、34/50/64节风圈半径，以及进入台风中心指定海里范围内（1-500海里）的受影响船舶统计与最近船舶明细。in_port=1仅看在港避风船，0仅看在航船。"""
     return _db().query_typhoon_impact(
         max_distance_nm=max_distance_nm,
-        start_time=start_time, end_time=end_time, ship_type=ship_type, in_port=in_port, limit=limit,
+        start_time=start_time,
+        end_time=end_time,
+        ship_type=ship_type,
+        in_port=in_port,
+        limit=limit,
     )
 
 
 @_ais_tool
-def run_readonly_sql(
-    sql: str, limit: int = 50, export_csv: str | None = None
-) -> dict:
+def run_readonly_sql(sql: str, limit: int = 50, export_csv: str | None = None) -> dict:
     """在 `ship_ais` 数据库上执行自定义只读 SELECT/WITH 统计分析 SQL（15秒超时保护）。不传 export_csv 最多返回 200 行；传入 export_csv 可将完整结果（最多 5 万行）导出到 workspace 目录。"""
     return _db().run_readonly_sql(sql, limit=limit, export_csv=export_csv)

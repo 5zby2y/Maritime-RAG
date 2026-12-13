@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from backend.app.infra import mcp_client
+from backend.app.tools import mcp_client
 
 
 class Client:

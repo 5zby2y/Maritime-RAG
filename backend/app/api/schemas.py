@@ -4,7 +4,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictStr
 
-from ..core.options import AnswerOptions
+from ..core.config import AnswerOptions
 
 Identifier = Annotated[StrictStr, Field(min_length=1, max_length=128)]
 

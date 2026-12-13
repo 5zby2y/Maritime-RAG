@@ -16,8 +16,7 @@ class KnowledgeSearchArgs(BaseModel):
 
 
 def search_knowledge(arguments: KnowledgeSearchArgs) -> dict:
-    from ..infra.llm_client import DeepSeekClient
-    from ..infra.model_provider import DeepSeekConfig
+    from ..models.llm import DeepSeekClient, DeepSeekConfig
     from ..rag.citation import prepare_evidence
     from ..rag.comparison import retrieve_evidence
     from ..rag.query_rewrite import is_comparison_question
@@ -56,7 +55,7 @@ def list_local_knowledge_documents() -> list[dict[str, str]]:
     except ImportError:
         return []
     try:
-        from ..infra.db import DatabaseConfig
+        from ..database.postgres import DatabaseConfig
 
         cfg = DatabaseConfig.load()
         with cfg.connect() as conn, conn.cursor(row_factory=dict_row) as cur:

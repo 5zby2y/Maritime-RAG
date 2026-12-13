@@ -10,9 +10,9 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from backend.app.core.exceptions import NotFoundError
-from backend.app.infra import conversation_repo
-from backend.app.infra.conversation_repo import ConversationRepository
-from backend.app.services.job_manager import ChatWorker
+from backend.app.database import conversations
+from backend.app.database.conversations import ConversationRepository
+from backend.app.services.jobs import ChatWorker
 
 
 def test_conversation_repo_exists_and_corrupt_turn_resilience(tmp_path):
@@ -67,8 +67,8 @@ def test_history_stops_after_six_usable_turns(tmp_path, monkeypatch):
         repo.append(other, "other", {"answer": "other"})
         if idx % 2:
             repo.append(sid, "invalid", {"status": "invalid"})
-    decoded = Mock(wraps=conversation_repo._decode_turn)
-    monkeypatch.setattr(conversation_repo, "_decode_turn", decoded)
+    decoded = Mock(wraps=conversations._decode_turn)
+    monkeypatch.setattr(conversations, "_decode_turn", decoded)
     assert repo.history(sid) == [
         message
         for idx in range(6, 12)

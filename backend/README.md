@@ -1,56 +1,52 @@
-# Maritime-RAG 后端导航
+# Maritime-RAG 后端
 
-HTTP 服务从 [app/main.py](app/main.py) 启动，命令行入口在 [app/cli.py](app/cli.py)。下面的路径按实际调用顺序排列。
+HTTP 服务由 [main.py](app/main.py) 装配，部署入口为 `backend.app.main:app`。命令行从 [cli.py](app/cli.py) 进入。下表按要修改的业务列出起点。
 
-## 一次问答
-
-1. [chat_router.py](app/api/chat_router.py) 接收请求。[AnswerOptions](app/core/options.py) 统一校验模型、思考模式、联网开关和技能列表。
-2. [ChatService](app/services/chat_service.py) 检查会话。[ChatWorker](app/services/job_manager.py) 按会话和请求编号去重、分配线程。[ChatJob](app/services/chat_job.py) 维护单个任务的状态、事件和取消操作。
-3. [AgentHarness](app/agent/runtime.py) 加载历史，装配模型和工具。[AgentLoop](app/agent/loop.py) 决定何时继续规划、执行工具或结束。
-4. [答案合成](app/agent/synthesis.py) 根据证据选择回答方式。[引用校验](app/rag/citation.py) 检查来源。[会话仓库](app/infra/conversation_repo.py) 将结果写入 SQLite，返回稳定的 `turn_id`。
-
-| 需要修改的行为 | 代码位置 |
+| 目标 | 首先看这里 |
 | --- | --- |
-| 工具协议、模型消息格式 | [agent/messages.py](app/agent/messages.py) |
-| 历史、轮次、压缩策略 | [agent/context.py](app/agent/context.py)、[agent/memory.py](app/agent/memory.py) |
-| 工具注册、并发、顺序和超时 | [tools/registry.py](app/tools/registry.py)、[agent/executor.py](app/agent/executor.py) |
-| 工具结果预览、证据编号和附件 | [agent/observations.py](app/agent/observations.py) |
-| 模型设置、请求与重试 | [infra/model_provider.py](app/infra/model_provider.py)、[infra/llm_client.py](app/infra/llm_client.py) |
-| 船舶数据集、查询条件和导出 | [infra/ais/](app/infra/ais/)、[infra/ais_db.py](app/infra/ais_db.py) |
+| HTTP 路径、参数、错误响应 | [api/routes.py](app/api/routes.py) · [schemas.py](app/api/schemas.py) · [middleware.py](app/api/middleware.py) |
+| 会话、异步问答、取消与重试 | [services/chat_service.py](app/services/chat_service.py) · [jobs.py](app/services/jobs.py) |
+| 规划、工具执行和回答合成 | [agent/loop.py](app/agent/loop.py) · [executor.py](app/agent/executor.py) · [synthesis.py](app/agent/synthesis.py) |
+| 检索、排名和证据引用 | [rag/retriever.py](app/rag/retriever.py) · [fusion.py](app/rag/fusion.py) · [citation.py](app/rag/citation.py) |
+| PDF、切块、向量生成和发布 | [ingestion/pipeline.py](app/ingestion/pipeline.py) |
+| 大模型、向量模型、分词和缓存 | [models/](app/models/) |
+| PostgreSQL 文档目录、索引和 SQLite 会话 | [database/](app/database/) |
+| 工具注册、AIS、联网和 MCP 连接 | [tools/registry.py](app/tools/registry.py) · [ais_mcp.py](app/tools/ais_mcp.py) · [web.py](app/tools/web.py) · [mcp_client.py](app/tools/mcp_client.py) |
+| 项目配置、回答选项、文件路径与错误类型 | [core/config.py](app/core/config.py) · [storage.py](app/core/storage.py) · [exceptions.py](app/core/exceptions.py) |
 
-任务状态保存在进程内。同一会话一次只运行一个任务，整个进程最多同时运行两个。取消时，已启动的同步调用可能需要等待线程退出。已保存的答案会保留。
+## 三条主要流程
 
-## 一次检索
+**问答**　路由把请求交给 `ChatService`。`ChatWorker` 按会话和请求编号去重并调度，`ChatJob` 保存状态。[运行时](app/agent/runtime.py) 加载历史、装配工具并保存答案。[上下文](app/agent/context.py) 管理压缩与轮次，[消息](app/agent/messages.py) 负责模型协议，[观察记录](app/agent/observations.py) 整理证据和附件。一次会话只允许一个活动任务，每个进程最多两个。取消后，已经启动的同步调用可能需要等待线程退出。
 
-[SearchEngine.search](app/rag/retriever.py) 负责调度。一次查询的文档范围、检索通道和相邻切块都使用同一个只读事务。
+**检索**　`SearchEngine.search` 校验检索计划，在同一只读事务中读取文档范围、检索结果和相邻切块。文档版本与查询词在 [query_rewrite.py](app/rag/query_rewrite.py) 中处理。术语表在 [lexicon.py](app/rag/lexicon.py)，向量和关键词 SQL 在 [channels.py](app/rag/channels.py)，跨文档比较在 [comparison.py](app/rag/comparison.py)。
 
-| 需要修改的行为 | 代码位置 |
+**入库**　[解析 PDF](app/ingestion/parser/engine.py) → [结构化切块](app/ingestion/chunker/engine.py) → [生成向量](app/ingestion/embedder.py) → [校验并导入](app/ingestion/indexer.py)。执行 `ingest --publish` 时，只导入本次生成的批次。[索引仓库](app/database/index.py) 完成写入和核对后才切换当前批次。
+
+## 旧脚本迁移
+
+下表的模块名均相对于 `backend.app`。常用的 `ingestion.parser.parse_pdf`、`ingestion.chunker.chunk_document`、`rag.retriever.SearchEngine` 保持不变。直接运行解析或切块时使用 `python -m backend.app.cli parse` 和 `python -m backend.app.cli chunk`。
+
+| 原位置 | 新位置 |
 | --- | --- |
-| 参数检查、候选数量和通道选择 | [search_plan.py](app/rag/search_plan.py) |
-| 当前批次、目录读取和版本选择 | [snapshot.py](app/rag/snapshot.py)、[scope.py](app/rag/scope.py) |
-| 海事词表、法规编号和中英文分词 | [lexicon.py](app/rag/lexicon.py)、[query_rewrite.py](app/rag/query_rewrite.py) |
-| 向量编码复用、PostgreSQL 查询 | [encoding.py](app/rag/encoding.py)、[channels.py](app/rag/channels.py) |
-| 排名融合、上下文扩展和结果字段 | [fusion.py](app/rag/fusion.py)、[neighbors.py](app/rag/neighbors.py)、[search_results.py](app/rag/search_results.py) |
-| 跨文档比较和可选的模型重排 | [comparison.py](app/rag/comparison.py) |
-
-目录同步可以在同一向量批次内更新别名和版本状态。自动匹配文档时读取当前事务中的目录，显式指定文档或文件时跳过目录查询。
-
-## 一次入库
-
-[pipeline.py](app/ingestion/pipeline.py) 串联四个阶段。每个入口都能用命令行单独运行。
-
-| 阶段 | 入口 | 实现 |
-| --- | --- | --- |
-| PDF 解析 | [parser.py](app/ingestion/parser.py) | [parsing/](app/ingestion/parsing/) 按页面提取、版面、标题、表格、图片、重排和导出分工 |
-| 切块 | [chunker.py](app/ingestion/chunker.py) | [chunking/](app/ingestion/chunking/) 跟踪章节、生成内容单元、拆分超长表格 |
-| 向量生成 | [embedder.py](app/ingestion/embedder.py) | [infra/embeddings/](app/infra/embeddings/) 管理模型配置、编码、归一化和缓存 |
-| 写入索引 | [indexer.py](app/ingestion/indexer.py) | [validation.py](app/ingestion/validation.py) 校验批次，[sources.py](app/ingestion/sources.py) 整理来源，[index_repo.py](app/infra/index_repo.py) 写入、核对并切换批次 |
-
-向量生成完成后才更新磁盘上的 `current.json`。执行 `ingest --publish` 时，入库批次必须与本次生成的路径一致。数据库中的当前批次只在写入和核对都成功后切换。目录同步和入库共用 [文档仓库](app/infra/document_repo.py) 中的事务锁。
+| `api.chat_router`、`api.knowledge_router`、`api.exception_handlers` | 两组路由在 `api.routes`，错误处理在 `api.middleware` |
+| `infra.db`、`infra.conversation_repo`、`infra.document_repo`、`infra.index_repo` | `database.postgres`、`database.conversations`、`database.documents`、`database.index` |
+| `infra.llm_client`、`infra.model_provider` | `models.llm` |
+| `infra.embedding_client`、`infra.embeddings.*` | `models.encoder` 管查询编码，`models.embeddings` 管推理，`models.config` 管配置和分词，`models.batch` 管批次与缓存 |
+| `infra.model_cache`、`infra.token_counter`、`infra.embedding_store` | 模型路径与分词在 `models.config`，批次读取在 `models.batch` |
+| `infra.storage`、`core.options` | `core.storage`、`core.config` |
+| `infra.ais_db`、`infra.mcp_client`、`infra.deepseek_web` | `tools.ais_db`、`tools.mcp_client`、`tools.web` |
+| `infra.ais.*`、`tools.native_tools`、`tools.deepseek_mcp`、`tools.mcp_server` | `tools.ais_data`、`tools.registry`、`tools.web`、`main` |
+| `rag.search_plan`、`rag.search_results`、`rag.snapshot` | 检索计划和结果在 `rag.retriever`，快照读取在 `rag.channels` |
+| `rag.encoding`、`rag.scope`、`rag.neighbors` | `models.encoder`、`rag.query_rewrite`、`rag.fusion` |
+| `ingestion.cleaner`、`ingestion.sources`、`ingestion.validation` | 文本清理在 `ingestion.text`，来源和校验在 `ingestion.indexer` |
+| `ingestion.parsing.*`、`ingestion.chunking.*` | `ingestion.parser.*`、`ingestion.chunker.*` |
+| `ingestion.assets`、`ingestion.models` | `ingestion.parser.images`、`tables`、`rows` 和 `types` |
+| `agent.memory`、`agent.routing` | 压缩归 `agent.context`，路由判断分别归 `loop`、`executor`、`synthesis` |
+| `services.chat_job`、`services.job_manager`、`services.knowledge_service` | `services.jobs` 管任务，`database.documents` 管目录同步 |
 
 ## 本地检查
 
-在项目根目录使用 Python 3.12 运行以下命令。
+在项目根目录用 Python 3.12 执行以下命令。
 
 ```powershell
 python -m pip install -r requirements-dev.txt
@@ -59,6 +55,6 @@ python -m ruff check backend tests main.py
 python -m backend.app.cli --help
 ```
 
-使用 `python -m backend.app.cli serve` 启动服务。实际问答需要模型配置，实际检索需要 PostgreSQL、pgvector 和已发布的向量批次。本地 BGE-M3 推理还需要模型文件、PyTorch、Transformers 和 FlagEmbedding。
+`python -m backend.app.cli serve` 启动服务。实际问答需要模型配置。实际检索需要 PostgreSQL、pgvector 和已发布的向量批次。本地 BGE-M3 推理还需要模型文件、PyTorch、Transformers 和 FlagEmbedding。
 
-`database --check` 检查数据库结构。`database --init` 初始化空库。`catalog-sync` 默认预览，加 `--execute` 才写入。
+`database --check` 检查结构，`database --init` 初始化空库。`catalog-sync` 默认预览，加 `--execute` 才写入。
