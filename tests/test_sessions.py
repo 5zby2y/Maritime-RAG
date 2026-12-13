@@ -150,20 +150,21 @@ def test_job_manager_caps_finished_jobs_to_15():
 
     worker = ChatWorker(DummyAnswers())
     for i in range(25):
-        worker.jobs[f"done_{i}"] = {
-            "session": f"s_{i}",
-            "question": "q",
-            "options": {},
-            "request_id": None,
-            "status": "complete",
-            "events": [],
-            "result": {"answer": "ok"},
-            "error": None,
-            "loop": None,
-            "task": None,
-            "cancel_requested": False,
-        }
+        assert finished_job(worker, worker.start(f"s_{i}", "q"))["status"] == "complete"
     jid = worker.start("s_new", "新问题")
     assert finished_job(worker, jid)["status"] == "complete"
-    # 15 retained prior finished jobs + 1 newly added job = 16
     assert len(worker.jobs) <= 16
+
+
+def test_failed_thread_start_leaves_session_available(monkeypatch):
+    worker = ChatWorker(Mock(answer=AsyncMock(return_value={"answer": "ok"})))
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            threading.Thread, "start", Mock(side_effect=RuntimeError("cannot start"))
+        )
+        with pytest.raises(RuntimeError, match="cannot start"):
+            worker.start("s", "q", request_id="request")
+    assert not worker.active_jobs("s")
+    assert worker.find_job_by_request("s", "request") is None
+    jid = worker.start("s", "q", request_id="request")
+    assert finished_job(worker, jid)["status"] == "complete"
