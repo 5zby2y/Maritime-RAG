@@ -1,0 +1,229 @@
+@media (min-width:1500px) {
+  .welcome {
+    margin-top: 9vh;
+  }
+
+  .sidebar {
+    width: 285px;
+  }
+}
+
+@media (max-width:1000px) {
+  .sidebar {
+    width: 230px;
+    padding-left: 13px;
+    padding-right: 13px;
+  }
+
+  .topbar {
+    padding: 0 23px;
+  }
+
+  .messages {
+    padding-left: 24px;
+    padding-right: 24px;
+  }
+
+  .composer-area {
+    padding-left: 24px;
+    padding-right: 24px;
+  }
+
+  .workspace-badge {
+    display: none;
+  }
+
+  .suggestions button {
+    padding: 16px;
+  }
+
+  .welcome {
+    margin-top: 3vh;
+  }
+}
+
+@media (max-width:720px) {
+  .mobile-only {
+    display: inline-grid;
+  }
+
+  .sidebar {
+    position: fixed;
+    inset: 0 auto 0 0;
+    width: 280px;
+    transform: translateX(-100%);
+    visibility: hidden;
+    transition: transform .2s,visibility .2s;
+    padding: 24px 16px;
+  }
+
+  .sidebar-expanded .sidebar {
+    transform: translateX(0);
+    visibility: visible;
+  }
+
+  .sidebar-expanded .sidebar-overlay {
+    display: block;
+    position: fixed;
+    inset: 0;
+    background: #152f3d66;
+    z-index: 19;
+  }
+
+  .brand {
+    padding-bottom: 26px;
+  }
+
+  .brand .icon-button {
+    margin-left: auto;
+    color: #c4d7d4;
+  }
+
+  .topbar {
+    height: 70px;
+    padding: 0 14px;
+    gap: 10px;
+  }
+
+  .heading h1 {
+    font-size: 13px;
+    max-width: 46vw;
+  }
+
+  .heading .eyebrow {
+    font-size: 8px;
+    letter-spacing: 1px;
+  }
+
+  .topbar>.text-button {
+    font-size: 10px;
+  }
+
+  .topbar>.icon-button {
+    width: 29px;
+  }
+
+  .messages {
+    padding: 15px 18px 5px;
+  }
+
+  .welcome {
+    margin: 25px auto 18px;
+  }
+
+  .welcome-symbol {
+    width: 53px;
+    height: 53px;
+    border-radius: 15px;
+    margin-bottom: 20px;
+  }
+
+  .welcome-symbol .icon {
+    width: 29px;
+  }
+
+  .welcome .eyebrow {
+    font-size: 9px;
+  }
+
+  .welcome h2 {
+    font-size: 23px;
+  }
+
+  .welcome>p {
+    font-size: 11px;
+    max-width: 250px;
+    margin: auto;
+  }
+
+  .capabilities {
+    gap: 17px;
+    margin: 22px 0 26px;
+    font-size: 10px;
+  }
+
+  .suggestions {
+    gap: 9px;
+  }
+
+  .suggestions button {
+    padding: 13px 12px;
+    min-height: 84px;
+  }
+
+  .suggestions strong {
+    font-size: 11px;
+    line-height: 1.7;
+    margin-top: 7px;
+  }
+
+  .suggestions button>span:first-child {
+    font-size: 9px;
+  }
+
+  .suggestion-arrow {
+    right: 10px;
+    top: 15px;
+    font-size: 15px;
+  }
+
+  .composer-area {
+    padding: 0 14px 10px;
+  }
+
+  .composer {
+    padding: 12px 13px 9px;
+  }
+
+  .composer textarea {
+    font-size: 16px;
+    min-height: 43px;
+  }
+
+  .composer-note {
+    font-size: 8px;
+  }
+
+  .source-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .message.user {
+    margin-left: 6%;
+    font-size: 13px;
+  }
+
+  .answer-body {
+    font-size: 13px;
+  }
+
+  .notice {
+    padding: 8px 13px;
+    gap: 8px;
+  }
+
+  .notice .text-button {
+    font-size: 10px;
+  }
+
+  .session-delete {
+    opacity: 1;
+  }
+
+  .status-row {
+    font-size: 10px;
+  }
+
+  .stop-button {
+    padding: 8px;
+    font-size: 10px;
+  }
+}
+
+@media (prefers-reduced-motion:reduce) {
+  *, *::before, *::after {
+    scroll-behavior: auto !important;
+    transition: none !important;
+    animation: none !important;
+  }
+}

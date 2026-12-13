@@ -1,0 +1,120 @@
+.messages {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 25px 36px 10px;
+  scrollbar-width: thin;
+  scrollbar-color: #cdd8d1 transparent;
+  scroll-behavior: smooth;
+}
+
+.welcome {
+  max-width: 770px;
+  margin: clamp(18px,5vh,70px) auto 30px;
+  text-align: center;
+}
+
+.welcome-symbol {
+  display: grid;
+  place-items: center;
+  color: var(--teal);
+  width: 65px;
+  height: 65px;
+  background: #e9f1eb;
+  border: 1px solid #dbe7df;
+  border-radius: 20px;
+  margin: 0 auto 25px;
+  box-shadow: 0 6px 20px #103b2d05;
+}
+
+.welcome-symbol .icon {
+  width: 35px;
+  height: 35px;
+}
+
+.welcome .eyebrow {
+  font-size: 11px;
+  letter-spacing: 2px;
+  color: #7f9189;
+}
+
+.welcome h2 {
+  font-size: clamp(23px,2.5vw,31px);
+  letter-spacing: 1px;
+  font-weight: 500;
+  margin: 15px 0 12px;
+}
+
+.welcome>p {
+  font-size: 13px;
+  color: #839087;
+  line-height: 1.8;
+  margin: 0;
+}
+
+.capabilities {
+  display: flex;
+  justify-content: center;
+  gap: 24px;
+  margin: 24px 0 35px;
+  font-size: 11px;
+  color: #5d786a;
+}
+
+.capabilities>span {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.capabilities .icon {
+  width: 15px;
+  height: 15px;
+}
+
+.suggestions {
+  display: grid;
+  grid-template-columns: repeat(2,minmax(0,1fr));
+  gap: 12px;
+  text-align: left;
+}
+
+.suggestions button {
+  background: #ffffffbd;
+  border: 1px solid #e1e8e1;
+  border-radius: 10px;
+  padding: 18px 22px;
+  text-align: left;
+  position: relative;
+  min-height: 86px;
+}
+
+.suggestions button:hover {
+  border-color: #91b9a9;
+  background: #fff;
+  box-shadow: 0 3px 14px #2b695609;
+}
+
+.suggestions button>span:first-child {
+  font-size: 10px;
+  color: #84958c;
+  letter-spacing: .5px;
+}
+
+.suggestions strong {
+  display: block;
+  font-size: 12px;
+  font-weight: 500;
+  margin-top: 10px;
+  color: #3a5549;
+  padding-right: 15px;
+}
+
+.suggestion-arrow {
+  position: absolute;
+  right: 18px;
+  top: 33px;
+  color: #9fb3a7;
+  font-size: 19px;
+}

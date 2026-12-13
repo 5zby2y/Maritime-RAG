@@ -1,0 +1,140 @@
+.answer-settings {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 13px;
+  padding-top: 12px;
+  border-top: 1px solid #edf1ec;
+}
+
+.model-picker {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11px;
+  color: #718578;
+  padding: 0 9px;
+  border: 1px solid #dfe8de;
+  border-radius: 8px;
+  min-width: 0;
+  background: #f8faf7;
+}
+
+.model-picker select {
+  font: inherit;
+  font-size: 12px;
+  max-width: 185px;
+  min-height: 34px;
+  border: 0;
+  background: transparent;
+  color: #345446;
+  cursor: pointer;
+}
+
+.model-picker select:focus-visible {
+  outline: 2px solid #75bdb7;
+  outline-offset: 1px;
+  border-radius: 4px;
+}
+
+.capability-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 7px 10px;
+  background: #f8faf7;
+  border: 1px solid #dfe8de;
+  border-radius: 8px;
+  font-size: 11px;
+  color: #718578;
+  white-space: nowrap;
+}
+
+.capability-toggle .icon {
+  width: 15px;
+  height: 15px;
+}
+
+.toggle-state {
+  font-size: 9px;
+  color: #87978c;
+  padding: 2px 5px;
+  border-radius: 4px;
+  background: #ecf0eb;
+}
+
+.capability-toggle:hover {
+  border-color: #9ebfab;
+}
+
+.capability-toggle[aria-pressed="true"] {
+  background: #e5f2eb;
+  border-color: #8ebba5;
+  color: #176b55;
+}
+
+.capability-toggle[aria-pressed="true"] .toggle-state {
+  background: #cbe7d9;
+  color: #216c50;
+}
+
+.model-picker:has(select:disabled) {
+  opacity: .5;
+}
+
+.model-picker select:disabled {
+  cursor: not-allowed;
+}
+
+@media (max-width:720px) {
+  .answer-settings {
+    gap: 6px;
+  }
+
+  .model-picker {
+    flex: 1 1 100%;
+    justify-content: space-between;
+  }
+
+  .model-picker select {
+    max-width: calc(100% - 45px);
+    flex: 1;
+    font-size: 14px;
+  }
+
+  .capability-toggle {
+    flex: 1;
+    min-height: 38px;
+  }
+
+  .model-picker select {
+    min-height: 38px;
+  }
+}
+
+.composer-bottom {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 10px;
+}
+
+.composer-bottom .composer-note {
+  flex: 1;
+}
+
+.char-count {
+  font-size: 10px;
+  color: var(--muted);
+}
+
+.confirm-dialog {
+  max-width: min(420px,90vw);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 25px;
+  color: var(--ink);
+}

@@ -1,0 +1,103 @@
+.composer-area {
+  width: 100%;
+  max-width: 922px;
+  margin: 0 auto;
+  flex: none;
+  padding: 0 36px 14px;
+}
+
+.status-row {
+  min-height: 32px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 11px;
+  color: #84958a;
+}
+
+.status-row #status {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.status-row .text-button {
+  font-size: 11px;
+}
+
+.composer {
+  background: #fff;
+  border: 1px solid #dce5da;
+  border-radius: 13px;
+  padding: 15px 17px 10px;
+  box-shadow: 0 5px 22px #263b2c05;
+  transition: border-color .2s;
+}
+
+.composer:focus-within {
+  border-color: #80ac96;
+  box-shadow: 0 0 0 3px #127c7808;
+}
+
+.composer textarea {
+  display: block;
+  border: 0;
+  outline: none !important;
+  box-shadow: none;
+  width: 100%;
+  resize: none;
+  min-height: 45px;
+  max-height: 180px;
+  padding: 0;
+  background: none;
+  font-size: 13px;
+  line-height: 1.8;
+  color: #294736;
+  scrollbar-width: thin;
+}
+
+.composer textarea::placeholder {
+  color: #9daaa0;
+}
+
+.send-button {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  color: #fff;
+  background: var(--teal);
+  border-radius: 8px;
+  flex: none;
+}
+
+.send-button:hover {
+  background: #0d6966;
+}
+
+.send-button:disabled {
+  background: #dae7dc;
+  color: #9cb19f;
+  opacity: 1;
+}
+
+.stop-button {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: #886245;
+  background: #f8efe5;
+  border-radius: 7px;
+  padding: 8px 11px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.composer-note {
+  text-align: center;
+  font-size: 9px;
+  letter-spacing: .4px;
+  color: #9aa59a;
+  margin: 11px 0 0;
+}

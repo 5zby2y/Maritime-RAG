@@ -1,0 +1,54 @@
+.mobile-only {
+  display: none;
+}
+
+.sidebar-overlay {
+  display: none;
+}
+
+dialog {
+  border: 1px solid #e3e8e1;
+  border-radius: 16px;
+  padding: 27px;
+  width: min(420px,calc(100vw - 32px));
+  color: var(--ink);
+  box-shadow: 0 24px 100px #112e3b30;
+}
+
+dialog::backdrop {
+  background: #102f3b66;
+  backdrop-filter: blur(3px);
+}
+
+dialog h2 {
+  font-size: 18px;
+  font-weight: 600;
+  margin: 20px 0 12px;
+}
+
+dialog p {
+  font-size: 13px;
+  color: #7a8580;
+  line-height: 1.85;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 25px;
+}
+
+.danger-button {
+  padding: 10px 18px;
+  border-radius: 7px;
+  font-size: 12px;
+  background: var(--danger);
+  color: white;
+}
+
+.danger-button:hover {
+  background: #a74039;
+}
