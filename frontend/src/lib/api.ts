@@ -33,6 +33,7 @@ export async function api<T>(path: string, data?: unknown): Promise<T> {
 }
 
 export interface SSEFrame {
+  id?: string;
   event: string;
   data: Record<string, unknown>;
 }
@@ -40,16 +41,19 @@ export interface SSEFrame {
 export interface StreamSSEOptions {
   body?: unknown;
   signal?: AbortSignal;
+  lastEventId?: string;
   onFrame: (frame: SSEFrame) => void;
 }
 
 function parseSSEBlock(block: string): SSEFrame | null {
+  let id: string | undefined;
   let event = 'message';
   const lines: string[] = [];
   for (const raw of block.split('\n')) {
     const line = raw.replace(/\r$/, '');
     if (!line || line.startsWith(':')) continue;
-    if (line.startsWith('event:')) event = line.slice(6).trim() || 'message';
+    if (line.startsWith('id:')) id = line.slice(3).trim() || undefined;
+    else if (line.startsWith('event:')) event = line.slice(6).trim() || 'message';
     else if (line.startsWith('data:')) lines.push(line.slice(5).replace(/^ /, ''));
   }
   if (!lines.length) return null;
@@ -59,19 +63,20 @@ function parseSSEBlock(block: string): SSEFrame | null {
     const data = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
       ? parsed as Record<string, unknown>
       : { value: parsed };
-    return { event, data };
+    return { id, event, data };
   } catch {
-    return { event, data: { text: payload } };
+    return { id, event, data: { text: payload } };
   }
 }
 
-export async function streamSSE(path: string, { body, signal, onFrame }: StreamSSEOptions): Promise<void> {
+export async function streamSSE(path: string, { body, signal, lastEventId, onFrame }: StreamSSEOptions): Promise<void> {
   let response: Response;
   try {
     response = await fetch(apiURL(path), {
       method: body === undefined ? 'GET' : 'POST',
       headers: {
         Accept: 'text/event-stream',
+        ...(lastEventId ? {'Last-Event-ID': lastEventId} : {}),
         ...(body === undefined ? {} : {'Content-Type': 'application/json'}),
       },
       body: body === undefined ? undefined : JSON.stringify(body),

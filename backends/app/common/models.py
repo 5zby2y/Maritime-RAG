@@ -23,6 +23,9 @@ Identifier = Annotated[StrictStr, Field(min_length=1, max_length=128)]
 # ---------------------------------------------------------------------------
 
 
+_ALLOWED_MODELS: frozenset[str] = frozenset(item[0] for item in CHAT_MODELS)
+
+
 class AnswerOptions(BaseModel):
     """单次问答的高级选项（模型、深度思考、联网搜索与显式启用的技能）。"""
 
@@ -32,6 +35,26 @@ class AnswerOptions(BaseModel):
     thinking: StrictBool = False
     web_search: StrictBool = True
     skills: list[StrictStr] = Field(default_factory=list, max_length=3)
+
+    @classmethod
+    def normalize(
+        cls,
+        value: AnswerOptions | dict[str, Any] | None = None,
+        *,
+        check_model: bool = False,
+    ) -> AnswerOptions:
+        """统一规范化前端/内部传入的问答选项（技能去重裁剪 + 可选模型白名单校验）。"""
+        if isinstance(value, cls) and not check_model:
+            return value
+        raw = value.model_dump() if isinstance(value, cls) else dict(value or {})
+        if isinstance(raw.get("skills"), list):
+            if any(not isinstance(item, str) for item in raw["skills"]):
+                raise ValueError("skills 元素必须为字符串")
+            raw["skills"] = list(dict.fromkeys(s for item in raw["skills"] if (s := item.strip())))[:3]
+        opts = cls.model_validate(raw)
+        if check_model and opts.model not in _ALLOWED_MODELS:
+            raise ValueError("请选择列表中的模型")
+        return opts
 
 
 class AskRequest(BaseModel):
@@ -84,6 +107,7 @@ class AgentEvent(BaseModel):
     type: Literal["stage", "token", "complete", "error"] = "stage"
     stage: str = ""
     data: dict[str, Any] = Field(default_factory=dict)
+    event_id: int | None = None
 
     @classmethod
     def stage_event(cls, stage: str, **data: Any) -> AgentEvent:

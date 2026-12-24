@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import StreamingResponse
 
 from ..common.models import (
-    AgentEvent,
     AskRequest,
     CancelRequest,
     Identifier,
@@ -87,20 +85,14 @@ async def ask_stream(
         request: Request,
         chat: ChatDep,
 ) -> StreamingResponse:
-    """Start an answer job and stream its lifecycle and token events over SSE."""
+    """Start an answer job and stream its canonical lifecycle and token events over SSE."""
     jid = await chat.ask(
         body.session,
         body.question,
         body.request_id,
         options=body.options.model_dump() if body.options else None,
     )
-
-    async def events_with_job_id() -> AsyncIterator[AgentEvent]:
-        yield AgentEvent.stage_event("accepted", job_id=jid)
-        async for event in chat.stream_job(jid):
-            yield event
-
-    return create_sse_response(events_with_job_id(), request=request)
+    return create_sse_response(chat.stream_job(jid), request=request)
 
 
 @router.get("/jobs/{jid}/stream")
@@ -109,6 +101,8 @@ async def stream_job(
         request: Request,
         chat: ChatDep,
 ) -> StreamingResponse:
-    """Attach an SSE listener to an existing job (validates existence before streaming)."""
+    """Attach an SSE listener to an existing job (supports Last-Event-ID resume)."""
     await chat.get_job(jid)
-    return create_sse_response(chat.stream_job(jid), request=request)
+    raw_id = (request.headers.get("last-event-id") or "").strip()
+    after_id = int(raw_id) if raw_id.isdigit() else 0
+    return create_sse_response(chat.stream_job(jid, after_id=after_id), request=request)

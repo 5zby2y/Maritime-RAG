@@ -13,26 +13,17 @@ from ..common.models import CHAT_MODELS, AgentEvent, AnswerOptions
 from ..repository.session_repo import SessionRepository
 from .job_service import JobService
 
-_ALLOWED_MODELS = frozenset(item[0] for item in CHAT_MODELS)
-
-
-def _normalize_skills(raw_skills: list[Any]) -> list[str]:
-    if any(not isinstance(item, str) for item in raw_skills):
-        raise ValueError("skills 元素必须为字符串")
-    return list(dict.fromkeys(name for item in raw_skills if (name := item.strip())))[:3]
-
 
 def validate_answer_options(
     value: AnswerOptions | dict[str, Any] | None = None,
 ) -> AnswerOptions:
     """校验并规范化前端传入的问答选项（模型白名单、技能去重与数量上限）。"""
-    raw = value.model_dump() if isinstance(value, AnswerOptions) else dict(value or {})
-    if isinstance(raw.get("skills"), list):
-        raw["skills"] = _normalize_skills(raw["skills"])
-    opts = AnswerOptions.model_validate(raw)
-    if opts.model not in _ALLOWED_MODELS:
-        raise AppError(ErrorCode.INVALID_PARAM, "请选择列表中的模型")
-    return opts
+    try:
+        return AnswerOptions.normalize(value, check_model=True)
+    except ValueError as exc:
+        if "请选择列表中的模型" in str(exc):
+            raise AppError(ErrorCode.INVALID_PARAM, "请选择列表中的模型") from None
+        raise
 
 
 class ChatService:
@@ -123,8 +114,8 @@ class ChatService:
     async def cancel_job(self, jid: str) -> None:
         self.jobs.cancel(jid)
 
-    def stream_job(self, jid: str) -> AsyncIterator[AgentEvent]:
-        return self.jobs.stream(jid)
+    def stream_job(self, jid: str, *, after_id: int = 0) -> AsyncIterator[AgentEvent]:
+        return self.jobs.stream(jid, after_id=after_id)
 
     async def shutdown(self) -> None:
         """优雅终止全部后台任务（agent_runtime 等共享连接池由 AppContainer.aclose() 统一释放）。"""

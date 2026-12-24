@@ -59,11 +59,7 @@ def resolve_job_workspace(workspace_root: Path, sid: str, request_id: str) -> tu
 
 def normalize_answer_options(options: AnswerOptions | dict[str, Any] | None) -> AnswerOptions:
     """将 dict 或 AnswerOptions 统一转为强类型 AnswerOptions。"""
-    if options is None:
-        return AnswerOptions()
-    if isinstance(options, AnswerOptions):
-        return options
-    return AnswerOptions.model_validate(options)
+    return AnswerOptions.normalize(options)
 
 
 def _normalize_raw_tool_calls(
@@ -292,7 +288,15 @@ class AgentRuntime:
                                 tracker.emit(AgentEvent.token_event(chunk.delta, channel=chunk.channel))
                             if chunk.response is not None:
                                 final_resp = chunk.response
-                    except (AppError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+                    except AppError as exc:
+                        reset_streamed()
+                        if not exc.retryable:
+                            raise
+                        msg = "工具规划未成功：" + error_message(exc)
+                        ctx.record_note(msg, is_failure=True)
+                        ctx.observations.append({"assessment": msg})
+                        continue
+                    except (RuntimeError, ValueError, KeyError, TypeError) as exc:
                         reset_streamed()
                         msg = "工具规划未成功：" + error_message(exc)
                         ctx.record_note(msg, is_failure=True)
@@ -406,6 +410,7 @@ class AgentRuntime:
         options: AnswerOptions | dict[str, Any] | None = None,
         on_event: EventSink | None = None,
         request_id: str | None = None,
+        persist: bool = True,
     ) -> dict[str, Any]:
         """执行完整一轮问答：加载历史与技能 -> 工具规划循环 -> 答案合成校验 -> 落盘返回。"""
         if not question.strip():
@@ -534,7 +539,8 @@ class AgentRuntime:
             result["context_stats"]["ttft_ms"],
             total_ms,
         )
-        await asyncio.to_thread(self.session_repo.append, sid, question, result)
+        if persist:
+            await asyncio.to_thread(self.session_repo.append, sid, question, result)
         return result
 
     async def aclose(self) -> None:

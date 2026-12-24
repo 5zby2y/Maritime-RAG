@@ -14,7 +14,7 @@ from ..repository.postgres_repo import DatabaseConfig
 from .chunker import ChunkerConfig, chunk_directory
 from .indexer import build_embeddings, import_vectors
 from .models import ParserConfig
-from .pdf_parser import process_pdf_batch
+from .pdf_parser import collect_pdfs, process_pdf_batch
 
 logger = logging.getLogger(__name__)
 
@@ -35,8 +35,18 @@ def ingest(
     chunks_jsonl = root / "chunks" / "chunks.jsonl"
     embeddings_dir = root / "embeddings"
 
-    parsed = process_pdf_batch(input_path, markdown_dir, config=parser_config or ParserConfig())
-    chunked = chunk_directory(markdown_dir, chunks_jsonl, config=chunker_config or ChunkerConfig())
+    in_resolved = Path(input_path).expanduser().resolve()
+    in_root = in_resolved if in_resolved.is_dir() else in_resolved.parent
+    pdfs = collect_pdfs(in_resolved)
+    batch_sidecars = [
+        markdown_dir / (p.relative_to(in_root).parent if in_resolved.is_dir() else Path()) / p.stem / f"{p.stem}.json"
+        for p in pdfs
+    ]
+
+    parsed = process_pdf_batch(in_resolved, markdown_dir, config=parser_config or ParserConfig())
+    chunked = chunk_directory(
+        markdown_dir, chunks_jsonl, config=chunker_config or ChunkerConfig(), include_paths=batch_sidecars
+    )
     embedded = build_embeddings(chunks_jsonl, embeddings_dir, config=embedding_config or EmbeddingConfig())
     indexed = import_vectors(embeddings_dir, config=db_config) if publish else None
     return {

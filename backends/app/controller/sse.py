@@ -23,9 +23,10 @@ SSE_HEADERS = {
 
 
 def _format_event(event: AgentEvent, seq: int) -> str:
-    """将 AgentEvent 编码为标准 SSE 文本帧。"""
+    """将 AgentEvent 编码为标准 SSE 文本帧（优先使用任务内全局递增的 event_id）。"""
+    eid = event.event_id if event.event_id is not None else seq
     payload = json.dumps(event.to_sse_payload(), ensure_ascii=False, default=str)
-    return f"id: {seq}\nevent: {event.type}\ndata: {payload}\n\n"
+    return f"id: {eid}\nevent: {event.type}\ndata: {payload}\n\n"
 
 
 async def iter_sse_stream(

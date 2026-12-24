@@ -170,7 +170,24 @@ class AnswerSynthesizer:
         if strict_evidence and has_strict_primary_evidence(evidence, question=question):
             return await self._synthesize_strict(question, strict_evidence, artifacts, summary)
 
-        # 2. 普通问答 / 纯 Shell / 纯联网：直接复用规划阶段已流式推送的正文
+        # 1.5 法规类问题仅拿到网页搜索摘要（未查本地法规也未抓取原网页）：拒绝凭摘要下法规效力结论
+        if is_regulatory_question(question) and web_citations and not strict_evidence:
+            notice = (
+                "当前仅检索到网页搜索摘要，缺少本地海事法规库原文或已抓取的官方网页正文，"
+                "无法据此判断法规条款内容或现行效力。请补充官方网页链接或重试以抓取完整原文。"
+            )
+            self._emit_answer(notice)
+            return (
+                {
+                    "answer": notice,
+                    "status": "insufficient",
+                    "validation": "insufficient",
+                    "citations": web_citations[:6],
+                },
+                "agent_evidence",
+            )
+
+        # 2. 普通问答 / 纯 Shell / 非法规联网：直接复用规划阶段已流式推送的正文
         if direct_reply:
             route = "agent_execution" if used_shell else ("agent_web" if web_citations else "direct")
             return (
@@ -261,11 +278,16 @@ class AnswerSynthesizer:
                 thinking=False,
                 is_aux=True,
             )
+        except AppError as exc:
+            if not exc.retryable:
+                raise
+            logger.warning("语义一致性辅助核验服务异常：%s", exc)
+            raise ValueError(f"语义一致性辅助核验未完成（{error_message(exc)}）") from exc
         except Exception as exc:  # noqa: BLE001
-            logger.warning("语义一致性辅助核验失败，保留前两层校验结果：%s", exc)
-            return
+            logger.warning("语义一致性辅助核验失败：%s", exc)
+            raise ValueError(f"语义一致性辅助核验失败：{error_message(exc)}") from exc
 
-        if verdict.get("passed") is False:
+        if verdict.get("passed") is not True:
             reasons = [
                 str(i["reason"] if isinstance(i, dict) else i).strip()
                 for i in (verdict.get("issues") or [])[:4]
@@ -298,6 +320,10 @@ class AnswerSynthesizer:
         errors: list[str] = []
         try:
             data = await self._call_json(self.client, EVIDENCE_SYSTEM_PROMPT, inputs)
+        except AppError as exc:
+            if not exc.retryable:
+                raise
+            return None, [error_message(exc)]
         except Exception as exc:  # noqa: BLE001
             return None, [error_message(exc)]
 
@@ -322,6 +348,11 @@ class AnswerSynthesizer:
                 }
                 try:
                     repaired = await self._call_json(self.client, EVIDENCE_SYSTEM_PROMPT, repair_inputs)
+                except AppError as repair_exc:
+                    if not repair_exc.retryable:
+                        raise
+                    errors.append(error_message(repair_exc))
+                    break
                 except Exception as repair_exc:  # noqa: BLE001
                     errors.append(error_message(repair_exc))
                     break

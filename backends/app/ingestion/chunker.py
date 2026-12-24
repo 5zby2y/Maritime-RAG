@@ -10,7 +10,7 @@ import os
 import re
 import tempfile
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -535,11 +535,22 @@ def chunk_document(
             return
         merged = merge(pending)
         make(merged, overlap=counter.count(carry.text) if carry is not None else 0)
+        # 仅基于本块非 overlap 单元构造下一块 carry，保留直接来源页码同时避免多跳雪球式膨胀
+        own_units = [u for u in pending if u.split_reason != "overlap"]
         carry = None
-        if continue_section and config.overlap_tokens and not merged.formula_group:
-            if tail := counter.tail(merged.text, config.overlap_tokens):
-                # 仅携带重叠文本上下文，不传递旧页码与块/图/表来源，防止跨页元信息二次膨胀
-                carry = replace(merged, text=tail, pages=[], block_refs=[], image_paths=[], table_ids=[], split_reason="overlap")
+        if continue_section and config.overlap_tokens and not merged.formula_group and own_units:
+            own_merged = merge(own_units)
+            if tail := counter.tail(own_merged.text, config.overlap_tokens):
+                last_unit = own_units[-1]
+                carry = replace(
+                    own_merged,
+                    text=tail,
+                    pages=last_unit.pages[-1:] if last_unit.pages else [],
+                    block_refs=last_unit.block_refs[-1:] if last_unit.block_refs else [],
+                    image_paths=[],
+                    table_ids=[],
+                    split_reason="overlap",
+                )
         pending = []
 
     for unit in units:
@@ -619,15 +630,19 @@ def chunk_directory(
     *,
     config: ChunkerConfig | None = None,
     counter: TokenCounter | None = None,
+    include_paths: Sequence[str | Path] | None = None,
 ) -> dict[str, Any]:
-    """Chunk all parsed sidecar JSON files in input_dir atomically into output_jsonl."""
+    """Chunk parsed sidecar JSON files in input_dir (or explicit include_paths) atomically into output_jsonl."""
     config = config or ChunkerConfig()
     config.validate()
     counter = counter or TokenCounter.load(config.tokenizer_model, require_exact=config.require_exact_tokens)
     root, output = Path(input_dir).resolve(), Path(output_jsonl).resolve()
-    if not root.exists():
-        raise FileNotFoundError(f"解析结果不存在：{root}")
-    paths = [root] if root.is_file() else sorted(root.rglob("*.json"))
+    if include_paths is not None:
+        paths = [Path(p).resolve() for p in include_paths if Path(p).is_file()]
+    else:
+        if not root.exists():
+            raise FileNotFoundError(f"解析结果不存在：{root}")
+        paths = [root] if root.is_file() else sorted(root.rglob("*.json"))
     output.parent.mkdir(parents=True, exist_ok=True)
     reports: list[dict[str, Any]] = []
     seen: set[str] = set()

@@ -320,8 +320,22 @@ class WeatherRepository:
         wave_map = {t: i for i, t in enumerate(wave_pt["valid_time"].values)} if wave_pt is not None else {}
         times = np.union1d(list(oper_map), list(wave_map)) if oper_map and wave_map else np.array(list(oper_map or wave_map))
 
+        max_wind_kt = min_pres_hpa = max_swh_m = None
+        if oper_pt is not None:
+            if "u10" in oper_pt and "v10" in oper_pt:
+                w_all = np.hypot(oper_pt["u10"].values, oper_pt["v10"].values) * MS_TO_KT
+                if not np.all(np.isnan(w_all)):
+                    max_wind_kt = _safe_float(np.nanmax(w_all), 2)
+            if "msl" in oper_pt:
+                msl_all = oper_pt["msl"].values
+                if not np.all(np.isnan(msl_all)):
+                    min_pres_hpa = _safe_float(np.nanmin(msl_all) / 100.0, 1)
+        if wave_pt is not None and "swh" in wave_pt:
+            swh_all = wave_pt["swh"].values
+            if not np.all(np.isnan(swh_all)):
+                max_swh_m = _safe_float(np.nanmax(swh_all), 2)
+
         series: list[dict[str, Any]] = []
-        winds, pres, swhs = [], [], []
         for idx in _sample_indices(len(times), step_hours):
             t_np = times[idx]
             row: dict[str, Any] = {"time_utc": _iso_utc(t_np)}
@@ -333,19 +347,14 @@ class WeatherRepository:
                 if u is not None and v is not None:
                     w_ms, w_kt, w_dir, bft = _wind_from_uv(u, v)
                     row.update(wind_speed_ms=w_ms, wind_speed_kt=w_kt, wind_dir_deg=w_dir, beaufort=bft)
-                    winds.append(w_kt)
                 if msl is not None:
-                    hpa = round(msl / 100.0, 1)
-                    row["msl_hpa"] = hpa
-                    pres.append(hpa)
+                    row["msl_hpa"] = round(msl / 100.0, 1)
             if wave_pt is not None and t_np in wave_map:
                 wi = wave_map[t_np]
                 swh = _safe_float(wave_pt["swh"].values[wi], 2) if "swh" in wave_pt else None
                 shts = _safe_float(wave_pt["shts"].values[wi], 2) if "shts" in wave_pt else None
                 mdts = _safe_float(wave_pt["mdts"].values[wi], 1) if "mdts" in wave_pt else None
                 row.update(swh_m=swh, swell_height_m=shts, swell_dir_deg=mdts)
-                if swh is not None:
-                    swhs.append(swh)
             series.append(row)
 
         return {
@@ -354,9 +363,9 @@ class WeatherRepository:
             "location": {"lat": lat, "lon": lon},
             "summary": {
                 "steps": len(series),
-                "max_wind_kt": max(winds) if winds else None,
-                "min_msl_hpa": min(pres) if pres else None,
-                "max_swh_m": max(swhs) if swhs else None,
+                "max_wind_kt": max_wind_kt,
+                "min_msl_hpa": min_pres_hpa,
+                "max_swh_m": max_swh_m,
             },
             "series": series,
         }

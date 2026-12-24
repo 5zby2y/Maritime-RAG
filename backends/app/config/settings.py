@@ -55,7 +55,7 @@ class Settings(BaseSettings):
 
     model_cache_dir: str = Field(default="", alias="MARITIME_MODEL_CACHE")
     retrieval_strategy: Literal["hybrid", "dense", "lexical"] = "hybrid"
-    enable_shell: bool = True
+    enable_shell: bool = False
     cors_origins_raw: str = Field(
         default="http://localhost:5173,http://127.0.0.1:5173", alias="CORS_ORIGINS"
     )

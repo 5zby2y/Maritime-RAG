@@ -2,7 +2,7 @@ import type { Answer, AnswerOptions, ChatPhase, Job, JobEvent, JobStatus } from 
 import { api, streamSSE, type SSEFrame } from './api';
 
 type FlowError = Error & { status?: number };
-interface StreamState { job: Job; accepted: boolean; terminated: boolean }
+interface StreamState { job: Job; accepted: boolean; terminated: boolean; lastEventId?: string }
 
 interface FlowConfig {
   getSession: () => string | null;
@@ -59,6 +59,7 @@ export function createQuestionFlow(cfg: FlowConfig) {
   const abortStream = () => { activeAbort?.abort(); activeAbort = null; };
 
   function applyFrame(state: StreamState, frame: SSEFrame, onAccepted?: () => void) {
+    if (frame.id) state.lastEventId = frame.id;
     const { event, data } = frame;
     const status: JobStatus = cfg.getJob()?.status === 'cancelling' ? 'cancelling' : state.job.status;
 
@@ -106,25 +107,41 @@ export function createQuestionFlow(cfg: FlowConfig) {
     }
   }
 
-  async function attachStream(id: string, question: string, gen: number, initialFailures = 0, request_id?: string | null) {
+  async function attachStream(
+    id: string,
+    question: string,
+    gen: number,
+    initialFailures = 0,
+    request_id?: string | null,
+    existingState?: StreamState,
+  ) {
     let failures = initialFailures;
+    const state: StreamState = existingState || {
+      job: {
+        id, question, request_id,
+        status: cfg.getJob()?.status === 'cancelling' ? 'cancelling' : 'running',
+        events: [], streamingAnswer: '', streamingThinking: '',
+      },
+      accepted: true,
+      terminated: false,
+    };
+
     while (gen === generation && cfg.getJob()?.id === id) {
       abortStream();
       const controller = new AbortController();
       activeAbort = controller;
-      const state: StreamState = {
-        job: {
-          id, question, request_id,
+      if (!state.lastEventId) {
+        state.job = {
+          ...state.job,
           status: cfg.getJob()?.status === 'cancelling' ? 'cancelling' : 'running',
           events: [], streamingAnswer: '', streamingThinking: '',
-        },
-        accepted: true,
-        terminated: false,
-      };
+        };
+      }
 
       try {
         await streamSSE(`/api/jobs/${encodeURIComponent(id)}/stream`, {
           signal: controller.signal,
+          lastEventId: state.lastEventId,
           onFrame: frame => {
             if (gen !== generation) return;
             if (failures) { failures = 0; cfg.onStreamRecovered(); }
@@ -208,7 +225,7 @@ export function createQuestionFlow(cfg: FlowConfig) {
 
       if (state.job.id) {
         if (streamError) cfg.onStreamError(streamError, 1);
-        void attachStream(state.job.id, question, gen, streamError ? 1 : 0, request_id);
+        void attachStream(state.job.id, question, gen, streamError ? 1 : 0, request_id, state);
         return true;
       }
 

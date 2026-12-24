@@ -42,6 +42,7 @@ class _JobRecord:
     error: str | None = None
     task: asyncio.Task[None] | None = None
     cancel_requested: bool = False
+    committing: bool = False
     done: bool = False
 
     def snapshot(self) -> dict[str, Any]:
@@ -70,17 +71,19 @@ class JobService:
             raise AppError(ErrorCode.NOT_FOUND, "任务不存在，服务可能已重启，请重新加载会话")
         return job
 
-    def _publish(self, job: _JobRecord, event: AgentEvent) -> None:
+    def _publish(self, job: _JobRecord, event: AgentEvent) -> AgentEvent:
         if event.type == "stage" and event.stage == "answer_reset":
             job.answer_snapshot = ""
         elif event.type == "token" and event.data.get("channel", "answer") == "answer":
             job.answer_snapshot += str(event.data.get("delta") or "")
 
         job.next_event_id += 1
-        job.stream_events.append((job.next_event_id, event))
+        stamped = event.model_copy(update={"event_id": job.next_event_id})
+        job.stream_events.append((job.next_event_id, stamped))
         current = job.notify
         job.notify = asyncio.Event()
         current.set()
+        return stamped
 
     def _finish(
         self,
@@ -96,10 +99,9 @@ class JobService:
         job.status = status
         job.result = result if result is not None else job.result
         job.error = error if error is not None else job.error
-        job.terminal_event = terminal_event
         job.done = True
         job.task = None
-        self._publish(job, terminal_event)
+        job.terminal_event = self._publish(job, terminal_event)
 
     def ensure_idle(self, sid: str) -> None:
         """确认指定会话当前无运行中任务，否则抛出 409。"""
@@ -135,6 +137,7 @@ class JobService:
         jid = uuid.uuid4().hex
         job = _JobRecord(id=jid, session=sid, question=cleaned, options=opts, request_id=request_id)
         self._jobs[jid] = job
+        self._publish(job, AgentEvent.stage_event("accepted", job_id=jid))
 
         # 淘汰超出保留上限的已完成任务
         finished = [k for k, v in self._jobs.items() if v.status not in ACTIVE_STATUSES]
@@ -155,6 +158,14 @@ class JobService:
                 options=job.options,
                 on_event=lambda ev: None if job.done else self._publish(job, ev),
                 request_id=job.request_id or job.id,
+                persist=False,
+            )
+            if job.cancel_requested:
+                raise asyncio.CancelledError
+            payload = result or {}
+            job.committing = True
+            await asyncio.shield(
+                asyncio.to_thread(self.runtime.session_repo.append, job.session, job.question, payload)
             )
         except asyncio.CancelledError:
             if job.cancel_requested:
@@ -168,8 +179,10 @@ class JobService:
             code = exc.code if isinstance(exc, AppError) else None
             self._finish(job, status="failed", error=msg, terminal_event=AgentEvent.error_event(msg, code=code))
         else:
-            payload = result or {}
             self._finish(job, status="complete", result=payload, terminal_event=AgentEvent.complete_event(job.id, payload))
+        finally:
+            if not job.done:
+                self._finish(job, status="cancelled", terminal_event=AgentEvent.stage_event("cancelled"))
 
     def snapshot(self, jid: str) -> dict[str, Any]:
         return self._get(jid).snapshot()
@@ -184,6 +197,8 @@ class JobService:
         return None
 
     def _cancel_job(self, job: _JobRecord) -> asyncio.Task[None] | None:
+        if job.done or job.committing:
+            return None
         job.cancel_requested = True
         job.status = "cancelling"
         if job.task is not None and not job.task.done():
@@ -197,26 +212,26 @@ class JobService:
         if job.status == "running":
             self._cancel_job(job)
 
-    async def stream(self, jid: str) -> AsyncIterator[AgentEvent]:
-        """游标式订阅任务实时事件流；若订阅者落后超出缓冲窗口，通过快照重同步。"""
+    async def stream(self, jid: str, *, after_id: int = 0) -> AsyncIterator[AgentEvent]:
+        """游标式订阅任务实时事件流（支持 Last-Event-ID 断点续传）；落后超出缓冲窗口时快照重同步。"""
         job = self._get(jid)
-        cursor = 0
-        sent_terminal = False
+        cursor = max(0, int(after_id))
+        terminal_id = job.terminal_event.event_id if job.terminal_event else None
+        sent_terminal = bool(terminal_id is not None and cursor >= terminal_id)
 
         while True:
             buffered = list(job.stream_events)
             if buffered:
                 oldest_id, newest_id = buffered[0][0], buffered[-1][0]
                 if cursor < oldest_id - 1:
-                    # 越界重同步：先读取当前快照与游标，再推送 reset + 快照
                     snap_text, snap_done, snap_terminal = job.answer_snapshot, job.done, job.terminal_event
-                    yield AgentEvent.stage_event("answer_reset")
+                    yield AgentEvent.stage_event("answer_reset").model_copy(update={"event_id": newest_id})
                     cursor = newest_id
                     if snap_done and snap_terminal is not None:
                         yield snap_terminal
                         break
                     if snap_text:
-                        yield AgentEvent.token_event(snap_text, channel="answer")
+                        yield AgentEvent.token_event(snap_text, channel="answer").model_copy(update={"event_id": newest_id})
                 else:
                     for eid, ev in buffered:
                         if eid <= cursor:
