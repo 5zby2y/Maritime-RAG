@@ -1,146 +1,269 @@
-import type { AnswerOptions, Job } from '../types';
+import type { Answer, AnswerOptions, ChatPhase, Job, JobEvent, JobStatus } from '../types';
+import { api, streamSSE, type SSEFrame } from './api';
 
-type Api = <T>(path: string, data?: unknown) => Promise<T>;
-type FlowError = Error & {status?: number};
-interface SubmitContext { question: string; session: string | null; request_id: string }
+type FlowError = Error & { status?: number };
+interface StreamState { job: Job; accepted: boolean; terminated: boolean }
+
 interface FlowConfig {
-  api: Api;
   getSession: () => string | null;
   getJob: () => Job | null;
   setSession: (session: string) => void;
   setJob: (job: Job | null) => void;
-  setPhase: (phase: string) => void;
-  onSessionCreated?: (session: string) => void;
-  onJobChange?: (job: Job | null) => void;
-  onAccepted?: (question: string, session: string) => void;
-  onSubmitFailure?: (error: FlowError, context: SubmitContext) => void;
-  onPollError?: (error: FlowError, failures: number) => void;
-  onPollRecovered?: () => void;
-  onMissingJob?: (error: FlowError) => Promise<void>;
-  onFinished?: (job: Job, isCurrent: () => boolean) => Promise<void>;
-  onCancelError?: (error: FlowError) => void;
-  delay?: (milliseconds: number) => Promise<void>;
-  requestId?: () => string;
+  setPhase: (phase: ChatPhase) => void;
+  onSessionCreated: (session: string) => void;
+  onAccepted: () => void;
+  onSubmitFailure: (error: FlowError) => void;
+  onStreamError: (error: FlowError, failures: number) => void;
+  onStreamRecovered: () => void;
+  onMissingJob: (error: FlowError) => Promise<void>;
+  onFinished: (job: Job, isCurrent: () => boolean) => Promise<void>;
+  onCancelError: (error: FlowError) => void;
 }
 
-const terminal = new Set(['complete', 'failed', 'cancelled']);
-const pause = (milliseconds: number) => new Promise<void>(resolve => setTimeout(resolve, milliseconds));
-const flowError = (error: unknown): FlowError => error instanceof Error ? error : new Error(String(error));
+const pause = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+const backoffMs = (failures: number) => Math.min(1000 * 2 ** Math.min(failures, 3), 8000);
+const toError = (err: unknown): FlowError => err instanceof Error ? err : new Error(String(err));
+const newRequestId = () => globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(16).slice(2)}`;
 
-export function createQuestionFlow({
-  api, getSession, getJob, setSession, setJob, setPhase,
-  onSessionCreated = () => {}, onJobChange = () => {}, onAccepted = () => {},
-  onSubmitFailure = () => {}, onPollError = () => {}, onPollRecovered = () => {},
-  onMissingJob = async () => {}, onFinished = async () => {}, onCancelError = () => {},
-  delay = pause,
-  requestId = () => globalThis.crypto?.randomUUID?.() || Date.now() + '-' + Math.random().toString(16).slice(2),
-}: FlowConfig) {
-  let pollGeneration = 0;
-  let submitting = false;
+export const isTerminalSSEFrame = (frame: SSEFrame): boolean =>
+  frame.event === 'complete'
+  || frame.event === 'error'
+  || (frame.event === 'stage' && frame.data.stage === 'cancelled');
 
-  function publishJob(job: Job | null) {
-    setJob(job);
-    onJobChange(job);
+export async function waitForJobEnd(jobId: string, timeoutMs = 20000): Promise<void> {
+  const controller = new AbortController();
+  let timedOut = false;
+  let terminated = false;
+  const timer = setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs);
+  try {
+    await streamSSE(`/api/jobs/${encodeURIComponent(jobId)}/stream`, {
+      signal: controller.signal,
+      onFrame: frame => {
+        if (isTerminalSSEFrame(frame)) { terminated = true; controller.abort(); }
+      },
+    });
+  } catch (err) {
+    if ((err as FlowError)?.status === 404) terminated = true;
+    else if (!terminated && !timedOut) throw err;
+  } finally {
+    clearTimeout(timer);
   }
+  if (timedOut || !terminated) throw new Error('任务还在停止中，会话尚未删除，请稍后重试');
+}
 
-  async function watch(id: string) {
-    const generation = ++pollGeneration;
-    let failures = 0;
-    while (generation === pollGeneration && getJob()?.id === id) {
-      try {
-        const job = await api<Job>('/api/jobs/' + encodeURIComponent(id));
-        if (generation !== pollGeneration) return;
-        if (failures) onPollRecovered();
-        failures = 0;
-        publishJob(job);
-        if (terminal.has(job.status)) {
-          await onFinished(job, () => generation === pollGeneration && getJob()?.id === id);
-          return;
-        }
-      } catch (error) {
-        if (generation !== pollGeneration) return;
-        const failure = flowError(error);
-        if (failure.status === 404) { await onMissingJob(failure); return; }
-        onPollError(failure, ++failures);
+export function createQuestionFlow(cfg: FlowConfig) {
+  let generation = 0;
+  let submittingGen: number | null = null;
+  let activeAbort: AbortController | null = null;
+
+  const abortStream = () => { activeAbort?.abort(); activeAbort = null; };
+
+  function applyFrame(state: StreamState, frame: SSEFrame, onAccepted?: () => void) {
+    const { event, data } = frame;
+    const status: JobStatus = cfg.getJob()?.status === 'cancelling' ? 'cancelling' : state.job.status;
+
+    if (event === 'stage') {
+      const stage = typeof data.stage === 'string' ? data.stage : 'stage';
+      if (stage === 'accepted' && typeof data.job_id === 'string' && data.job_id) {
+        state.job = { ...state.job, id: data.job_id, status };
+        if (!state.accepted) { state.accepted = true; onAccepted?.(); }
+      } else if (stage === 'answer_reset') {
+        state.job = { ...state.job, status, streamingAnswer: '' };
+      } else if (stage === 'cancelled') {
+        state.job = { ...state.job, status: 'cancelled' };
+        state.terminated = true;
+      } else {
+        const nextEvent: JobEvent = { ...(data as unknown as JobEvent), stage };
+        state.job = { ...state.job, status, events: [...state.job.events, nextEvent] };
       }
-      await delay(failures ? Math.min(1000 * 2 ** Math.min(failures, 3), 8000) : 650);
+      cfg.setJob(state.job);
+      return;
+    }
+
+    if (event === 'token') {
+      const delta = typeof data.delta === 'string' ? data.delta : '';
+      if (!delta) return;
+      const key = data.channel === 'thinking' ? 'streamingThinking' : 'streamingAnswer';
+      state.job = { ...state.job, status, [key]: (state.job[key] || '') + delta };
+      cfg.setJob(state.job);
+      return;
+    }
+
+    if (event === 'complete') {
+      const result = data.result && typeof data.result === 'object' ? data.result as Answer : undefined;
+      const id = typeof data.job_id === 'string' && data.job_id ? data.job_id : state.job.id;
+      state.job = { ...state.job, id, status: 'complete', result };
+      state.terminated = true;
+      cfg.setJob(state.job);
+      return;
+    }
+
+    if (event === 'error') {
+      const message = typeof data.error === 'string' && data.error ? data.error : '回答失败，请重试';
+      state.job = { ...state.job, status: 'failed', error: message };
+      state.terminated = true;
+      cfg.setJob(state.job);
     }
   }
 
-  async function submit({question, options}: {question: string; options: AnswerOptions}) {
-    if (submitting || getJob()) return false;
-    submitting = true;
-    const gen = ++pollGeneration;
-    const request_id = requestId();
-    let session = getSession();
-    const payload = {session, question, request_id, options: {...options}};
-    setPhase('sending');
-    publishJob({id: null, question, status: 'running', events: []});
+  async function attachStream(id: string, question: string, gen: number, initialFailures = 0, request_id?: string | null) {
+    let failures = initialFailures;
+    while (gen === generation && cfg.getJob()?.id === id) {
+      abortStream();
+      const controller = new AbortController();
+      activeAbort = controller;
+      const state: StreamState = {
+        job: {
+          id, question, request_id,
+          status: cfg.getJob()?.status === 'cancelling' ? 'cancelling' : 'running',
+          events: [], streamingAnswer: '', streamingThinking: '',
+        },
+        accepted: true,
+        terminated: false,
+      };
+
+      try {
+        await streamSSE(`/api/jobs/${encodeURIComponent(id)}/stream`, {
+          signal: controller.signal,
+          onFrame: frame => {
+            if (gen !== generation) return;
+            if (failures) { failures = 0; cfg.onStreamRecovered(); }
+            applyFrame(state, frame);
+          },
+        });
+      } catch (err) {
+        if (gen !== generation || controller.signal.aborted) return;
+        const failure = toError(err);
+        if (failure.status === 404) { await cfg.onMissingJob(failure); return; }
+        cfg.onStreamError(failure, ++failures);
+        await pause(backoffMs(failures));
+        continue;
+      } finally {
+        if (activeAbort === controller) activeAbort = null;
+      }
+
+      if (gen !== generation) return;
+      if (state.terminated) {
+        await cfg.onFinished(state.job, () => gen === generation && cfg.getJob()?.id === id);
+        return;
+      }
+      cfg.onStreamError(new Error('流式连接意外中断'), ++failures);
+      await pause(backoffMs(failures));
+    }
+  }
+
+  async function submit({ question, options }: { question: string; options: AnswerOptions }) {
+    if (submittingGen !== null || cfg.getJob()) return false;
+    abortStream();
+    const gen = ++generation;
+    submittingGen = gen;
+    const request_id = newRequestId();
+    let session = cfg.getSession();
+
+    cfg.setPhase('sending');
+    const state: StreamState = {
+      job: { id: null, question, status: 'running', request_id, events: [], streamingAnswer: '', streamingThinking: '' },
+      accepted: false,
+      terminated: false,
+    };
+    cfg.setJob(state.job);
 
     try {
       if (!session) {
-        const created = await api<{id: string}>('/api/sessions', {});
-        if (gen !== pollGeneration) return false;
+        const created = await api<{ id: string }>('/api/sessions', {});
+        if (gen !== generation) return false;
         if (!created.id) throw new Error('无法创建会话，请重试');
         session = created.id;
-        payload.session = session;
-        setSession(session);
-        onSessionCreated(session);
+        cfg.setSession(session);
+        cfg.onSessionCreated(session);
       }
-      let response: {job: string; snapshot?: Job};
+
+      const controller = new AbortController();
+      activeAbort = controller;
+      let streamError: FlowError | null = null;
       try {
-        response = await api('/api/ask', payload);
-        if (gen !== pollGeneration) return false;
-      } catch (error) {
-        if (gen !== pollGeneration) return false;
-        if (flowError(error).status !== 0) throw error;
-        try {
-          response = await api('/api/ask', payload);
-          if (gen !== pollGeneration) return false;
-        } catch (retryError) {
-          if (gen !== pollGeneration) return false;
-          try {
-            const jobs = await api<Job[]>('/api/jobs?session=' + encodeURIComponent(session) +
-              '&request_id=' + encodeURIComponent(request_id));
-            if (gen !== pollGeneration) return false;
-            const match = jobs.find(job => job.request_id === request_id);
-            if (!match?.id) throw retryError;
-            response = {job: match.id, snapshot: match};
-          } catch { throw retryError; }
-        }
+        await streamSSE('/api/ask/stream', {
+          body: { session, question, request_id, options: { ...options } },
+          signal: controller.signal,
+          onFrame: frame => {
+            if (gen !== generation) return;
+            applyFrame(state, frame, () => { cfg.onAccepted(); cfg.setPhase('ready'); });
+          },
+        });
+      } catch (err) {
+        if (gen !== generation || controller.signal.aborted) return false;
+        streamError = toError(err);
+      } finally {
+        if (activeAbort === controller) activeAbort = null;
       }
-      if (gen !== pollGeneration) return false;
-      if (typeof response?.job !== 'string' || !response.job) throw new Error('服务没有返回任务编号，请重试');
-      onAccepted(question, session);
-      publishJob(response.snapshot || {id: response.job, question, status: 'running', events: []});
-      setPhase('ready');
-      void watch(response.job);
-      return true;
-    } catch (error) {
-      if (gen !== pollGeneration) return false;
-      pollGeneration++;
-      publishJob(null);
-      setPhase('ready');
-      onSubmitFailure(flowError(error), {question, session, request_id});
+
+      if (gen !== generation) return false;
+
+      if (state.terminated) {
+        if (!state.accepted) { cfg.onAccepted(); cfg.setPhase('ready'); }
+        const jid = state.job.id;
+        await cfg.onFinished(state.job, () => gen === generation && cfg.getJob()?.id === jid);
+        return true;
+      }
+
+      if (state.job.id) {
+        if (streamError) cfg.onStreamError(streamError, 1);
+        void attachStream(state.job.id, question, gen, streamError ? 1 : 0, request_id);
+        return true;
+      }
+
+      if (streamError && streamError.status !== 0) throw streamError;
+
+      // 未收到 accepted 就断网时，按 request_id 查服务端是否已受理
+      try {
+        const jobs = await api<Job[]>(`/api/jobs?session=${encodeURIComponent(session)}&request_id=${encodeURIComponent(request_id)}`);
+        if (gen !== generation) return false;
+        const match = jobs.find(j => j.request_id === request_id);
+        if (match?.id) {
+          cfg.onAccepted();
+          cfg.setJob({ ...match, events: [] });
+          cfg.setPhase('ready');
+          void attachStream(match.id, question, gen, 0, request_id);
+          return true;
+        }
+      } catch { /* surface original error */ }
+
+      throw streamError || new Error('无法建立流式连接，请重试');
+    } catch (err) {
+      if (gen !== generation) return false;
+      generation++;
+      cfg.setJob(null);
+      cfg.setPhase('ready');
+      cfg.onSubmitFailure(toError(err));
       return false;
-    } finally { submitting = false; }
+    } finally {
+      if (submittingGen === gen) submittingGen = null;
+    }
   }
 
-  function resume(job: Job) {
-    if (!job.id) return;
-    publishJob(job);
-    void watch(job.id);
-  }
-
-  async function cancel() {
-    const job = getJob();
-    if (!job?.id || job.status === 'cancelling') return;
-    try {
-      await api('/api/cancel', {job: job.id});
-      const current = getJob();
-      if (current?.id === job.id) publishJob({...current, status: 'cancelling'});
-    } catch (error) { onCancelError(flowError(error)); }
-  }
-
-  return {submit, resume, cancel, invalidate() { pollGeneration++; }};
+  return {
+    submit,
+    resume(job: Job) {
+      if (!job.id) return;
+      const gen = ++generation;
+      cfg.setJob({ ...job, events: job.events || [] });
+      void attachStream(job.id, job.question, gen, 0, job.request_id);
+    },
+    async cancel() {
+      const job = cfg.getJob();
+      if (!job?.id || job.status !== 'running') return;
+      try {
+        await api('/api/cancel', { job: job.id });
+        const cur = cfg.getJob();
+        if (cur?.id === job.id && cur.status === 'running') cfg.setJob({ ...cur, status: 'cancelling' });
+      } catch (err) {
+        cfg.onCancelError(toError(err));
+      }
+    },
+    invalidate() {
+      generation++;
+      submittingGen = null;
+      abortStream();
+    },
+  };
 }

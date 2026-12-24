@@ -1,8 +1,7 @@
-// Empty by default: Vite (or the production reverse proxy) forwards /api.
 const base = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
 export const apiURL = (path: string) => base + path;
 
-class ApiError extends Error {
+export class ApiError extends Error {
   constructor(message: string, public status: number) { super(message); }
 }
 
@@ -11,9 +10,13 @@ export async function api<T>(path: string, data?: unknown): Promise<T> {
   const timeout = setTimeout(() => controller.abort(), 15000);
   try {
     const response = await fetch(apiURL(path), {
-      signal: controller.signal, cache: 'no-store', credentials: 'include',
+      signal: controller.signal,
+      cache: 'no-store',
+      credentials: 'include',
       ...(data === undefined ? {} : {
-        method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(data),
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(data),
       }),
     });
     const value = await response.json().catch(() => {
@@ -24,7 +27,100 @@ export async function api<T>(path: string, data?: unknown): Promise<T> {
   } catch (error) {
     if (error instanceof ApiError) throw error;
     throw new ApiError('无法连接聊天服务，请检查后端是否仍在运行', 0);
-  } finally { clearTimeout(timeout); }
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+export interface SSEFrame {
+  event: string;
+  data: Record<string, unknown>;
+}
+
+export interface StreamSSEOptions {
+  body?: unknown;
+  signal?: AbortSignal;
+  onFrame: (frame: SSEFrame) => void;
+}
+
+function parseSSEBlock(block: string): SSEFrame | null {
+  let event = 'message';
+  const lines: string[] = [];
+  for (const raw of block.split('\n')) {
+    const line = raw.replace(/\r$/, '');
+    if (!line || line.startsWith(':')) continue;
+    if (line.startsWith('event:')) event = line.slice(6).trim() || 'message';
+    else if (line.startsWith('data:')) lines.push(line.slice(5).replace(/^ /, ''));
+  }
+  if (!lines.length) return null;
+  const payload = lines.join('\n');
+  try {
+    const parsed: unknown = JSON.parse(payload);
+    const data = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? parsed as Record<string, unknown>
+      : { value: parsed };
+    return { event, data };
+  } catch {
+    return { event, data: { text: payload } };
+  }
+}
+
+export async function streamSSE(path: string, { body, signal, onFrame }: StreamSSEOptions): Promise<void> {
+  let response: Response;
+  try {
+    response = await fetch(apiURL(path), {
+      method: body === undefined ? 'GET' : 'POST',
+      headers: {
+        Accept: 'text/event-stream',
+        ...(body === undefined ? {} : {'Content-Type': 'application/json'}),
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      cache: 'no-store',
+      credentials: 'include',
+      signal,
+    });
+  } catch {
+    if (signal?.aborted) return;
+    throw new ApiError('无法连接聊天服务，请检查后端是否仍在运行', 0);
+  }
+
+  if (!response.ok) {
+    const value = await response.json().catch(() => null);
+    throw new ApiError(value?.error || '请求失败，请重试', response.status);
+  }
+  if (!response.body) throw new ApiError('浏览器不支持流式响应读取', 0);
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+  let finished = false;
+
+  const emitBlocks = (chunks: string[]) => {
+    for (const block of chunks) {
+      if (signal?.aborted) return;
+      const frame = block.trim() ? parseSSEBlock(block) : null;
+      if (frame) onFrame(frame);
+    }
+  };
+
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) { finished = true; break; }
+      buffer = (buffer + decoder.decode(value, { stream: true })).replace(/\r\n/g, '\n');
+      const parts = buffer.split('\n\n');
+      buffer = parts.pop() || '';
+      emitBlocks(parts);
+      if (signal?.aborted) return;
+    }
+    emitBlocks((buffer + decoder.decode()).replace(/\r\n/g, '\n').split('\n\n'));
+  } catch (error) {
+    if (signal?.aborted) return;
+    throw error instanceof ApiError ? error : new ApiError('流式连接意外中断', 0);
+  } finally {
+    if (!finished) void reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
 }
 
 export function storage(key: string, value?: string | null): string | null {
@@ -32,6 +128,6 @@ export function storage(key: string, value?: string | null): string | null {
     if (value === undefined) return localStorage.getItem(key);
     if (value === null) localStorage.removeItem(key);
     else localStorage.setItem(key, value);
-  } catch { /* Browsers may disable persistence. */ }
+  } catch { /* ignore */ }
   return null;
 }

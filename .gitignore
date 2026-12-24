@@ -1,11 +1,13 @@
 .env
 .env.*
-deploy/*.env
+!.env.example
+!backends/.env.example
 .venv/
 .idea/
 __pycache__/
 *.py[cod]
 .ruff_cache/
+.pytest_cache/
 *.log
 *.local
 *.tsbuildinfo
@@ -17,12 +19,3 @@ workspace/
 *.sqlite3-wal
 node_modules/
 frontend/dist/
-
-# Deployment secrets and upload bundle
-deploy/*.env
-deploy/upload.tar.gz
-deploy/knowledge.sql
-deploy/knowledge.tar.gz
-deploy/wheels/
-
-review.md

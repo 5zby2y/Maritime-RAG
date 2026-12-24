@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useRef, useState } from 'react';
-import { eventLabel, jobLabel, useChat } from './lib/chat';
-import AnswerMessage from './components/Answer';
+import { eventLabel, jobLabel, toolLabel, useChat } from './lib/chat';
+import AnswerMessage, { Markdown } from './components/Answer';
 import Icon from './components/Icon';
 import Sidebar from './components/Sidebar';
 import Composer from './components/Composer';
@@ -11,7 +11,7 @@ const suggestions = [
   ['法规与条款', '狭水道航行有哪些避碰规定？', '《1972年国际海上避碰规则》第9条对狭水道航行提出了哪些具体要求？'],
   ['安全管理', 'ISM 规则中指定人员（DPA）职责？', '根据《国际安全管理规则（ISM Code）》，指定人员（Designated Person）的职责与权限是什么？'],
   ['多来源比较', '对比国际与内河避碰规则瞭望要求', '对比《1972年国际海上避碰规则》与《中华人民共和国内河避碰规则》关于正规瞭望的规定有何异同？'],
-  ['AIS 与海图', '查询台风船舶轨迹并绘制海图', '查询 typhoon 数据集中一艘船舶的轨迹统计，并导出 CSV 绘制带海岸线的航迹图。'],
+  ['AIS 与气象', '台风影响船舶分析与航迹海图', '查询台风杜苏芮（DOKSURI）影响范围内的船舶，并挑选一艘导出轨迹 CSV 绘制带海岸线的航迹图。'],
 ];
 
 export default function App() {
@@ -31,9 +31,15 @@ export default function App() {
     return () => document.removeEventListener('keydown', close);
   }, []);
   useEffect(() => {
-    if (stick.current && messages.current) messages.current.scrollTop = messages.current.scrollHeight;
-  }, [state.turns, state.job]);
-  function select(id: string) { setSidebar(false); stick.current = true; void chat.select(id); }
+    if (!state.turns.length && !active) {
+      stick.current = true;
+      setShowBottom(false);
+    }
+    if (stick.current && messages.current) {
+      messages.current.scrollTo({top: messages.current.scrollHeight, behavior: 'auto'});
+    }
+  }, [state.turns, state.job, active]);
+  function select(id: string) { setSidebar(false); stick.current = true; setShowBottom(false); void chat.select(id); }
   function remove(id: string) {
     const session = state.sessions.find(s => s.id === id);
     setConfirmation({title: '删除这个会话？', description: '“' + (session?.title || '此会话') + '”中的所有消息将被永久删除。如果正在生成回答，将先停止任务。此操作无法撤销。', run: () => chat.remove(id)});
@@ -41,7 +47,7 @@ export default function App() {
   return <div className={'app-shell' + (sidebar ? ' sidebar-expanded' : '')}>
     <button className="sidebar-overlay" aria-label="关闭会话栏" tabIndex={-1} onClick={() => setSidebar(false)}/>
     <Sidebar state={state} locked={locked} onClose={() => setSidebar(false)}
-      onNew={() => { setSidebar(false); stick.current = true; chat.fresh(); input.current?.focus(); }}
+      onNew={() => { setSidebar(false); stick.current = true; setShowBottom(false); chat.fresh(); input.current?.focus(); }}
       onSelect={select} onRemove={remove}/>
     <main className="panel">
       <header className="topbar">
@@ -65,14 +71,26 @@ export default function App() {
           {state.turns.map((turn, i) => <Fragment key={state.session + '-' + i}><article className="message user">{turn.question}</article><AnswerMessage answer={turn} prefix={'turn-' + i} report={chat.report}/></Fragment>)}
           {state.failedQuestion && <><article className="message user">{state.failedQuestion}</article><div className="transient-message">{state.notice || '回答已停止。你可以修改问题后重新发送。'}</div></>}
           {state.job && <><article className="message user">{state.job.question}</article><article className="message assistant">
-            <div className="pending-label"><span className="spinner"/><span>{jobLabel(state.job)}</span></div>
-            <details className="tool-details"><summary>处理进度 · {state.job.events.length}</summary><ul className="tool-events">{state.job.events.map((event, i) => <li key={i} className={event.error ? 'event-error' : ''}>{eventLabel(event.stage)}{event.skill && ' · ' + event.skill}{event.tool && ' · ' + event.tool}{event.error && '：' + event.error}</li>)}</ul></details>
+            <div className="message-head">
+              <span className="avatar"><Icon name="ship"/></span>
+              <strong>海事知识助手</strong>
+              <span className="pending-label pending-inline"><span className="spinner"/><span>{jobLabel(state.job)}</span></span>
+            </div>
+            {state.job.streamingThinking && <details className="thinking-box" open={!state.job.streamingAnswer}>
+              <summary>深度思考过程</summary>
+              <div className="thinking-content">{state.job.streamingThinking}</div>
+            </details>}
+            {state.job.streamingAnswer && <div className="streaming-body">
+              <Markdown text={state.job.streamingAnswer} prefix="streaming"/>
+              <span className="streaming-cursor" aria-hidden="true"/>
+            </div>}
+            {!!state.job.events.length && <details className="tool-details"><summary>处理进度 · {state.job.events.length}</summary><ul className="tool-events">{state.job.events.map((event, i) => <li key={i} className={event.error ? 'event-error' : ''}>{eventLabel(event.stage)}{event.skill && ' · ' + event.skill}{event.tool && ' · ' + toolLabel(event.tool)}{event.error && '：' + event.error}</li>)}</ul></details>}
           </article></>}
         </div>
       </div>
       <Composer state={state} chat={chat} input={input} showBottom={showBottom}
-        onSend={() => { stick.current = true; chat.submit(); }}
-        onBottom={() => { stick.current = true; messages.current!.scrollTo({top: messages.current!.scrollHeight, behavior: 'auto'}); }}/>
+        onSend={() => { stick.current = true; setShowBottom(false); chat.submit(); }}
+        onBottom={() => { stick.current = true; setShowBottom(false); messages.current!.scrollTo({top: messages.current!.scrollHeight, behavior: 'auto'}); }}/>
 
     </main>
     <ConfirmDialog confirmation={confirmation} onClose={() => setConfirmation(null)}/>

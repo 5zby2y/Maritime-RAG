@@ -22,19 +22,14 @@ html, body, #root {
   box-sizing: border-box;
 }
 
-body {
-  margin: 0;
-}
-
 button, input, textarea {
   font: inherit;
+  -webkit-tap-highlight-color: transparent;
 }
 
 button {
   cursor: pointer;
-}
-
-button {
+  border: 0;
   transition: background .15s,color .15s,border-color .15s;
 }
 
@@ -48,21 +43,9 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   outline-offset: 3px;
 }
 
-button {
-  border: 0;
-}
-
 a {
   color: var(--teal);
   text-underline-offset: 3px;
-}
-
-button, textarea, input {
-  -webkit-tap-highlight-color: transparent;
-}
-
-[hidden] {
-  display: none !important;
 }
 
 .icon {
@@ -872,6 +855,59 @@ button, textarea, input {
   font-size: 13px;
 }
 
+.pending-inline {
+  font-size: 11px;
+  margin-left: 4px;
+}
+
+.thinking-box {
+  margin: 0 0 14px;
+  padding: 10px 14px;
+  background: #f1f6f3;
+  border: 1px solid #dde8e2;
+  border-radius: 9px;
+  color: #5e7468;
+}
+
+.thinking-box summary {
+  cursor: pointer;
+  font-size: 11px;
+  font-weight: 500;
+  color: #537163;
+}
+
+.thinking-content {
+  margin-top: 8px;
+  max-height: 220px;
+  overflow: auto;
+  white-space: pre-wrap;
+  font-size: 12px;
+  line-height: 1.75;
+  color: #62786c;
+  scrollbar-width: thin;
+}
+
+.streaming-body {
+  position: relative;
+}
+
+.streaming-cursor {
+  display: inline-block;
+  width: 7px;
+  height: 15px;
+  margin-top: 2px;
+  vertical-align: middle;
+  border-radius: 2px;
+  background: var(--teal);
+  animation: stream-blink 1s steps(2, start) infinite;
+}
+
+@keyframes stream-blink {
+  to {
+    opacity: .15;
+  }
+}
+
 .spinner {
   width: 13px;
   height: 13px;
@@ -1389,14 +1425,11 @@ dialog p {
     max-width: calc(100% - 45px);
     flex: 1;
     font-size: 14px;
+    min-height: 38px;
   }
 
   .capability-toggle {
     flex: 1;
-    min-height: 38px;
-  }
-
-  .model-picker select {
     min-height: 38px;
   }
 }
@@ -1410,6 +1443,8 @@ dialog p {
 
 .composer-bottom .composer-note {
   flex: 1;
+  margin: 0;
+  text-align: left;
 }
 
 .char-count {
@@ -1422,5 +1457,4 @@ dialog p {
   border: 1px solid var(--line);
   border-radius: 12px;
   padding: 25px;
-  color: var(--ink);
 }

@@ -1,0 +1,36 @@
+# Maritime-RAG 后端依赖锁定清单（Python >= 3.12）
+# 注意：本项目使用 MCP SDK 2.x 的 `mcp.server.MCPServer` 接口，请勿降级至 mcp 1.x。
+
+# ===== Web 服务与 MCP 通信 =====
+fastapi==0.141.1
+uvicorn==0.51.0
+pydantic==2.12.5
+pydantic-settings==2.15.0
+httpx==0.28.1
+httpx2==2.13.1
+jsonschema==4.25.1
+mcp==2.3.0
+python-frontmatter==1.3.0
+PyYAML==6.0.2
+
+# ===== PostgreSQL 知识库 / AIS DuckDB / 海洋气象 =====
+psycopg[binary]==3.3.6
+duckdb==1.5.1
+sqlglot==30.40.0
+xarray==2025.9.0
+netCDF4==1.7.2
+numpy==2.3.2
+
+# ===== PDF 解析与文件锁 =====
+pymupdf==1.28.2
+filelock==3.19.1
+
+# ===== 本地向量编码（如仅运行在线 API / 离线测试，可按需安装）=====
+FlagEmbedding==1.4.2
+transformers==4.57.6
+# torch 请按本机 CPU/CUDA 环境单独安装（当前验证版本：torch==2.7.1+cu118）
+
+# ===== 开发与测试 =====
+pytest==9.0.2
+pytest-asyncio==1.4.0
+ruff==0.16.10
