@@ -72,6 +72,8 @@ _BILINGUAL_TERMS: tuple[tuple[str, tuple[str, ...]], ...] = (
 
 _BRACKETED_TAG_RE = re.compile(r"[（(【\[][^）)】\]]*[）)】\]]")
 _BOOK_TITLE_RE = re.compile(r"《([^》]+)》")
+_CATALOG_CODE_PREFIX_RE = re.compile(r"^[A-Za-z]\d{1,3}_+")
+_TRAILING_YEAR_RE = re.compile(r"_(?:19|20)\d{2}$")
 _TERM_PRIORITY = {
     "doc_no": 0, "reference": 1, "clause": 2, "identifier": 3, "cn_phrase": 4,
     "en_phrase": 5, "bilingual": 6, "en_term": 7, "cn_bigram": 8, "broad": 9, "year": 10,
@@ -131,9 +133,16 @@ def _candidate_document_names(document: dict[str, Any]) -> tuple[list[str], list
             continue
         derived.append(raw)
         derived.extend(_BOOK_TITLE_RE.findall(raw))
-        stripped = _BRACKETED_TAG_RE.sub("", re.sub(r"\.pdf$", "", raw, flags=re.IGNORECASE)).strip()
+        stem = re.sub(r"\.pdf$", "", raw, flags=re.IGNORECASE).strip()
+        stripped = _BRACKETED_TAG_RE.sub("", stem).strip()
         if stripped:
             derived.append(stripped)
+        cleaned_code = _TRAILING_YEAR_RE.sub("", _CATALOG_CODE_PREFIX_RE.sub("", stem)).strip()
+        if cleaned_code and cleaned_code != stem:
+            derived.append(cleaned_code)
+            no_bracket = _BRACKETED_TAG_RE.sub("", cleaned_code).strip()
+            if no_bracket:
+                derived.append(no_bracket)
 
     long_names = list(dict.fromkeys(n for raw in derived if len(n := normalize_document_name(raw)) >= 5))
     short_aliases: list[str] = []

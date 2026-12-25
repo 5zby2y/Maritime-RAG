@@ -11,6 +11,8 @@ from typing import Any
 
 from fastapi import FastAPI
 
+from observability import flush_traces
+
 from .agent.runtime import AgentRuntime
 from .client.web_client import WebClient
 from .config.container import AppContainer
@@ -90,6 +92,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 yield
         finally:
             await container.aclose()
+            flush_traces()
 
     # 创建 FastAPI 应用实例，并登记生命周期函数（此时仅创建对象，不监听端口）
     api = FastAPI(title="Maritime RAG API", version="3.0.0", lifespan=lifespan)

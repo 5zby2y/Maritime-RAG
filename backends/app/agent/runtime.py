@@ -411,6 +411,7 @@ class AgentRuntime:
         on_event: EventSink | None = None,
         request_id: str | None = None,
         persist: bool = True,
+        history: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """执行完整一轮问答：加载历史与技能 -> 工具规划循环 -> 答案合成校验 -> 落盘返回。"""
         if not question.strip():
@@ -422,11 +423,19 @@ class AgentRuntime:
         opts = normalize_answer_options(options)
 
         # 1. 准备会话历史、模型客户端与任务工作区
-        history = await asyncio.to_thread(self.session_repo.history, sid)
+        loaded_history = (
+            list(history)
+            if history is not None
+            else (
+                await asyncio.to_thread(self.session_repo.history, sid)
+                if persist or await asyncio.to_thread(self.session_repo.exists, sid)
+                else []
+            )
+        )
         client = self.model_provider.select_chat_model(opts)
         fast_client = self.model_provider.select_auxiliary_model()
         job_workspace, workspace_scope = resolve_job_workspace(self.workspace_root, sid, req_id)
-        ctx = AgentContextManager.create(question, history, workspace_dir=job_workspace)
+        ctx = AgentContextManager.create(question, loaded_history, workspace_dir=job_workspace)
 
         def activate_skill(name: str, body: str) -> None:
             ctx.activate_skill(name, body)

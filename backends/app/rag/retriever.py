@@ -548,6 +548,61 @@ class HybridRetriever:
             return matched, current[0]["version_id"], "verified_current_version"
         return matched, next(iter(logical_ids)), "all_versions_status_uncertain"
 
+    @staticmethod
+    def _ensure_matched_docs(
+        cursor,
+        run: dict[str, Any],
+        results: list[dict[str, Any]],
+        matched_docs: list[dict[str, Any]],
+        *,
+        query: str,
+        vector: str | None,
+        lexical_terms: list[Any],
+        options: dict[str, Any],
+        strategy: str,
+        mode: str,
+        top_k: int,
+        rrf_k: int,
+        dense_weight: float,
+        lexical_weight: float,
+        use_dense: bool,
+        use_lexical: bool,
+    ) -> list[dict[str, Any]]:
+        """多文档对比保底：查询明确命中 2..top_k 份不同文档时，确保每份文档至少保留 1 条原文进入 Top-K。"""
+        by_lid = {str(d["logical_document_id"]): d for d in matched_docs if d.get("logical_document_id")}
+        if not 2 <= len(by_lid) <= top_k:
+            return results
+        present = {str(r.get("logical_document_id") or "") for r in results}
+        missing = [doc for lid, doc in by_lid.items() if lid not in present]
+        if not missing:
+            return results
+
+        kept = list(results)
+        for doc in missing:
+            doc_opts = {**options, "document_id": doc["version_id"]}
+            doc_dense = vector_search(cursor, run, vector, 1, mode=mode, **doc_opts) if use_dense and vector else []
+            doc_lex = keyword_search(cursor, run, "" if lexical_terms else query, 1, terms=lexical_terms, **doc_opts) if use_lexical else []
+            if strategy == "hybrid":
+                picked = rrf_fuse(doc_dense, doc_lex, top_k=1, rrf_k=rrf_k, dense_weight=dense_weight, lexical_weight=lexical_weight)
+            elif strategy == "lexical":
+                picked = _mark_single_channel(doc_lex[:1], "lexical")
+            else:
+                picked = _mark_single_channel(doc_dense[:1], "dense")
+            if not picked or any(r["chunk_id"] == picked[0]["chunk_id"] for r in kept):
+                continue
+            if len(kept) >= top_k:
+                counts: dict[str, int] = {}
+                for r in kept:
+                    lid = str(r.get("logical_document_id") or "")
+                    counts[lid] = counts.get(lid, 0) + 1
+                drop_idx = next(
+                    (i for i in range(len(kept) - 1, -1, -1) if counts.get(str(kept[i].get("logical_document_id") or ""), 0) > 1),
+                    len(kept) - 1,
+                )
+                kept.pop(drop_idx)
+            kept.append(picked[0])
+        return [{**r, "rank": i} for i, r in enumerate(kept[:top_k], 1)]
+
     def list_documents(self) -> list[dict[str, str]]:
         """返回当前就绪批次中的去重文档清单。"""
         if self._closed:
@@ -677,6 +732,17 @@ class HybridRetriever:
                 if min_score is not None:
                     dense_rows = [r for r in dense_rows if r["score"] >= min_score]
                 results = _mark_single_channel(dense_rows[:top_k], "dense")
+
+            if not scoped and top_k >= 2 and matched_docs:
+                results = self._ensure_matched_docs(
+                    cursor, run, results, matched_docs,
+                    query=query, vector=vector if use_dense else None,
+                    lexical_terms=lexical_terms, options=options,
+                    strategy=actual_strategy if effective_strategy == "hybrid" else effective_strategy,
+                    mode=mode, top_k=top_k, rrf_k=rrf_k,
+                    dense_weight=dense_weight, lexical_weight=lexical_weight,
+                    use_dense=use_dense, use_lexical=use_lexical,
+                )
 
             if neighbor_window > 0 and results:
                 if pairs := neighbor_pairs(results, neighbor_window):

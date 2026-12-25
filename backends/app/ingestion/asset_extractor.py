@@ -266,20 +266,22 @@ def export_document_assets(document: Any, output_markdown: str | Path, *, scan_d
                         raw = inline_images[info["number"]]
                     pixmap = pymupdf.Pixmap(raw["image"])
                     if asset.xref and masks.get(asset.xref):
+                        if pixmap.alpha:
+                            pixmap = pymupdf.Pixmap(pixmap, 0)
                         pixmap = pymupdf.Pixmap(pixmap, pymupdf.Pixmap(pdf, masks[asset.xref]))
                     if pixmap.colorspace and pixmap.colorspace.n != 3:
                         pixmap = pymupdf.Pixmap(pymupdf.csRGB, pixmap)
                     pixmap.save(assets_dir / f"{name}.png")
                     asset.width, asset.height = pixmap.width, pixmap.height
                     pymupdf.Pixmap(assets_dir / f"{name}.png")
-                except (RuntimeError, ValueError, OSError, KeyError) as exc:
+                except Exception as exc:  # noqa: BLE001
                     image_logger.warning("原始图片提取失败，使用区域截图 | page=%s | image=%s | %s", parsed.page_num, idx, exc)
                     asset.extraction_method = "rendered_crop"
                     try:
                         pixmap = page.get_pixmap(dpi=scan_dpi, clip=pymupdf.Rect(bbox) * page.rotation_matrix, alpha=False)
                         pixmap.save(assets_dir / f"{name}.png")
                         asset.width, asset.height = pixmap.width, pixmap.height
-                    except (RuntimeError, ValueError, OSError) as fallback_exc:
+                    except Exception as fallback_exc:  # noqa: BLE001
                         asset.error = str(fallback_exc)
                         image_logger.exception("图片导出失败 | page=%s | image=%s", parsed.page_num, idx)
             if is_scan:

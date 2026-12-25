@@ -48,16 +48,12 @@ def is_web_source(source: dict[str, Any]) -> bool:
 
 
 def is_primary_strict_source(source: dict[str, Any]) -> bool:
-    """判断是否属于高可信一手资料（本地海事法规/文献、AIS/气象实测数据或完整原网页）。"""
-    if source.get("source_type") == "search_snippet":
+    """判断是否属于高可信一手资料（本地法规/文献、AIS/气象实测数据或完整原网页）。"""
+    src_type = source.get("source_type")
+    if src_type == "search_snippet":
         return False
     if str(source.get("tool") or "").startswith("deepseek__"):
-        url = source.get("url")
-        return (
-            source.get("source_type") == "webpage"
-            and isinstance(url, str)
-            and urlsplit(url).scheme in ("http", "https")
-        )
+        return src_type == "webpage" and urlsplit(str(source.get("url") or "")).scheme in ("http", "https")
     return True
 
 
@@ -258,18 +254,33 @@ class AnswerSynthesizer:
             result["validation_errors"] = errors
         return result, "agent_evidence"
 
-    async def _verify_semantic(self, question: str, claims: list[dict[str, Any]]) -> None:
-        """辅助模型语义核验：检查结论与逐字原文在条件、数值和义务强度上的一致性。"""
+    async def _verify_semantic(
+        self,
+        question: str,
+        claims: list[dict[str, Any]],
+        evidence: list[dict[str, Any]] | None = None,
+    ) -> None:
+        """辅助模型语义核验：检查结论与引用原文在条件、数值和义务强度上的一致性。"""
         if self.verifier_client is None or not claims:
             return
-        items = [
-            {
-                "claim_index": idx,
-                "claim": str(c.get("text") or ""),
-                "quotes": [str(s["quote"]) for s in (c.get("support") or []) if s.get("quote")],
-            }
-            for idx, c in enumerate(claims)
-        ]
+        sources = {e["id"]: e for e in (evidence or ()) if e.get("id")}
+        items: list[dict[str, Any]] = []
+        for idx, c in enumerate(claims):
+            # validate_answer 已确保每条 quote 为对应来源逐字子串；语义核验传完整引用切片，避免漏掉同段主语/日期或长 JSON 尾部
+            seen_sids: set[str] = set()
+            quotes: list[str] = []
+            for s in c.get("support") or ():
+                sid = str(s.get("source") or "")
+                if sid in seen_sids:
+                    continue
+                if src := sources.get(sid):
+                    seen_sids.add(sid)
+                    limit = 16000 if src.get("source_type") in ("ais_database", "weather_data") else 6000
+                    quotes.append(str(src.get("text") or "")[:limit])
+                elif s.get("quote"):
+                    quotes.append(str(s["quote"]))
+            items.append({"claim_index": idx, "claim": str(c.get("text") or ""), "quotes": quotes})
+
         try:
             verdict = await self._call_json(
                 self.verifier_client,
@@ -278,22 +289,19 @@ class AnswerSynthesizer:
                 thinking=False,
                 is_aux=True,
             )
-        except AppError as exc:
-            if not exc.retryable:
-                raise
-            logger.warning("语义一致性辅助核验服务异常：%s", exc)
-            raise ValueError(f"语义一致性辅助核验未完成（{error_message(exc)}）") from exc
         except Exception as exc:  # noqa: BLE001
+            if isinstance(exc, AppError) and not exc.retryable:
+                raise
             logger.warning("语义一致性辅助核验失败：%s", exc)
             raise ValueError(f"语义一致性辅助核验失败：{error_message(exc)}") from exc
 
         if verdict.get("passed") is not True:
             reasons = [
-                str(i["reason"] if isinstance(i, dict) else i).strip()
+                str(i.get("reason") if isinstance(i, dict) else i).strip()
                 for i in (verdict.get("issues") or [])[:4]
-                if (i.get("reason") if isinstance(i, dict) else i)
+                if i
             ]
-            raise ValueError("语义一致性核验未通过：" + ("；".join(reasons) or "结论与原文存在语义偏差"))
+            raise ValueError("语义一致性核验未通过：" + ("；".join(r for r in reasons if r) or "结论与原文存在语义偏差"))
 
     async def generate_verified(
         self,
@@ -320,18 +328,16 @@ class AnswerSynthesizer:
         errors: list[str] = []
         try:
             data = await self._call_json(self.client, EVIDENCE_SYSTEM_PROMPT, inputs)
-        except AppError as exc:
-            if not exc.retryable:
-                raise
-            return None, [error_message(exc)]
         except Exception as exc:  # noqa: BLE001
+            if isinstance(exc, AppError) and not exc.retryable:
+                raise
             return None, [error_message(exc)]
 
         for attempt in range(3):
             try:
-                validated = validate_answer(data, evidence)
+                validated = validate_answer(data, evidence, question=question)
                 if validated[0]["status"] != "insufficient":
-                    await self._verify_semantic(question, validated[0]["claims"])
+                    await self._verify_semantic(question, validated[0]["claims"], evidence)
                 return validated, errors
             except ValueError as exc:
                 errors.append(str(exc))
@@ -348,12 +354,9 @@ class AnswerSynthesizer:
                 }
                 try:
                     repaired = await self._call_json(self.client, EVIDENCE_SYSTEM_PROMPT, repair_inputs)
-                except AppError as repair_exc:
-                    if not repair_exc.retryable:
-                        raise
-                    errors.append(error_message(repair_exc))
-                    break
                 except Exception as repair_exc:  # noqa: BLE001
+                    if isinstance(repair_exc, AppError) and not repair_exc.retryable:
+                        raise
                     errors.append(error_message(repair_exc))
                     break
                 data = restore_selected_quotes(repaired, choices)

@@ -22,7 +22,8 @@ MAX_SHELL_PREVIEW_CHARS = 2_400
 MAX_DATA_PREVIEW_CHARS = 3_600
 MAX_TEXT_TOOL_PREVIEW_CHARS = 16_000
 MAX_SUMMARY_CHARS = 8_000
-MAX_CONSECUTIVE_FAILURES = 5
+MAX_CONSECUTIVE_FAILURES = 3
+MAX_NO_NEW_EVIDENCE_ROUNDS = 2
 MAX_EVIDENCE_ITEMS = 35
 MAX_EVIDENCE_CHARS = 60_000
 
@@ -147,6 +148,11 @@ def build_observation_card(
             for s in sources[:10]
         ]
 
+    if name == "knowledge_search" and not sources and isinstance(output, dict) and output.get("sources"):
+        card["new_sources"] = 0
+        card["note"] = "本次检索返回的片段均已存在于已有证据池中，无新增证据。请直接基于已有证据结束规划并回答，不要重复检索。"
+        return card
+
     if is_data or not sources:
         preview_obj = output
         if is_ais and isinstance(output, dict) and output.get("exported_csv"):
@@ -187,6 +193,7 @@ class AgentContextManager:
     step_count: int = 0
     compaction_count: int = 0
     consecutive_failures: int = 0
+    consecutive_no_new_evidence: int = 0
     planner_calls: int = 0
     auxiliary_calls: int = 0
     synthesis_calls: int = 0
@@ -344,11 +351,24 @@ class AgentContextManager:
         if is_failure:
             self.consecutive_failures += 1
 
-    def record_round_outcome(self, *, had_success: bool) -> None:
+    def record_round_outcome(
+        self,
+        *,
+        had_success: bool,
+        knowledge_only: bool = False,
+        new_evidence_count: int = 0,
+    ) -> None:
         self.consecutive_failures = 0 if had_success else self.consecutive_failures + 1
+        if knowledge_only and new_evidence_count == 0 and self.evidence:
+            self.consecutive_no_new_evidence += 1
+        else:
+            self.consecutive_no_new_evidence = 0
 
     def should_halt_for_stagnation(self) -> bool:
-        return self.consecutive_failures >= MAX_CONSECUTIVE_FAILURES
+        return (
+            self.consecutive_failures >= MAX_CONSECUTIVE_FAILURES
+            or (self.consecutive_no_new_evidence >= MAX_NO_NEW_EVIDENCE_ROUNDS and bool(self.evidence))
+        )
 
     def append_tool_turn(
         self,

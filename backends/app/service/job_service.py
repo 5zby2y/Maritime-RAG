@@ -11,6 +11,8 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any
 
+from observability import trace_agent_run
+
 from ..agent.runtime import AgentRuntime
 from ..common.exceptions import AppError, ErrorCode, error_message
 from ..common.models import AgentEvent, AnswerOptions
@@ -152,14 +154,22 @@ class JobService:
         try:
             if job.cancel_requested:
                 raise asyncio.CancelledError
-            result = await self.runtime.answer(
-                job.session,
-                job.question,
-                options=job.options,
-                on_event=lambda ev: None if job.done else self._publish(job, ev),
+            with trace_agent_run(
+                question=job.question,
+                session_id=job.session,
                 request_id=job.request_id or job.id,
-                persist=False,
-            )
+                options=job.options,
+                settings=self.runtime.settings,
+            ) as observer:
+                result = await self.runtime.answer(
+                    job.session,
+                    job.question,
+                    options=job.options,
+                    on_event=observer.wrap_event_sink(lambda ev: None if job.done else self._publish(job, ev)),
+                    request_id=job.request_id or job.id,
+                    persist=False,
+                )
+                observer.finish(result)
             if job.cancel_requested:
                 raise asyncio.CancelledError
             payload = result or {}

@@ -30,6 +30,11 @@ FlagEmbedding==1.4.2
 transformers==4.57.6
 # torch 请按本机 CPU/CUDA 环境单独安装（当前验证版本：torch==2.7.1+cu118）
 
+# ===== 可观测性与评测（按需安装）=====
+langfuse==5.3.0
+ragas==0.4.4
+openai==2.45.0
+
 # ===== 开发与测试 =====
 pytest==9.0.2
 pytest-asyncio==1.4.0

@@ -287,10 +287,12 @@ def tool_sources(output: Any, name: str, *, category: ToolCategory | None = None
         return []
 
     serialized = json.dumps(output, ensure_ascii=False, default=str)
+    truncated = len(serialized) > 14000
+    text = f"{serialized[:9000]}\n...[已省略中间 {len(serialized) - 14000} 字符]...\n{serialized[-5000:]}" if truncated else serialized
     return [
         {
-            "text": serialized[:14000],
-            "truncated": len(serialized) > 14000,
+            "text": text,
+            "truncated": truncated,
             "title": f"{title} ({name.removeprefix(prefix)})",
             "source_type": src_type,
         }

@@ -189,6 +189,7 @@ class ToolExecutor:
         loop = asyncio.get_running_loop()
         semaphore = asyncio.Semaphore(MAX_PARALLEL_TOOLS)
         had_success = False
+        evidence_before = len(ctx.evidence)
         started = time.perf_counter()
 
         def remaining_timeout() -> float:
@@ -245,6 +246,12 @@ class ToolExecutor:
                         had_success = (await run_one(i, remaining_timeout())) or had_success
         finally:
             ctx.tool_execution_ms += (time.perf_counter() - started) * 1000.0
-            ctx.record_round_outcome(had_success=had_success)
+            called_names = {calls[i].name for i in valid_indices}
+            knowledge_only = bool(called_names) and called_names <= {"knowledge_search", "search_knowledge_documents"}
+            ctx.record_round_outcome(
+                had_success=had_success,
+                knowledge_only=knowledge_only,
+                new_evidence_count=max(0, len(ctx.evidence) - evidence_before),
+            )
 
         return [(calls[i].id or f"call_{i}", cards[i]) for i in range(len(calls)) if i in cards]

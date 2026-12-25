@@ -62,6 +62,9 @@ class Settings(BaseSettings):
     disabled_mcp_servers_raw: str = Field(default="", alias="DISABLED_MCP_SERVERS")
     mcp_base_url: str = "http://127.0.0.1:8000/mcp"
     mcp_config_path: Path = DEFAULT_MCP_CONFIG
+    langfuse_public_key: str = ""
+    langfuse_secret_key: SecretStr = SecretStr("")
+    langfuse_base_url: str = "https://cloud.langfuse.com"
     log_level: str = "INFO"
 
     @property
