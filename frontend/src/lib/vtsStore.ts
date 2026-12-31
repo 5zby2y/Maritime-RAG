@@ -11,6 +11,7 @@ import type {
   AnalysisRectState,
   AreaCompareResponse,
   AreaFlowDwellResponse,
+  AreaFlowDwellVessel,
   AreaReportResponse,
   AreaTrendResponse,
   BasemapStyle,
@@ -37,6 +38,7 @@ import type {
   RouteProfileResponse,
   RouteSubTab,
   SavedAnalysisSnapshot,
+  SavedAreaGeometrySpec,
   SavedStudyArea,
   SavedViewport,
   SelectPlanResponse,
@@ -64,6 +66,7 @@ import type {
   WindUnit,
 } from '../types/vts';
 import { api, apiDelete, apiGet } from './api';
+import { exportFlowDwellCsv, type FlowDwellExportScope } from './spatialExport';
 import {
   AIS_COVERAGE_FALLBACK_BOUNDS,
   boundsOfCoords,
@@ -267,6 +270,8 @@ export interface VtsState {
   typhoonCompareData: TyphoonCompareResponse | null;
   compareLoading: boolean;
   compareError: string;
+  lastExecutedAnalysisKind: SavedAnalysisSnapshot['kind'] | null;
+  lastAreaCompareSpec: NonNullable<SavedAnalysisSnapshot['compareAreas']> | null;
 
   savedAnalyses: SavedAnalysisSnapshot[];
 
@@ -716,6 +721,8 @@ function createVtsStore() {
     typhoonCompareData: null,
     compareLoading: false,
     compareError: '',
+    lastExecutedAnalysisKind: null,
+    lastAreaCompareSpec: null,
 
     savedAnalyses: loadSavedAnalyses(),
 
@@ -1921,6 +1928,7 @@ function createVtsStore() {
         spatialGridData: res,
         spatialGridLoading: false,
         spatialGridError: '',
+        lastExecutedAnalysisKind: 'grid',
       });
       // 若此前选中了某个网格且步长未变，同步刷新明细
       if (state.selectedGridCell && opts?.cellDeg === undefined && opts?.scope === undefined) {
@@ -2126,6 +2134,7 @@ function createVtsStore() {
         areaFlowDwell: res,
         areaFlowDwellLoading: false,
         areaFlowDwellError: '',
+        lastExecutedAnalysisKind: 'area',
       });
     } catch (error) {
       if (isAbortError(error) || seq !== flowDwellSeq) return;
@@ -2133,6 +2142,63 @@ function createVtsStore() {
         areaFlowDwellLoading: false,
         areaFlowDwellError: errMsg(error, '计算区域进出与停留分析失败'),
       });
+    }
+  }
+
+  /** C20: 按同一快照分页取齐全部进出船舶或全部停留船舶后导出完整 CSV，避免单页或 30 条截断漏船 */
+  async function exportAreaFlowDwell(scope: FlowDwellExportScope = 'all') {
+    const rect = state.analysisRect;
+    const current = state.areaFlowDwell;
+    if (!rect || !current) {
+      patch({ toast: '请先计算区域进出与停留分析后再导出 CSV' });
+      return;
+    }
+
+    const expectedTotal =
+      scope === 'dwelling' ? current.dwell_summary.dwelling_vessel_count : current.flow_summary.total_vessels;
+    if (expectedTotal === 0) {
+      const count = exportFlowDwellCsv(current, scope, []);
+      patch({ toast: `已导出空 CSV（当前范围内共 ${count} 艘）` });
+      return;
+    }
+
+    const makeQs = (page: number) => {
+      const qs = new URLSearchParams({
+        gap_minutes: String(state.aisGapMinutes),
+        dwell_speed_kn: String(state.areaDwellSpeedKn),
+        min_dwell_minutes: String(state.areaMinDwellMinutes),
+        sort_by: state.areaFlowSortBy,
+        scope,
+        page: String(page),
+        page_size: '200',
+      });
+      appendAreaGeometryParams(rect, qs);
+      if (state.aisWindowStart) qs.set('start_time', state.aisWindowStart);
+      if (state.aisWindowEnd) qs.set('end_time', state.aisWindowEnd);
+      appendBasicAisFilters(state.aisFilters, qs);
+      return qs;
+    };
+
+    try {
+      const first = await apiGet<AreaFlowDwellResponse>(
+        `/api/vts/spatial/area/flow-dwell?${makeQs(1).toString()}`,
+        { timeoutMs: 45000 },
+      );
+      const collected: AreaFlowDwellVessel[] = [...(first.vessels || [])];
+      const totalPages = Math.max(1, first.total_pages || 1);
+      for (let p = 2; p <= totalPages; p++) {
+        const nextPage = await apiGet<AreaFlowDwellResponse>(
+          `/api/vts/spatial/area/flow-dwell?${makeQs(p).toString()}`,
+          { timeoutMs: 45000 },
+        );
+        collected.push(...(nextPage.vessels || []));
+      }
+      const exported = exportFlowDwellCsv(first, scope, collected);
+      patch({
+        toast: `已导出${scope === 'dwelling' ? '全部停留船舶' : '全部进出船舶'} CSV（去重共 ${exported} 艘）`,
+      });
+    } catch (error) {
+      patch({ toast: errMsg(error, '导出进出停留 CSV 失败') });
     }
   }
 
@@ -2233,7 +2299,14 @@ function createVtsStore() {
   }
 
   function setTyphoonCompareDiffView(typhoonCompareDiffView: 'during' | 'after') {
-    patch({ typhoonCompareDiffView });
+    const ty = state.typhoonCompareData;
+    const targetDiff = typhoonCompareDiffView === 'after' ? ty?.after_vs_before : ty?.during_vs_before;
+    const canShowDelta = Boolean(targetDiff && targetDiff.comparable !== false && targetDiff.delta_cells.length > 0);
+    patch({
+      typhoonCompareDiffView,
+      ...(targetDiff && targetDiff.comparable === false ? { deltaLayerVisible: false } : {}),
+      ...(canShowDelta && !state.spatialGridVisible ? { deltaLayerVisible: true } : {}),
+    });
   }
 
   async function runPeriodCompare(params: {
@@ -2258,25 +2331,33 @@ function createVtsStore() {
       compareError: '',
     });
     try {
-      const res = await api<PeriodCompareResponse>('/api/vts/spatial/compare/periods', {
-        start_a: params.startA,
-        end_a: params.endA,
-        start_b: params.startB,
-        end_b: params.endB,
-        label_a: params.labelA || '基期 A',
-        label_b: params.labelB || '对比期 B',
-        cell_deg: cellDeg,
-        metric,
-        ...buildCompareGeoBody(Boolean(params.useCurrentArea)),
-      });
+      const res = await api<PeriodCompareResponse>(
+        '/api/vts/spatial/compare/periods',
+        {
+          start_a: params.startA,
+          end_a: params.endA,
+          start_b: params.startB,
+          end_b: params.endB,
+          label_a: params.labelA || '基期 A',
+          label_b: params.labelB || '对比期 B',
+          cell_deg: cellDeg,
+          metric,
+          ...buildCompareGeoBody(Boolean(params.useCurrentArea)),
+        },
+        { timeoutMs: 60000 },
+      );
       if (seq !== compareSeq) return;
+      const isComparable = res.comparable !== false;
       patch({
         periodCompareData: res,
         compareLoading: false,
         compareError: '',
-        deltaLayerVisible: true,
+        lastExecutedAnalysisKind: 'compare_periods',
+        deltaLayerVisible: isComparable,
         spatialGridVisible: false,
-        toast: `已完成双时段对比：${res.delta_stats.increased_cells} 格增加 / ${res.delta_stats.decreased_cells} 格减少`,
+        toast: isComparable
+          ? `已完成双时段对比：${res.delta_stats.increased_cells} 格增加 / ${res.delta_stats.decreased_cells} 格减少`
+          : res.incomparable_reason || '所选时段超出覆盖范围，不具备可比性',
       });
     } catch (error) {
       if (seq !== compareSeq) return;
@@ -2288,23 +2369,51 @@ function createVtsStore() {
   }
 
   async function runAreaCompare(params: {
-    areaA: {
-      name: string;
-      bbox?: [number, number, number, number];
-      polygon?: [number, number][];
-      circle?: { lat: number; lon: number; radius_nm: number };
-    };
-    areaB: {
-      name: string;
-      bbox?: [number, number, number, number];
-      polygon?: [number, number][];
-      circle?: { lat: number; lon: number; radius_nm: number };
-    };
+    areaA: SavedAreaGeometrySpec;
+    areaB: SavedAreaGeometrySpec;
+    startTime?: string | null;
+    endTime?: string | null;
+    cellDeg?: number;
+    dwellSpeedKn?: number;
+    minDwellMinutes?: number;
+    gapMinutes?: number;
   }) {
     const seq = ++compareSeq;
-    patch({ compareKind: 'areas', compareLoading: true, compareError: '' });
+    const cellDeg = params.cellDeg ?? state.compareCellDeg;
+    const dwellSpeedKn = params.dwellSpeedKn ?? state.areaDwellSpeedKn;
+    const minDwellMinutes = params.minDwellMinutes ?? state.areaMinDwellMinutes;
+    const gapMinutes = params.gapMinutes ?? state.aisGapMinutes;
+    const startTime = params.startTime !== undefined ? params.startTime : state.aisWindowStart || null;
+    const endTime = params.endTime !== undefined ? params.endTime : state.aisWindowEnd || null;
 
-    const toSpec = (a: typeof params.areaA) => ({
+    const cloneAreaSpec = (a: SavedAreaGeometrySpec): SavedAreaGeometrySpec => ({
+      name: a.name,
+      ...(a.bbox ? { bbox: [...a.bbox] as [number, number, number, number] } : {}),
+      ...(a.polygon && a.polygon.length >= 3
+        ? { polygon: a.polygon.map((p) => [p[0], p[1]] as [number, number]) }
+        : {}),
+      ...(a.circle ? { circle: { ...a.circle } } : {}),
+    });
+    const savedSpec = {
+      areaA: cloneAreaSpec(params.areaA),
+      areaB: cloneAreaSpec(params.areaB),
+      cellDeg,
+      dwellSpeedKn,
+      minDwellMinutes,
+    };
+
+    patch({
+      compareKind: 'areas',
+      compareCellDeg: cellDeg,
+      areaDwellSpeedKn: dwellSpeedKn,
+      areaMinDwellMinutes: minDwellMinutes,
+      compareLoading: true,
+      compareError: '',
+      deltaLayerVisible: false,
+      lastAreaCompareSpec: savedSpec,
+    });
+
+    const toSpec = (a: SavedAreaGeometrySpec) => ({
       name: a.name,
       ...(a.bbox ? { bbox: a.bbox } : {}),
       ...(a.polygon && a.polygon.length >= 3 ? { polygon: a.polygon.map(([lat, lon]) => [lon, lat]) } : {}),
@@ -2312,23 +2421,32 @@ function createVtsStore() {
     });
 
     try {
-      const res = await api<AreaCompareResponse>('/api/vts/spatial/compare/areas', {
-        area_a: toSpec(params.areaA),
-        area_b: toSpec(params.areaB),
-        start_time: state.aisWindowStart || null,
-        end_time: state.aisWindowEnd || null,
-        cell_deg: state.compareCellDeg,
-        gap_minutes: state.aisGapMinutes,
-        dwell_speed_kn: state.areaDwellSpeedKn,
-        min_dwell_minutes: state.areaMinDwellMinutes,
-        ...basicAisFilterBody(state.aisFilters),
-      });
+      const res = await api<AreaCompareResponse>(
+        '/api/vts/spatial/compare/areas',
+        {
+          area_a: toSpec(params.areaA),
+          area_b: toSpec(params.areaB),
+          start_time: startTime,
+          end_time: endTime,
+          cell_deg: cellDeg,
+          gap_minutes: gapMinutes,
+          dwell_speed_kn: dwellSpeedKn,
+          min_dwell_minutes: minDwellMinutes,
+          ...basicAisFilterBody(state.aisFilters),
+        },
+        { timeoutMs: 60000 },
+      );
       if (seq !== compareSeq) return;
+      const isComparable = res.comparable !== false;
       patch({
         areaCompareData: res,
         compareLoading: false,
         compareError: '',
-        toast: `已完成「${res.area_a.name}」与「${res.area_b.name}」双区域交通对比`,
+        lastExecutedAnalysisKind: 'compare_areas',
+        lastAreaCompareSpec: savedSpec,
+        toast: isComparable
+          ? `已完成「${res.area_a.name}」与「${res.area_b.name}」双区域交通对比`
+          : res.incomparable_reason || '所选区域超出覆盖范围，不具备可比性',
       });
     } catch (error) {
       if (seq !== compareSeq) return;
@@ -2342,6 +2460,15 @@ function createVtsStore() {
   async function runTyphoonCompare(params: {
     storm: string;
     stageHours?: number;
+    impactMode?: 'r34' | 'radius' | 'custom';
+    impactRadiusNm?: number;
+    bufferHours?: number;
+    beforeStart?: string;
+    beforeEnd?: string;
+    duringStart?: string;
+    duringEnd?: string;
+    afterStart?: string;
+    afterEnd?: string;
     useCurrentArea?: boolean;
     metric?: SpatialGridMetric;
     cellDeg?: number;
@@ -2357,23 +2484,47 @@ function createVtsStore() {
       compareError: '',
     });
     try {
-      const res = await api<TyphoonCompareResponse>('/api/vts/spatial/compare/typhoon', {
+      const body: Record<string, unknown> = {
         storm: params.storm,
         stage_hours: params.stageHours ?? 48,
+        impact_mode: params.impactMode ?? 'r34',
+        impact_radius_nm: params.impactRadiusNm ?? 200,
+        buffer_hours: params.bufferHours ?? 0,
         cell_deg: cellDeg,
         metric,
         ...buildCompareGeoBody(Boolean(params.useCurrentArea)),
-      });
+      };
+      if (
+        params.beforeStart &&
+        params.beforeEnd &&
+        params.duringStart &&
+        params.duringEnd &&
+        params.afterStart &&
+        params.afterEnd
+      ) {
+        body.before_start = params.beforeStart;
+        body.before_end = params.beforeEnd;
+        body.during_start = params.duringStart;
+        body.during_end = params.duringEnd;
+        body.after_start = params.afterStart;
+        body.after_end = params.afterEnd;
+      }
+      const res = await api<TyphoonCompareResponse>('/api/vts/spatial/compare/typhoon', body, { timeoutMs: 60000 });
       if (seq !== compareSeq) return;
+      const duringComparable = res.status === 'ok' && res.during_vs_before?.comparable !== false;
       patch({
         typhoonCompareData: res,
         compareLoading: false,
         compareError: '',
         typhoonCompareDiffView: 'during',
-        ...(res.status === 'ok' ? { deltaLayerVisible: true, spatialGridVisible: false } : {}),
+        lastExecutedAnalysisKind: 'compare_typhoon',
+        deltaLayerVisible: duringComparable,
+        ...(duringComparable ? { spatialGridVisible: false } : {}),
         toast:
           res.status === 'ok'
-            ? `已完成台风 ${res.storm.name} 前/中/后交通对比并叠加密度变化图`
+            ? duringComparable
+              ? `已完成台风 ${res.storm.name} 前/中/后交通对比并叠加密度变化图`
+              : res.during_vs_before?.incomparable_reason || `台风 ${res.storm.name} 当前阶段不具备可比性`
             : res.message || '该台风与本地 AIS 无覆盖交集',
       });
     } catch (error) {
@@ -2391,6 +2542,7 @@ function createVtsStore() {
       periodCompareData: null,
       areaCompareData: null,
       typhoonCompareData: null,
+      lastAreaCompareSpec: null,
       compareError: '',
     });
   }
@@ -2399,23 +2551,97 @@ function createVtsStore() {
   function saveCurrentAnalysis(rawName: string) {
     let kind: SavedAnalysisSnapshot['kind'] = 'area';
     let summary = '';
-    if (state.areaSubTab === 'grid' || state.spatialGridVisible) {
+
+    const resolveCompareKind = (): SavedAnalysisSnapshot['kind'] | null => {
+      if (state.compareKind === 'areas' && (state.areaCompareData || state.lastAreaCompareSpec)) return 'compare_areas';
+      if (state.compareKind === 'typhoon' && state.typhoonCompareData) return 'compare_typhoon';
+      if (state.compareKind === 'periods' && state.periodCompareData) return 'compare_periods';
+      if (state.areaCompareData || state.lastAreaCompareSpec) return 'compare_areas';
+      if (state.typhoonCompareData) return 'compare_typhoon';
+      if (state.periodCompareData) return 'compare_periods';
+      return null;
+    };
+
+    if (state.areaSubTab === 'grid') {
       kind = 'grid';
+    } else if (state.areaSubTab === 'compare') {
+      kind = resolveCompareKind() || (state.spatialGridVisible ? 'grid' : 'area');
+    } else if (state.areaSubTab === 'saved') {
+      kind =
+        state.lastExecutedAnalysisKind ||
+        resolveCompareKind() ||
+        (state.spatialGridVisible ? 'grid' : 'area');
+    } else if (state.spatialGridVisible) {
+      kind = 'grid';
+    } else if (state.deltaLayerVisible) {
+      kind = resolveCompareKind() || 'area';
+    } else {
+      kind = 'area';
+    }
+
+    if (kind === 'grid') {
       summary = `空间网格 ${state.spatialGridMetric} (${state.spatialGridCellDeg}°) · ${state.aisWindowStart.slice(5, 16)}~${state.aisWindowEnd.slice(5, 16)}`;
-    } else if (state.areaSubTab === 'compare' || state.deltaLayerVisible) {
-      if (state.compareKind === 'typhoon' && state.typhoonCompareData) {
-        kind = 'compare_typhoon';
-        summary = `台风 ${state.typhoonCompareData.storm.name} 前/中/后对比 (${state.compareCellDeg}°)`;
-      } else if (state.compareKind === 'areas' && state.areaCompareData) {
-        kind = 'compare_areas';
-        summary = `双区域对比：${state.areaCompareData.area_a.name} vs ${state.areaCompareData.area_b.name}`;
-      } else if (state.periodCompareData) {
-        kind = 'compare_periods';
-        summary = `双时段对比：${state.periodCompareData.period_a.time_window.start_time.slice(5, 10)} vs ${state.periodCompareData.period_b.time_window.start_time.slice(5, 10)}`;
-      }
+    } else if (kind === 'compare_typhoon' && state.typhoonCompareData) {
+      summary = `台风 ${state.typhoonCompareData.storm.name} 前/中/后对比 (${state.compareCellDeg}°)`;
+    } else if (kind === 'compare_areas') {
+      const nameA = state.lastAreaCompareSpec?.areaA.name || state.areaCompareData?.area_a.name || '区域 A';
+      const nameB = state.lastAreaCompareSpec?.areaB.name || state.areaCompareData?.area_b.name || '区域 B';
+      summary = `双区域对比：${nameA} vs ${nameB}`;
+    } else if (kind === 'compare_periods' && state.periodCompareData) {
+      summary = `双时段对比：${state.periodCompareData.period_a.time_window.start_time.slice(5, 10)} vs ${state.periodCompareData.period_b.time_window.start_time.slice(5, 10)}`;
     } else {
       summary = `区域分析 · ${state.aisWindowStart.slice(5, 16)}~${state.aisWindowEnd.slice(5, 16)}`;
     }
+
+    const buildSavedAreaSpec = (): SavedAnalysisSnapshot['compareAreas'] => {
+      if (state.lastAreaCompareSpec) {
+        return {
+          areaA: {
+            ...state.lastAreaCompareSpec.areaA,
+            ...(state.lastAreaCompareSpec.areaA.bbox
+              ? { bbox: [...state.lastAreaCompareSpec.areaA.bbox] as [number, number, number, number] }
+              : {}),
+            ...(state.lastAreaCompareSpec.areaA.polygon
+              ? { polygon: state.lastAreaCompareSpec.areaA.polygon.map((p) => [p[0], p[1]] as [number, number]) }
+              : {}),
+            ...(state.lastAreaCompareSpec.areaA.circle ? { circle: { ...state.lastAreaCompareSpec.areaA.circle } } : {}),
+          },
+          areaB: {
+            ...state.lastAreaCompareSpec.areaB,
+            ...(state.lastAreaCompareSpec.areaB.bbox
+              ? { bbox: [...state.lastAreaCompareSpec.areaB.bbox] as [number, number, number, number] }
+              : {}),
+            ...(state.lastAreaCompareSpec.areaB.polygon
+              ? { polygon: state.lastAreaCompareSpec.areaB.polygon.map((p) => [p[0], p[1]] as [number, number]) }
+              : {}),
+            ...(state.lastAreaCompareSpec.areaB.circle ? { circle: { ...state.lastAreaCompareSpec.areaB.circle } } : {}),
+          },
+          cellDeg: state.lastAreaCompareSpec.cellDeg,
+          dwellSpeedKn: state.lastAreaCompareSpec.dwellSpeedKn,
+          minDwellMinutes: state.lastAreaCompareSpec.minDwellMinutes,
+        };
+      }
+      if (state.areaCompareData) {
+        return {
+          areaA: {
+            name: state.areaCompareData.area_a.name,
+            bbox: [...state.areaCompareData.area_a.bbox] as [number, number, number, number],
+          },
+          areaB: {
+            name: state.areaCompareData.area_b.name,
+            bbox: [...state.areaCompareData.area_b.bbox] as [number, number, number, number],
+          },
+          cellDeg: state.compareCellDeg,
+          dwellSpeedKn: state.areaDwellSpeedKn,
+          minDwellMinutes: state.areaMinDwellMinutes,
+        };
+      }
+      return undefined;
+    };
+
+    const dataVersion = state.aisMeta
+      ? `${state.aisMeta.dataset}@${state.aisMeta.time_range?.min_time || ''}~${state.aisMeta.time_range?.max_time || ''}`
+      : undefined;
 
     const name = rawName.trim().slice(0, 36) || `${summary.slice(0, 26)}`;
     const snap: SavedAnalysisSnapshot = {
@@ -2434,6 +2660,7 @@ function createVtsStore() {
       gridMetric: state.spatialGridMetric,
       gridCellDeg: state.spatialGridCellDeg,
       gridScope: state.spatialGridScope,
+      ...(dataVersion ? { dataVersion } : {}),
       area: state.analysisRect
         ? {
             shape: state.analysisRect.shape,
@@ -2454,12 +2681,33 @@ function createVtsStore() {
             },
           }
         : {}),
+      ...(kind === 'compare_areas'
+        ? (() => {
+            const ca = buildSavedAreaSpec();
+            return ca ? { compareAreas: ca } : {};
+          })()
+        : {}),
       ...(kind === 'compare_typhoon' && state.typhoonCompareData
         ? {
             compareTyphoon: {
               stormSid: state.typhoonCompareData.storm.sid,
               stormName: state.typhoonCompareData.storm.name,
-              stageHours: state.typhoonCompareData.stages?.during.duration_hours || 48,
+              stageHours: state.typhoonCompareData.stages?.before.duration_hours || 48,
+              impactMode: state.typhoonCompareData.impact_detection?.mode || 'r34',
+              ...(state.typhoonCompareData.impact_detection?.impact_radius_nm != null
+                ? { impactRadiusNm: state.typhoonCompareData.impact_detection.impact_radius_nm }
+                : {}),
+              bufferHours: state.typhoonCompareData.impact_detection?.buffer_hours ?? 0,
+              ...(state.typhoonCompareData.impact_detection?.mode === 'custom' && state.typhoonCompareData.stages
+                ? {
+                    beforeStart: state.typhoonCompareData.stages.before.time_window.start_time,
+                    beforeEnd: state.typhoonCompareData.stages.before.time_window.end_time,
+                    duringStart: state.typhoonCompareData.stages.during.time_window.start_time,
+                    duringEnd: state.typhoonCompareData.stages.during.time_window.end_time,
+                    afterStart: state.typhoonCompareData.stages.after.time_window.start_time,
+                    afterEnd: state.typhoonCompareData.stages.after.time_window.end_time,
+                  }
+                : {}),
               metric: state.typhoonCompareData.metric || state.compareMetric,
               cellDeg: state.typhoonCompareData.cell_deg || state.compareCellDeg,
             },
@@ -2500,6 +2748,11 @@ function createVtsStore() {
       spatialGridMetric: snap.gridMetric,
       spatialGridCellDeg: snap.gridCellDeg,
       spatialGridScope: snap.gridScope,
+      deltaLayerVisible: false,
+      periodCompareData: null,
+      areaCompareData: null,
+      typhoonCompareData: null,
+      compareError: '',
       ...(restoredRect ? { flyTo: nextFly({ bounds: restoredRect.bbox }) } : {}),
       toast: `已还原分析方案「${snap.name}」，正在重新计算…`,
     });
@@ -2522,11 +2775,37 @@ function createVtsStore() {
         metric: snap.comparePeriods.metric,
         cellDeg: snap.comparePeriods.cellDeg,
       });
+    } else if (snap.kind === 'compare_areas') {
+      patch({ areaSubTab: 'compare', compareKind: 'areas' });
+      if (snap.compareAreas?.areaA && snap.compareAreas?.areaB) {
+        void runAreaCompare({
+          areaA: snap.compareAreas.areaA,
+          areaB: snap.compareAreas.areaB,
+          startTime: snap.windowStart || null,
+          endTime: snap.windowEnd || null,
+          cellDeg: snap.compareAreas.cellDeg,
+          dwellSpeedKn: snap.compareAreas.dwellSpeedKn,
+          minDwellMinutes: snap.compareAreas.minDwellMinutes,
+          gapMinutes: snap.gapMinutes || 30,
+        });
+      } else {
+        const msg = '该旧版双区域存档缺少区域 A/B 几何参数，请重新选择区域 A 与区域 B 后再次对比并保存';
+        patch({ compareError: msg, toast: msg });
+      }
     } else if (snap.kind === 'compare_typhoon' && snap.compareTyphoon) {
       patch({ areaSubTab: 'compare', compareKind: 'typhoon' });
       void runTyphoonCompare({
         storm: snap.compareTyphoon.stormSid,
-        stageHours: Math.round(snap.compareTyphoon.stageHours),
+        stageHours: Math.max(12, Math.min(168, Math.round(snap.compareTyphoon.stageHours))),
+        impactMode: snap.compareTyphoon.impactMode || 'r34',
+        impactRadiusNm: snap.compareTyphoon.impactRadiusNm,
+        bufferHours: snap.compareTyphoon.bufferHours ?? 0,
+        beforeStart: snap.compareTyphoon.beforeStart,
+        beforeEnd: snap.compareTyphoon.beforeEnd,
+        duringStart: snap.compareTyphoon.duringStart,
+        duringEnd: snap.compareTyphoon.duringEnd,
+        afterStart: snap.compareTyphoon.afterStart,
+        afterEnd: snap.compareTyphoon.afterEnd,
         useCurrentArea: Boolean(restoredRect),
         metric: snap.compareTyphoon.metric,
         cellDeg: snap.compareTyphoon.cellDeg,
@@ -3192,20 +3471,24 @@ function createVtsStore() {
       const margin = parseFiniteNumber(ownShip.safetyMarginM, 0.8);
       const serializedZones = serializeNoGoZones(state.noGoZones);
 
-      const res = await api<RouteCandidatesResponse>('/api/chart/route/candidates', {
-        start_lat: ownShip.position[0],
-        start_lon: ownShip.position[1],
-        goal_lat: ownShip.destination[0],
-        goal_lon: ownShip.destination[1],
-        own_ship_name: ownShip.name,
-        draft_m: draft,
-        tide_m: tide,
-        safety_margin_m: margin,
-        max_speed_kn: speed,
-        min_dcpa_nm: 0.4,
-        dynamic_targets: state.targetShips,
-        no_go_zones: serializedZones,
-      });
+      const res = await api<RouteCandidatesResponse>(
+        '/api/chart/route/candidates',
+        {
+          start_lat: ownShip.position[0],
+          start_lon: ownShip.position[1],
+          goal_lat: ownShip.destination[0],
+          goal_lon: ownShip.destination[1],
+          own_ship_name: ownShip.name,
+          draft_m: draft,
+          tide_m: tide,
+          safety_margin_m: margin,
+          max_speed_kn: speed,
+          min_dcpa_nm: 0.4,
+          dynamic_targets: state.targetShips,
+          no_go_zones: serializedZones,
+        },
+        { timeoutMs: 45000 },
+      );
       if (!res.ok || !res.candidates?.length) {
         patch({
           planError: res.error || '当前约束下未找到可行航线，请调整本船位置、吃水/潮高或禁航区边界',
@@ -3647,15 +3930,19 @@ function createVtsStore() {
     const reqSig = compareContextSignature(mmsis, reqStorm, reqStart, reqEnd, reqGap);
     patch({ vesselCompareLoading: true, vesselCompareError: '' });
     try {
-      const res = await api<VesselCompareResponse>('/api/vts/weather/vessels-compare', {
-        mmsis,
-        start_time: reqStart || null,
-        end_time: reqEnd || null,
-        storm: reqStorm,
-        gap_minutes: reqGap,
-        wind_threshold_kt: 34.0,
-        swh_threshold_m: 4.0,
-      });
+      const res = await api<VesselCompareResponse>(
+        '/api/vts/weather/vessels-compare',
+        {
+          mmsis,
+          start_time: reqStart || null,
+          end_time: reqEnd || null,
+          storm: reqStorm,
+          gap_minutes: reqGap,
+          wind_threshold_kt: 34.0,
+          swh_threshold_m: 4.0,
+        },
+        { timeoutMs: 45000 },
+      );
       // 校验上下文签名：若期间用户切换了台风、时间窗或断线阈值，直接丢弃旧响应
       const curStorm = state.typhoonVisible && state.selectedTyphoon ? state.selectedTyphoon.sid : null;
       const curSig = compareContextSignature(mmsis, curStorm, state.aisWindowStart || '', state.aisWindowEnd || '', state.aisGapMinutes);
@@ -4211,6 +4498,7 @@ function createVtsStore() {
     fetchAreaTrend,
     setAreaTrendBucket,
     fetchAreaFlowDwell,
+    exportAreaFlowDwell,
     generateAreaReport,
     closeAreaReportModal,
     setCompareKind,

@@ -209,10 +209,13 @@ export interface AreaFlowDwellResponse {
   area_nm2: number;
   time_window: { start_time: string; end_time: string };
   gap_minutes: number;
+  scope?: 'all' | 'dwelling';
   flow_summary: AreaFlowSummary;
   dwell_summary: AreaDwellSummary;
   methodology: string;
   total_vessels: number;
+  all_vessels_count?: number;
+  dwelling_vessels_count?: number;
   page: number;
   page_size: number;
   total_pages: number;
@@ -305,13 +308,29 @@ export interface CorridorShiftInfo {
 }
 
 export interface SpatialKpiDeltas {
-  vessels_delta: number;
+  vessels_delta: number | null;
   vessels_pct: number | null;
-  activity_hours_delta: number;
+  activity_hours_delta: number | null;
   activity_hours_pct: number | null;
-  distance_nm_delta: number;
+  distance_nm_delta: number | null;
   distance_nm_pct: number | null;
   mean_speed_delta: number | null;
+}
+
+export interface SpatialRateComparison {
+  activity_hours_per_hour_a: number | null;
+  activity_hours_per_hour_b: number | null;
+  activity_hours_rate_pct: number | null;
+  distance_nm_per_hour_a: number | null;
+  distance_nm_per_hour_b: number | null;
+  distance_nm_rate_pct: number | null;
+}
+
+export interface SavedAreaGeometrySpec {
+  name: string;
+  bbox?: [number, number, number, number];
+  polygon?: [number, number][];
+  circle?: { lat: number; lon: number; radius_nm: number };
 }
 
 export interface SpatialStageTotals {
@@ -327,6 +346,14 @@ export interface SpatialStageTotals {
 export interface PeriodCompareResponse {
   timezone: string;
   mode: 'dual_period';
+  comparable?: boolean;
+  incomparable_reason?: string | null;
+  effective_hours_a?: number;
+  effective_hours_b?: number;
+  duration_truncated?: boolean;
+  vessels_comparable?: boolean;
+  comparability_note?: string | null;
+  rate_comparison?: SpatialRateComparison;
   shape: 'rectangle' | 'circle' | 'polygon';
   bbox: [number, number, number, number];
   cell_deg: number;
@@ -335,6 +362,8 @@ export interface PeriodCompareResponse {
   period_a: {
     label: string;
     coverage_status: string;
+    requested_hours?: number;
+    effective_hours?: number;
     time_window: { start_time: string; end_time: string };
     totals: SpatialStageTotals;
     ship_type_counts: Record<string, number>;
@@ -342,6 +371,8 @@ export interface PeriodCompareResponse {
   period_b: {
     label: string;
     coverage_status: string;
+    requested_hours?: number;
+    effective_hours?: number;
     time_window: { start_time: string; end_time: string };
     totals: SpatialStageTotals;
     ship_type_counts: Record<string, number>;
@@ -369,40 +400,69 @@ export interface AreaCompareSide {
   ship_type_counts: Record<string, number>;
   flow_summary: AreaFlowSummary;
   dwell_summary: AreaDwellSummary;
-  vessels_per_100nm2: number;
-  hours_per_100nm2: number;
+  vessels_per_100nm2: number | null;
+  hours_per_100nm2: number | null;
 }
 
 export interface AreaCompareResponse {
   timezone: string;
   mode: 'dual_area';
+  comparable?: boolean;
+  incomparable_reason?: string | null;
   time_window: { start_time: string; end_time: string };
   gap_minutes: number;
   area_a: AreaCompareSide;
   area_b: AreaCompareSide;
   deltas: {
-    vessels_delta: number;
+    vessels_delta: number | null;
     vessels_pct: number | null;
-    activity_hours_delta: number;
+    activity_hours_delta: number | null;
     activity_hours_pct: number | null;
-    distance_nm_delta: number;
+    distance_nm_delta: number | null;
     distance_nm_pct: number | null;
-    vessels_per_100nm2_delta: number;
-    dwell_hours_delta: number;
-    transits_delta: number;
+    vessels_per_100nm2_delta: number | null;
+    dwell_hours_delta: number | null;
+    transits_delta: number | null;
   };
 }
 
 export interface TyphoonStageCard {
   label: string;
   duration_hours: number;
+  effective_hours?: number;
   coverage_status: string;
   time_window: { start_time: string; end_time: string };
   totals: SpatialStageTotals;
   ship_type_counts: Record<string, number>;
 }
 
+export type TyphoonImpactMode = 'r34' | 'radius' | 'custom';
+
+export interface TyphoonImpactDetection {
+  mode: TyphoonImpactMode;
+  matched: boolean;
+  criterion_label: string;
+  impact_radius_nm?: number | null;
+  buffer_hours: number;
+  hit_points: number;
+  closest_dist_nm?: number | null;
+  closest_time_utc?: string | null;
+  peak_wind_in_impact_kt?: number | null;
+  used_fallback_r34: boolean;
+  impact_start_utc: string;
+  impact_end_utc: string;
+}
+
 export interface TyphoonStageDiff {
+  comparable?: boolean;
+  incomparable_reason?: string | null;
+  effective_hours_a?: number;
+  effective_hours_b?: number;
+  duration_truncated?: boolean;
+  delta_normalized_by_duration?: boolean;
+  vessels_comparable?: boolean;
+  comparability_note?: string | null;
+  rate_comparison?: SpatialRateComparison;
   metric: SpatialGridMetric;
   kpi_deltas: SpatialKpiDeltas;
   delta_stats: {
@@ -427,6 +487,7 @@ export interface TyphoonCompareResponse {
   cell_deg?: number;
   gap_minutes?: number;
   metric?: SpatialGridMetric;
+  impact_detection?: TyphoonImpactDetection | null;
   notes?: string[];
   stages: {
     before: TyphoonStageCard;
@@ -473,9 +534,26 @@ export interface SavedAnalysisSnapshot {
     stormSid: string;
     stormName: string;
     stageHours: number;
+    impactMode?: TyphoonImpactMode;
+    impactRadiusNm?: number;
+    bufferHours?: number;
+    beforeStart?: string;
+    beforeEnd?: string;
+    duringStart?: string;
+    duringEnd?: string;
+    afterStart?: string;
+    afterEnd?: string;
     metric: SpatialGridMetric;
     cellDeg: number;
   };
+  compareAreas?: {
+    areaA: SavedAreaGeometrySpec;
+    areaB: SavedAreaGeometrySpec;
+    cellDeg: number;
+    dwellSpeedKn: number;
+    minDwellMinutes: number;
+  };
+  dataVersion?: string;
 }
 
 export type Era5FieldMode = 'none' | 'wind' | 'wave' | 'swell';

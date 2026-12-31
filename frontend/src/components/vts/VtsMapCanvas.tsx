@@ -723,7 +723,7 @@ export default function VtsMapCanvas({ state, onChartMeta, onAskNow }: Props) {
           ? state.periodCompareData
           : null;
 
-    if (!state.deltaLayerVisible || !activeDiff || !activeDiff.delta_cells.length) {
+    if (!state.deltaLayerVisible || !activeDiff || activeDiff.comparable === false || !activeDiff.delta_cells.length) {
       deltaSrc.setData(emptyFC());
       shiftSrc.setData(emptyFC());
       return;

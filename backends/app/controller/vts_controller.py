@@ -7,7 +7,7 @@ import json
 from collections.abc import Callable
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Query, Request, Response
 from pydantic import BaseModel, Field
 
 from ..common.exceptions import AppError, ErrorCode
@@ -108,6 +108,9 @@ class CompareAreasRequest(SpatialCommonFilters):
 class CompareTyphoonRequest(SpatialRegionFilters):
     storm: str = Field(min_length=1)
     stage_hours: int = Field(default=48, ge=12, le=168)
+    impact_mode: str = Field(default="r34", pattern="^(r34|radius|custom)$")
+    impact_radius_nm: float = Field(default=200.0, ge=50.0, le=500.0)
+    buffer_hours: int = Field(default=0, ge=0, le=72)
     before_start: str | None = None
     before_end: str | None = None
     during_start: str | None = None
@@ -750,18 +753,49 @@ async def get_spatial_area_flow_dwell(
     dwell_speed_kn: Annotated[float, Query(ge=0.0, le=10.0)] = 1.0,
     min_dwell_minutes: Annotated[int, Query(ge=5, le=1440)] = 30,
     sort_by: Annotated[str, Query(pattern="^(dwell_desc|inside_desc|entries_desc)$")] = "dwell_desc",
+    scope: Annotated[str, Query(pattern="^(all|dwelling)$")] = "all",
     page: Annotated[int, Query(ge=1, le=5000)] = 1,
     page_size: Annotated[int, Query(ge=1, le=200)] = 20,
 ) -> dict[str, Any]:
-    """C10-C11: 自定义研究海域进入/离开/通过统计与停留时长/停留船舶分析。"""
+    """C10-C11: 自定义研究海域进入/离开/通过统计与停留时长/停留船舶分析（支持 scope=all|dwelling 分页）。"""
     return await _run_validated(
         spatial.query_area_flow_dwell,
         dwell_speed_kn=dwell_speed_kn,
         min_dwell_minutes=min_dwell_minutes,
         sort_by=sort_by,
+        scope=scope,
         page=page,
         page_size=page_size,
         **filters,
+    )
+
+
+@router.get("/spatial/area/flow-dwell/export")
+async def export_spatial_area_flow_dwell_csv(
+    spatial: SpatialDep,
+    filters: SpatialFiltersDep,
+    scope: Annotated[str, Query(pattern="^(all|dwelling)$")] = "all",
+    dwell_speed_kn: Annotated[float, Query(ge=0.0, le=10.0)] = 1.0,
+    min_dwell_minutes: Annotated[int, Query(ge=5, le=1440)] = 30,
+    sort_by: Annotated[str, Query(pattern="^(dwell_desc|inside_desc|entries_desc)$")] = "dwell_desc",
+) -> Response:
+    """C20: 全量无截断导出自定义研究海域全部进出船舶（scope=all）或全部停留船舶（scope=dwelling）CSV。"""
+    csv_text, count, filename = await _run_validated(
+        spatial.export_area_flow_dwell_csv,
+        scope=scope,
+        dwell_speed_kn=dwell_speed_kn,
+        min_dwell_minutes=min_dwell_minutes,
+        sort_by=sort_by,
+        **filters,
+    )
+    return Response(
+        content=csv_text.encode("utf-8"),
+        media_type="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "X-Total-Exported": str(count),
+            "X-Export-Scope": scope,
+        },
     )
 
 
@@ -844,6 +878,9 @@ async def compare_spatial_typhoon_stages(
         storm=payload.storm.strip(),
         weather_repo=weather,
         stage_hours=payload.stage_hours,
+        impact_mode=payload.impact_mode,
+        impact_radius_nm=payload.impact_radius_nm,
+        buffer_hours=payload.buffer_hours,
         before_window=bw,
         during_window=dw,
         after_window=aw,

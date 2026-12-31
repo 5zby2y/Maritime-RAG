@@ -168,6 +168,8 @@ export default function VtsBottomTray({ state }: Props) {
     pt: VesselExposurePoint;
     x: number;
   } | null>(null);
+  const trayRef = useRef<HTMLElement>(null);
+  const [chartWidth, setChartWidth] = useState(960);
   const svgRef = useRef<SVGSVGElement>(null);
   const speedSvgRef = useRef<SVGSVGElement>(null);
   const tySvgRef = useRef<SVGSVGElement>(null);
@@ -409,6 +411,23 @@ export default function VtsBottomTray({ state }: Props) {
     };
   }, [state.vesselExposure]);
 
+  const drawerOpen = state.activePanel !== null;
+
+  // 同步测量底部托盘真实像素宽度，确保所有 SVG 图表与坐标轴文字严格按 1:1 比例渲染，杜绝横拉变形
+  useEffect(() => {
+    const el = trayRef.current;
+    if (!el || !canShow) return;
+    const measure = () => {
+      const next = Math.max(420, Math.round(el.clientWidth - 24));
+      setChartWidth((prev) => (Math.abs(prev - next) >= 2 ? next : prev));
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [canShow, drawerOpen, state.bottomTrayTab]);
+
   if (!canShow) return null;
 
   const activeTab =
@@ -424,12 +443,11 @@ export default function VtsBottomTray({ state }: Props) {
               ? 'speed'
               : 'timeline';
 
-  const drawerOpen = state.activePanel !== null;
   const profile = state.routeProfile;
 
   // ----- S-100 水深剖面 SVG 几何 -----
-  const svgW = 680;
-  const svgH = 114;
+  const svgW = chartWidth;
+  const svgH = 116;
   const padL = 36;
   const padR = 12;
   const padT = 10;
@@ -796,6 +814,7 @@ export default function VtsBottomTray({ state }: Props) {
 
   return (
     <section
+      ref={trayRef}
       className={drawerOpen ? 'vts-bottom-tray shifted' : 'vts-bottom-tray'}
       aria-label="全局 UTC 时间轴、航行曲线、台风强度与水深剖面"
     >
@@ -1074,12 +1093,11 @@ export default function VtsBottomTray({ state }: Props) {
             <span className="vts-muted-line">悬停定位海图 · 点击跳转时刻</span>
           </div>
 
-          <div className={navCurveMode === 'both' ? 'vts-profile-chart-area tall' : 'vts-profile-chart-area'}>
+          <div className="vts-profile-chart-area" style={{ height: `${navSvgH}px` }}>
             <svg
               ref={speedSvgRef}
               className="vts-profile-svg"
               viewBox={`0 0 ${svgW} ${navSvgH}`}
-              preserveAspectRatio="none"
               onMouseMove={handleSpeedMove}
               onMouseLeave={handleSpeedLeave}
               onClick={handleSpeedClick}
@@ -1341,12 +1359,11 @@ export default function VtsBottomTray({ state }: Props) {
                 </span>
               </div>
 
-              <div className={exposureGeom.hasTyBand ? 'vts-profile-chart-area xtall' : 'vts-profile-chart-area tall'}>
+              <div className="vts-profile-chart-area" style={{ height: `${expSvgH}px` }}>
                 <svg
                   ref={expSvgRef}
                   className="vts-profile-svg"
                   viewBox={`0 0 ${svgW} ${expSvgH}`}
-                  preserveAspectRatio="none"
                   onMouseMove={handleExpMove}
                   onMouseLeave={handleExpLeave}
                   onClick={handleExpClick}
@@ -1555,12 +1572,11 @@ export default function VtsBottomTray({ state }: Props) {
             <span className="vts-muted-line">悬停高亮台风中心 · 点击跳转 UTC 时刻</span>
           </div>
 
-          <div className="vts-profile-chart-area">
+          <div className="vts-profile-chart-area" style={{ height: `${tySvgH}px` }}>
             <svg
               ref={tySvgRef}
               className="vts-profile-svg"
               viewBox={`0 0 ${svgW} ${tySvgH}`}
-              preserveAspectRatio="none"
               onMouseMove={handleTyMove}
               onMouseLeave={handleTyLeave}
               onClick={handleTyClick}
@@ -1714,10 +1730,10 @@ export default function VtsBottomTray({ state }: Props) {
             (() => {
               const td = state.areaTrendData;
               const buckets = td.buckets;
-              const tSvgH = 122;
-              const tPadL = 40;
-              const tPadR = 14;
-              const tPadT = 10;
+              const tSvgH = 114;
+              const tPadL = 42;
+              const tPadR = 16;
+              const tPadT = 8;
               const tPadB = 22;
               const tPlotW = svgW - tPadL - tPadR;
               const tPlotH = tSvgH - tPadT - tPadB;
@@ -1738,20 +1754,28 @@ export default function VtsBottomTray({ state }: Props) {
               const unit = trendMetric === 'vessels' ? '艘' : trendMetric === 'hours' ? 'h' : 'kn';
               const barColor = trendMetric === 'vessels' ? '#0284c7' : trendMetric === 'hours' ? '#0f766e' : '#d97706';
               const colW = tPlotW / Math.max(1, buckets.length);
-              const barW = Math.max(1.8, Math.min(28, colW * 0.76));
+              const barW = Math.max(2, Math.min(36, colW * 0.72));
               const hovBucket =
                 trendHoverIdx != null && trendHoverIdx >= 0 && trendHoverIdx < buckets.length
                   ? buckets[trendHoverIdx]
                   : null;
 
               return (
-                <div className="vts-profile-chart-area">
-                  <svg
-                    className="vts-profile-svg"
-                    viewBox={`0 0 ${svgW} ${tSvgH}`}
-                    preserveAspectRatio="none"
-                    onMouseLeave={() => setTrendHoverIdx(null)}
-                  >
+                <>
+                  <div className="vts-speed-legend-bar">
+                    <div className="vts-speed-legend vts-mono">
+                      <span>单位：{unit}</span>
+                      <span>斜纹灰区 = 无数据 (no_data)</span>
+                      <span>底线灰柱 = 真实零值 (0)</span>
+                    </div>
+                    <span className="vts-muted-line">点击柱体跳转该时刻</span>
+                  </div>
+                  <div className="vts-profile-chart-area" style={{ height: `${tSvgH}px` }}>
+                    <svg
+                      className="vts-profile-svg"
+                      viewBox={`0 0 ${svgW} ${tSvgH}`}
+                      onMouseLeave={() => setTrendHoverIdx(null)}
+                    >
                     <defs>
                       <pattern
                         id="vtsNoDataHatch"
@@ -1846,7 +1870,7 @@ export default function VtsBottomTray({ state }: Props) {
                     </text>
                   </svg>
 
-                  {hovBucket ? (
+                  {hovBucket && (
                     <div className="vts-profile-hover-readout vts-mono">
                       <span>{hovBucket.bucket_time.slice(0, td.bucket === 'day' ? 10 : 16)} UTC</span>
                       {hovBucket.data_status === 'no_data' ? (
@@ -1862,15 +1886,9 @@ export default function VtsBottomTray({ state }: Props) {
                         </>
                       )}
                     </div>
-                  ) : (
-                    <div className="vts-profile-hover-readout vts-mono">
-                      <span>单位：{unit}</span>
-                      <span>斜纹灰区 = 无数据 (no_data)</span>
-                      <span>底线灰柱 = 真实零值 (0)</span>
-                      <span>点击柱体跳转该时刻</span>
-                    </div>
                   )}
                 </div>
+                </>
               );
             })()
           )}
@@ -1892,12 +1910,11 @@ export default function VtsBottomTray({ state }: Props) {
           ) : !profile || !linePath ? (
             <div className="vts-tray-loading">暂无沿程水深剖面数据</div>
           ) : (
-            <div className="vts-profile-chart-area">
+            <div className="vts-profile-chart-area" style={{ height: `${svgH}px` }}>
               <svg
                 ref={svgRef}
                 className="vts-profile-svg"
                 viewBox={`0 0 ${svgW} ${svgH}`}
-                preserveAspectRatio="none"
                 onMouseMove={handleProfileMove}
                 onMouseLeave={handleProfileLeave}
               >

@@ -16,7 +16,6 @@ import {
   SPEED_COLOR_BANDS,
 } from '../../lib/mapLayers';
 import {
-  exportFlowDwellCsv,
   exportSpatialGridCsv,
   exportSpatialGridGeoJson,
 } from '../../lib/spatialExport';
@@ -1412,10 +1411,18 @@ export function AreaAnalysisPanel({ state, onAskNow }: PanelProps) {
                       <button
                         type="button"
                         className="vts-chip-btn"
-                        onClick={() => exportFlowDwellCsv(state.areaFlowDwell!)}
+                        onClick={() => void vtsStore.exportAreaFlowDwell('all')}
                       >
                         <Icon name="download" />
-                        <span>导出进出停留 CSV</span>
+                        <span>导出全部进出 ({state.areaFlowDwell.flow_summary.total_vessels})</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="vts-chip-btn"
+                        onClick={() => void vtsStore.exportAreaFlowDwell('dwelling')}
+                      >
+                        <Icon name="download" />
+                        <span>仅导出停留 ({state.areaFlowDwell.dwell_summary.dwelling_vessel_count})</span>
                       </button>
                       <select
                         className="vts-compact-select"

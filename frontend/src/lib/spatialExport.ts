@@ -3,6 +3,7 @@
 import type {
   AreaCompareResponse,
   AreaFlowDwellResponse,
+  AreaFlowDwellVessel,
   AreaReportResponse,
   AreaTrendResponse,
   DeltaGridCell,
@@ -182,7 +183,13 @@ export function exportDeltaGridCsv(cells: DeltaGridCell[], filenameStem: string)
   downloadBlob(`${filenameStem}.csv`, buildCsv(headers, rows), 'text/csv;charset=utf-8');
 }
 
-export function exportFlowDwellCsv(data: AreaFlowDwellResponse) {
+export type FlowDwellExportScope = 'all' | 'dwelling';
+
+export function buildFlowDwellCsvContent(
+  data: AreaFlowDwellResponse,
+  scope: FlowDwellExportScope = 'all',
+  vesselsOverride?: AreaFlowDwellVessel[],
+): { csv: string; count: number; filename: string } {
   const headers = [
     'mmsi',
     'ship_class',
@@ -200,8 +207,26 @@ export function exportFlowDwellCsv(data: AreaFlowDwellResponse) {
     'first_inside_utc',
     'last_inside_utc',
   ];
-  const list = data.dwelling_vessels.length > 0 ? data.dwelling_vessels : data.vessels;
-  const rows = list.map((v) => [
+  const rawList: AreaFlowDwellVessel[] =
+    scope === 'dwelling'
+      ? (
+          vesselsOverride ??
+          (data.dwelling_vessels.length >= data.dwell_summary.dwelling_vessel_count
+            ? data.dwelling_vessels
+            : data.vessels)
+        ).filter((v) => v.is_dwelling)
+      : (vesselsOverride ?? data.vessels);
+
+  const seen = new Set<string>();
+  const deduped: AreaFlowDwellVessel[] = [];
+  for (const v of rawList) {
+    const key = String(v.mmsi);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    deduped.push(v);
+  }
+
+  const rows = deduped.map((v) => [
     v.mmsi,
     v.ship_class,
     v.latest_status,
@@ -218,11 +243,22 @@ export function exportFlowDwellCsv(data: AreaFlowDwellResponse) {
     v.first_inside ?? '',
     v.last_inside ?? '',
   ]);
-  downloadBlob(
-    `area_flow_dwell_${data.time_window.start_time.slice(0, 10)}.csv`,
-    buildCsv(headers, rows),
-    'text/csv;charset=utf-8',
-  );
+  const day = data.time_window.start_time.slice(0, 10);
+  return {
+    csv: buildCsv(headers, rows),
+    count: deduped.length,
+    filename: `area_flow_dwell_${scope}_${day}.csv`,
+  };
+}
+
+export function exportFlowDwellCsv(
+  data: AreaFlowDwellResponse,
+  scope: FlowDwellExportScope = 'all',
+  vesselsOverride?: AreaFlowDwellVessel[],
+): number {
+  const { csv, count, filename } = buildFlowDwellCsvContent(data, scope, vesselsOverride);
+  downloadBlob(filename, csv, 'text/csv;charset=utf-8');
+  return count;
 }
 
 export function exportTrendCsv(data: AreaTrendResponse) {

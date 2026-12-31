@@ -290,14 +290,6 @@ export default function VtsFloatingControls({ state, chartMeta, copilotBusy, onA
           <button
             type="button"
             className="vts-map-tool"
-            title={state.mode === 's100' ? '回到吴淞口 S-100 主控海图区' : '定位至全部历史 AIS 数据海域'}
-            onClick={() => (state.mode === 's100' ? vtsStore.flyToWusong() : vtsStore.flyToAisCoverage())}
-          >
-            <Icon name="crosshair" />
-          </button>
-          <button
-            type="button"
-            className="vts-map-tool"
             title="指北复位"
             onClick={() => vtsStore.sendMapCommand('reset_north')}
           >

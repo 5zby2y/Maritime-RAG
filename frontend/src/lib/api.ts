@@ -71,9 +71,23 @@ export async function apiGet<T>(
   }
 }
 
-export async function api<T>(path: string, data?: unknown): Promise<T> {
+export async function api<T>(
+  path: string,
+  data?: unknown,
+  opts?: { signal?: AbortSignal; timeoutMs?: number },
+): Promise<T> {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 15000);
+  const timeoutMs = opts?.timeoutMs ?? 20000;
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  const externalSignal = opts?.signal;
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      clearTimeout(timeout);
+      throw new DOMException('Request aborted', 'AbortError');
+    }
+    externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  }
   try {
     const response = await fetch(apiURL(path), {
       signal: controller.signal,
@@ -91,10 +105,17 @@ export async function api<T>(path: string, data?: unknown): Promise<T> {
     if (!response.ok) throw new ApiError(value?.error || '请求失败，请重试', response.status);
     return value as T;
   } catch (error) {
+    if (externalSignal?.aborted) {
+      throw new DOMException('Request aborted', 'AbortError');
+    }
     if (error instanceof ApiError) throw error;
-    throw new ApiError('无法连接聊天服务，请检查后端是否仍在运行', 0);
+    if (error instanceof DOMException && error.name === 'AbortError') {
+      throw new ApiError('请求计算超时，请缩小海域范围、缩短时段或稍后重试', 408);
+    }
+    throw new ApiError('无法连接后端服务，请检查后端是否仍在运行', 0);
   } finally {
     clearTimeout(timeout);
+    if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
   }
 }
 
