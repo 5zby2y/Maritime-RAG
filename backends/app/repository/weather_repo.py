@@ -1320,18 +1320,20 @@ class WeatherRepository:
         storm_frame = _match_typhoon_frame(track_pts, at_dt)
 
         empty_counts = {"inside_r64": 0, "inside_r50": 0, "inside_r34": 0, "within_radius": 0, "insufficient_radii": 0}
-        if storm_frame is None:
+
+        def _empty_moment(status: str, message: str, *, frame: dict[str, Any] | None, extra: dict[str, Any] | None = None) -> dict[str, Any]:
             return {
                 "timezone": "UTC",
                 "mode": "moment",
-                "status": "outside_lifecycle",
-                "message": f"当前时刻 {at_key} UTC 超出台风 {storm_meta['name']} 的生命周期（{storm_meta['start_time']} ~ {storm_meta['end_time']} UTC）",
+                "status": status,
+                "message": message,
+                **(extra or {}),
                 "storm": storm_meta,
                 "at_time": at_key,
-                "storm_frame": None,
+                "storm_frame": frame,
                 "filter_mode": mode_clean,
                 "max_distance_nm": max_distance_nm,
-                "ring_counts": empty_counts,
+                "ring_counts": dict(empty_counts),
                 "total_matched": 0,
                 "returned_count": 0,
                 "page": 1,
@@ -1340,6 +1342,13 @@ class WeatherRepository:
                 "vessels": [],
                 "map_vessels": [],
             }
+
+        if storm_frame is None:
+            return _empty_moment(
+                "outside_lifecycle",
+                f"当前时刻 {at_key} UTC 超出台风 {storm_meta['name']} 的生命周期（{storm_meta['start_time']} ~ {storm_meta['end_time']} UTC）",
+                frame=None,
+            )
 
         # 检查 AIS 真实数据存在性与时间覆盖
         from .ais_repo import AISRepository  # 避免模块顶层循环依赖
@@ -1347,51 +1356,19 @@ class WeatherRepository:
         repo_ais = ais_repo if ais_repo is not None else AISRepository(self._ais_data_dir)
         afiles = find_parquet_files(self._ais_data_dir)
         if not afiles and ais_repo is None:
-            return {
-                "timezone": "UTC",
-                "mode": "moment",
-                "status": "outside_coverage",
-                "message": "本地未配置 AIS 数据文件，无法执行台风当前帧选船",
-                "storm": storm_meta,
-                "at_time": at_key,
-                "storm_frame": storm_frame,
-                "filter_mode": mode_clean,
-                "max_distance_nm": max_distance_nm,
-                "ring_counts": empty_counts,
-                "total_matched": 0,
-                "returned_count": 0,
-                "page": 1,
-                "page_size": page_size,
-                "total_pages": 1,
-                "vessels": [],
-                "map_vessels": [],
-            }
+            return _empty_moment("outside_coverage", "本地未配置 AIS 数据文件，无法执行台风当前帧选船", frame=storm_frame)
 
         ais_meta = repo_ais.get_coverage_meta()
         tr = ais_meta.get("time_range") or {}
         a_min_dt = parse_utc_timestamp(tr.get("min_time"), "min_time") if tr.get("min_time") else None
         a_max_dt = parse_utc_timestamp(tr.get("max_time"), "max_time") if tr.get("max_time") else None
         if a_min_dt is None or a_max_dt is None or at_dt < a_min_dt or at_dt > a_max_dt:
-            return {
-                "timezone": "UTC",
-                "mode": "moment",
-                "status": "outside_coverage",
-                "message": f"当前时刻 {at_key} UTC 超出本地 AIS 覆盖时段（{tr.get('min_time')} ~ {tr.get('max_time')} UTC）",
-                "ais_time_range": tr,
-                "storm": storm_meta,
-                "at_time": at_key,
-                "storm_frame": storm_frame,
-                "filter_mode": mode_clean,
-                "max_distance_nm": max_distance_nm,
-                "ring_counts": empty_counts,
-                "total_matched": 0,
-                "returned_count": 0,
-                "page": 1,
-                "page_size": page_size,
-                "total_pages": 1,
-                "vessels": [],
-                "map_vessels": [],
-            }
+            return _empty_moment(
+                "outside_coverage",
+                f"当前时刻 {at_key} UTC 超出本地 AIS 覆盖时段（{tr.get('min_time')} ~ {tr.get('max_time')} UTC）",
+                frame=storm_frame,
+                extra={"ais_time_range": tr},
+            )
 
         rows = repo_ais.load_moment_vessels(at_dt, max_age_min=max_age_min)
         type_set = {t.strip().lower() for t in (ship_types or []) if t and t.strip()}
@@ -1560,18 +1537,19 @@ class WeatherRepository:
         win_end = min(s_t1, t_end) if t_end else s_t1
 
         empty_counts = {"inside_r64": 0, "inside_r50": 0, "inside_r34": 0, "within_radius": 0, "insufficient_radii": 0}
-        if win_start > win_end:
+
+        def _empty_period(status: str, message: str, tw: dict[str, str | None]) -> dict[str, Any]:
             return {
                 "timezone": "UTC",
                 "mode": "period",
-                "status": "outside_lifecycle",
-                "message": "所选时间窗与台风生命周期无交集",
+                "status": status,
+                "message": message,
                 "storm": storm_meta,
-                "time_window": {"start_time": start_time, "end_time": end_time},
+                "time_window": tw,
                 "filter_mode": mode_clean,
                 "max_distance_nm": max_distance_nm,
                 "gap_minutes": gap_minutes,
-                "ring_counts": empty_counts,
+                "ring_counts": dict(empty_counts),
                 "total_matched": 0,
                 "returned_count": 0,
                 "page": 1,
@@ -1581,52 +1559,20 @@ class WeatherRepository:
                 "map_vessels": [],
             }
 
+        if win_start > win_end:
+            return _empty_period("outside_lifecycle", "所选时间窗与台风生命周期无交集", {"start_time": start_time, "end_time": end_time})
+
+        win_tw: dict[str, str | None] = {"start_time": win_start.isoformat(sep=" "), "end_time": win_end.isoformat(sep=" ")}
         # 检查 AIS 真实数据存在性与时空覆盖交集
         ais_files = find_parquet_files(self._ais_data_dir)
         if not ais_files:
-            return {
-                "timezone": "UTC",
-                "mode": "period",
-                "status": "outside_coverage",
-                "message": "本地未配置 AIS 数据文件，无法执行台风期间筛查",
-                "storm": storm_meta,
-                "time_window": {"start_time": win_start.isoformat(sep=" "), "end_time": win_end.isoformat(sep=" ")},
-                "filter_mode": mode_clean,
-                "max_distance_nm": max_distance_nm,
-                "gap_minutes": gap_minutes,
-                "ring_counts": empty_counts,
-                "total_matched": 0,
-                "returned_count": 0,
-                "page": 1,
-                "page_size": page_size,
-                "total_pages": 1,
-                "vessels": [],
-                "map_vessels": [],
-            }
+            return _empty_period("outside_coverage", "本地未配置 AIS 数据文件，无法执行台风期间筛查", win_tw)
 
         if ais_repo is not None:
             ais_meta = ais_repo.get_coverage_meta()
             ov = self.check_storm_ais_overlap(storm_meta, ais_meta)
             if not ov["ais_linked"]:
-                return {
-                    "timezone": "UTC",
-                    "mode": "period",
-                    "status": "outside_coverage",
-                    "message": f"台风 {storm_meta['name']} 与本地 AIS 数据无时空覆盖交集",
-                    "storm": storm_meta,
-                    "time_window": {"start_time": win_start.isoformat(sep=" "), "end_time": win_end.isoformat(sep=" ")},
-                    "filter_mode": mode_clean,
-                    "max_distance_nm": max_distance_nm,
-                    "gap_minutes": gap_minutes,
-                    "ring_counts": empty_counts,
-                    "total_matched": 0,
-                    "returned_count": 0,
-                    "page": 1,
-                    "page_size": page_size,
-                    "total_pages": 1,
-                    "vessels": [],
-                    "map_vessels": [],
-                }
+                return _empty_period("outside_coverage", f"台风 {storm_meta['name']} 与本地 AIS 数据无时空覆盖交集", win_tw)
 
         norm_types = tuple(sorted({t.strip().lower() for t in (ship_types or []) if t and t.strip()}))
         norm_statuses = tuple(sorted({s.strip() for s in (statuses or []) if s and s.strip()}))
@@ -1649,6 +1595,10 @@ class WeatherRepository:
                 self._period_screen_cache.move_to_end(cache_key)
 
         if cached_pack is None:
+            def _meta_float(key: str, default: float) -> float:
+                val = storm_meta.get(key)
+                return float(val) if val is not None else default
+
             max_r34_track = max(
                 (
                     max(
@@ -1663,10 +1613,10 @@ class WeatherRepository:
             )
             env_nm = max(float(max_distance_nm), max_r34_track, 260.0)
             pad_deg = env_nm / 60.0 + 2.5
-            s_min_lat = float(storm_meta.get("min_lat") if storm_meta.get("min_lat") is not None else -90.0)
-            s_max_lat = float(storm_meta.get("max_lat") if storm_meta.get("max_lat") is not None else 90.0)
-            s_min_lon = float(storm_meta.get("min_lon") if storm_meta.get("min_lon") is not None else -180.0)
-            s_max_lon = float(storm_meta.get("max_lon") if storm_meta.get("max_lon") is not None else 180.0)
+            s_min_lat = _meta_float("min_lat", -90.0)
+            s_max_lat = _meta_float("max_lat", 90.0)
+            s_min_lon = _meta_float("min_lon", -180.0)
+            s_max_lon = _meta_float("max_lon", 180.0)
             min_lat = max(-90.0, s_min_lat - pad_deg)
             max_lat = min(90.0, s_max_lat + pad_deg)
             lon_pad = pad_deg / max(math.cos(math.radians(min(85.0, max(abs(min_lat), abs(max_lat))))), 0.15)

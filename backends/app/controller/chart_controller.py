@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+from collections.abc import Callable
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Query, Request
@@ -14,6 +15,13 @@ from ..repository.chart_repo import ChartRepository
 from ..service.routing_service import RoutingService
 
 router = APIRouter(prefix="/api/chart", tags=["Chart & VTS"])
+
+
+async def _run_validated[T](func: Callable[..., T], /, *args: Any, **kwargs: Any) -> T:
+    try:
+        return await asyncio.to_thread(func, *args, **kwargs)
+    except ValueError as exc:
+        raise AppError(ErrorCode.VALIDATION_FAILED, str(exc)) from None
 
 
 def get_chart_repo(request: Request) -> ChartRepository:
@@ -166,18 +174,15 @@ async def create_route_candidates(body: RouteCandidatesRequest, routing: Routing
 
 @router.post("/route/profile")
 async def get_route_profile(body: RouteProfileRequest, chart: ChartDep) -> dict[str, Any]:
-    try:
-        return await asyncio.to_thread(
-            chart.sample_route_profile,
-            body.waypoints,
-            draft_m=body.draft_m,
-            tide_m=body.tide_m,
-            squat_m=body.squat_m,
-            safety_margin_m=body.safety_margin_m,
-            num_samples=body.num_samples,
-        )
-    except ValueError as exc:
-        raise AppError(ErrorCode.VALIDATION_FAILED, str(exc)) from None
+    return await _run_validated(
+        chart.sample_route_profile,
+        body.waypoints,
+        draft_m=body.draft_m,
+        tide_m=body.tide_m,
+        squat_m=body.squat_m,
+        safety_margin_m=body.safety_margin_m,
+        num_samples=body.num_samples,
+    )
 
 
 @router.post("/route/select")
@@ -192,24 +197,21 @@ async def select_route_plan(body: SelectPlanRequest, routing: RoutingDep) -> dic
         if body.dynamic_targets is not None
         else None
     )
-    try:
-        return await asyncio.to_thread(
-            routing.select_and_validate_plan,
-            body.plan_id,
-            override_max_speed_kn=body.override_max_speed_kn,
-            min_dcpa_nm=body.min_dcpa_nm,
-            colregs_role=body.colregs_role,
-            legal_citations=body.legal_citations,
-            rationale=body.rationale,
-            draft_m=body.draft_m,
-            tide_m=body.tide_m,
-            safety_margin_m=body.safety_margin_m,
-            no_go_zones=zones,
-            dynamic_targets=targets,
-            session_id=body.session_id,
-        )
-    except ValueError as exc:
-        raise AppError(ErrorCode.VALIDATION_FAILED, str(exc)) from None
+    return await _run_validated(
+        routing.select_and_validate_plan,
+        body.plan_id,
+        override_max_speed_kn=body.override_max_speed_kn,
+        min_dcpa_nm=body.min_dcpa_nm,
+        colregs_role=body.colregs_role,
+        legal_citations=body.legal_citations,
+        rationale=body.rationale,
+        draft_m=body.draft_m,
+        tide_m=body.tide_m,
+        safety_margin_m=body.safety_margin_m,
+        no_go_zones=zones,
+        dynamic_targets=targets,
+        session_id=body.session_id,
+    )
 
 
 @router.get("/plans/recent")
@@ -277,16 +279,13 @@ async def review_decision_item(
     body: ReviewDecisionRequest,
     routing: RoutingDep,
 ) -> dict[str, Any]:
-    try:
-        updated = await asyncio.to_thread(
-            routing.review_decision,
-            decision_id,
-            action=body.action,
-            reviewer=body.reviewer,
-            comment=body.comment,
-        )
-    except ValueError as exc:
-        raise AppError(ErrorCode.VALIDATION_FAILED, str(exc)) from None
+    updated = await _run_validated(
+        routing.review_decision,
+        decision_id,
+        action=body.action,
+        reviewer=body.reviewer,
+        comment=body.comment,
+    )
     if updated is None:
         raise AppError(ErrorCode.NOT_FOUND, f"未找到决策单：{decision_id}")
     return updated

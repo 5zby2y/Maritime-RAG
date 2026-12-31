@@ -5,8 +5,8 @@ import {
   getWeatherLegendStops,
   parseUtcMs,
   RING_STATUS_META,
-  SHIP_CLASS_COLORS,
-  SHIP_CLASS_LABELS,
+  shipClassColor,
+  shipClassLabel,
   TYPHOON_INTENSITY_LEGEND,
   typhoonIntensityOf,
 } from '../../lib/mapLayers';
@@ -62,14 +62,6 @@ function formatQuad(ne?: number | null, se?: number | null, sw?: number | null, 
   if (!vals.some((v) => typeof v === 'number' && v > 0)) return null;
   const f = (v?: number | null) => (typeof v === 'number' && v > 0 ? `${Math.round(v)}` : '-');
   return `NE ${f(ne)} / SE ${f(se)} / SW ${f(sw)} / NW ${f(nw)} nm`;
-}
-
-function shipLabel(cls: string | null | undefined): string {
-  return cls ? SHIP_CLASS_LABELS[cls] || cls : '未知';
-}
-
-function shipColor(cls: string | null | undefined): string {
-  return cls ? SHIP_CLASS_COLORS[cls] || '#475569' : '#475569';
 }
 
 export default function VtsWeatherPanel({ state, onAskNow }: Props) {
@@ -582,9 +574,9 @@ export default function VtsWeatherPanel({ state, onAskNow }: Props) {
                                 <div key={v.mmsi} className="vts-screen-vessel-card">
                                   <div className="vts-vr-top">
                                     <span className="vts-vr-title">
-                                      <i className="vts-swatch-dot" style={{ background: shipColor(v.ship_class) }} />
+                                      <i className="vts-swatch-dot" style={{ background: shipClassColor(v.ship_class) }} />
                                       <strong className="vts-mono">{v.mmsi}</strong>
-                                      <small>{shipLabel(v.ship_class)}</small>
+                                      <small>{shipClassLabel(v.ship_class)}</small>
                                     </span>
                                     <span
                                       className="vts-pill"

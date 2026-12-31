@@ -83,6 +83,18 @@ import {
 const AIS_STORAGE_KEY = 'vts_ais_workspace_v1';
 const SAVED_AREAS_STORAGE_KEY = 'vts_saved_study_areas_v1';
 const SAVED_ANALYSES_STORAGE_KEY = 'vts_saved_analyses_v1';
+const AIS_LIST_PAGE_SIZE = 25;
+
+function errMsg(error: unknown, fallback: string): string {
+  return error instanceof Error ? error.message : fallback;
+}
+
+type RawTrackPayload = AisTrack & { summary?: AisTrack['summary'][] | AisTrack['summary'] };
+
+function normalizeTrackPayload(res: RawTrackPayload): AisTrack {
+  const summary = Array.isArray(res.summary) ? res.summary[0] || null : (res.summary ?? null);
+  return { ...res, mmsi: String(res.mmsi), summary, points: res.points || [] };
+}
 
 function loadSavedAnalyses(): SavedAnalysisSnapshot[] {
   try {
@@ -190,7 +202,6 @@ export interface VtsState {
   aisSnapshotLoading: boolean;
   aisSnapshotError: string;
   aisListPage: number;
-  aisListPageSize: number;
   aisPlaybackPlaying: boolean;
   aisPlaybackSpeed: number;
   currentViewport: SavedViewport | null;
@@ -229,7 +240,6 @@ export interface VtsState {
   gridCellDetail: SpatialGridCellDetailResponse | null;
   gridCellLoading: boolean;
   gridCellError: string;
-  gridCellPage: number;
   areaTrendBucket: 'hour' | 'day';
   areaTrendData: AreaTrendResponse | null;
   areaTrendLoading: boolean;
@@ -532,13 +542,28 @@ function cloneDefaultOwnShip(): OwnShipState {
   };
 }
 
-function buildFilterSearchParams(filters: AisFilters, qs: URLSearchParams) {
+function appendBasicAisFilters(filters: AisFilters, qs: URLSearchParams) {
   if (filters.shipTypes.length > 0) qs.set('ship_types', filters.shipTypes.join(','));
   if (filters.statuses.length > 0) qs.set('statuses', filters.statuses.join(','));
   const minSpd = filters.minSpeed.trim();
   const maxSpd = filters.maxSpeed.trim();
   if (minSpd && Number.isFinite(Number(minSpd))) qs.set('min_speed', minSpd);
   if (maxSpd && Number.isFinite(Number(maxSpd))) qs.set('max_speed', maxSpd);
+}
+
+function basicAisFilterBody(filters: AisFilters): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (filters.shipTypes.length > 0) out.ship_types = filters.shipTypes;
+  if (filters.statuses.length > 0) out.statuses = filters.statuses;
+  const minSpd = filters.minSpeed.trim();
+  const maxSpd = filters.maxSpeed.trim();
+  if (minSpd && Number.isFinite(Number(minSpd))) out.min_speed = Number(minSpd);
+  if (maxSpd && Number.isFinite(Number(maxSpd))) out.max_speed = Number(maxSpd);
+  return out;
+}
+
+function buildFilterSearchParams(filters: AisFilters, qs: URLSearchParams) {
+  appendBasicAisFilters(filters, qs);
   if (filters.includeMissingSpeed) qs.set('include_missing_speed', 'true');
   const minDr = filters.minDraught.trim();
   const maxDr = filters.maxDraught.trim();
@@ -627,7 +652,6 @@ function createVtsStore() {
     aisSnapshotLoading: false,
     aisSnapshotError: '',
     aisListPage: 1,
-    aisListPageSize: 25,
     aisPlaybackPlaying: false,
     aisPlaybackSpeed: 2,
     currentViewport: persisted.viewport || null,
@@ -665,7 +689,6 @@ function createVtsStore() {
     gridCellDetail: null,
     gridCellLoading: false,
     gridCellError: '',
-    gridCellPage: 1,
     areaTrendBucket: 'hour',
     areaTrendData: null,
     areaTrendLoading: false,
@@ -888,7 +911,7 @@ function createVtsStore() {
       aisInitStarted = false;
       patch({
         aisMetaLoading: false,
-        aisMetaError: error instanceof Error ? error.message : '加载 AIS 数据覆盖信息失败',
+        aisMetaError: errMsg(error, '加载 AIS 数据覆盖信息失败'),
       });
     }
   }
@@ -919,7 +942,7 @@ function createVtsStore() {
       max_age_min: String(state.aisMaxAgeMin),
       zoom: zoom.toFixed(2),
       page: String(page),
-      page_size: String(state.aisListPageSize),
+      page_size: String(AIS_LIST_PAGE_SIZE),
       min_lon: bbox[0].toFixed(5),
       min_lat: bbox[1].toFixed(5),
       max_lon: bbox[2].toFixed(5),
@@ -944,7 +967,7 @@ function createVtsStore() {
       patch({
         aisSnapshot: null,
         aisSnapshotLoading: false,
-        aisSnapshotError: error instanceof Error ? error.message : '查询当前视野船舶失败',
+        aisSnapshotError: errMsg(error, '查询当前视野船舶失败'),
       });
     }
   }
@@ -969,10 +992,7 @@ function createVtsStore() {
     }, 180);
   }
 
-  function setAisFilters(changes: Partial<AisFilters>) {
-    const nextFilters = { ...state.aisFilters, ...changes };
-    patch({ aisFilters: nextFilters, aisListPage: 1 });
-    schedulePersist();
+  function refreshFilterLinkedViews() {
     void fetchAisSnapshot({ page: 1 });
     if (state.analysisRect) {
       void fetchAnalysisRectMoment(1);
@@ -985,19 +1005,16 @@ function createVtsStore() {
     if (state.areaTrendData) void fetchAreaTrend({ openTray: false, silent: true });
   }
 
+  function setAisFilters(changes: Partial<AisFilters>) {
+    patch({ aisFilters: { ...state.aisFilters, ...changes }, aisListPage: 1 });
+    schedulePersist();
+    refreshFilterLinkedViews();
+  }
+
   function resetAisFilters() {
     patch({ aisFilters: { ...DEFAULT_AIS_FILTERS }, aisListPage: 1 });
     schedulePersist();
-    void fetchAisSnapshot({ page: 1 });
-    if (state.analysisRect) {
-      void fetchAnalysisRectMoment(1);
-      void fetchAnalysisRectPeriod(1);
-    }
-    if (state.typhoonVisible && state.selectedTyphoon && state.typhoonIncludeImpact) {
-      void fetchTyphoonScreening({ page: 1, silent: true });
-    }
-    if (state.spatialGridVisible) void fetchSpatialGrid({ silent: true });
-    if (state.areaTrendData) void fetchAreaTrend({ openTray: false, silent: true });
+    refreshFilterLinkedViews();
   }
 
   function setAisListPage(page: number) {
@@ -1129,7 +1146,7 @@ function createVtsStore() {
         selectedVesselDetail: null,
         selectedVesselTrack: null,
         selectedVesselLoading: false,
-        selectedVesselError: error instanceof Error ? error.message : '查询船舶详情失败',
+        selectedVesselError: errMsg(error, '查询船舶详情失败'),
       });
     }
   }
@@ -1160,13 +1177,12 @@ function createVtsStore() {
     if (endTime) qs.set('end_time', endTime);
 
     try {
-      const res = await apiGet<AisTrack & { summary?: AisTrack['summary'][] | AisTrack['summary'] }>(
+      const res = await apiGet<RawTrackPayload>(
         `/api/vts/ais/track/${encodeURIComponent(mmsi)}?${qs.toString()}`,
         { signal: controller.signal },
       );
       if (reqId !== trackReqSeq) return;
-      const summary = Array.isArray(res.summary) ? res.summary[0] || null : (res.summary ?? null);
-      const track: AisTrack = { ...res, mmsi: String(res.mmsi), summary, points: res.points || [] };
+      const track = normalizeTrackPayload(res);
       const bounds = track.points.length >= 2 ? boundsOfCoords(track.points.map((p) => [p.lon, p.lat])) : null;
       patch({
         selectedVesselTrack: track,
@@ -1182,7 +1198,7 @@ function createVtsStore() {
       patch({
         selectedVesselTrack: null,
         selectedVesselTrackLoading: false,
-        selectedVesselError: error instanceof Error ? error.message : '加载单船历史轨迹失败',
+        selectedVesselError: errMsg(error, '加载单船历史轨迹失败'),
       });
     }
   }
@@ -1241,12 +1257,9 @@ function createVtsStore() {
     try {
       const [detailRes, trackRes] = await Promise.all([
         apiGet<AisVesselDetail>(`/api/vts/ais/vessel/${encodeURIComponent(mmsi)}?${qsDetail.toString()}`),
-        apiGet<AisTrack & { summary?: AisTrack['summary'][] | AisTrack['summary'] }>(
-          `/api/vts/ais/track/${encodeURIComponent(mmsi)}?${qsTrack.toString()}`,
-        ),
+        apiGet<RawTrackPayload>(`/api/vts/ais/track/${encodeURIComponent(mmsi)}?${qsTrack.toString()}`),
       ]);
-      const summary = Array.isArray(trackRes.summary) ? trackRes.summary[0] || null : (trackRes.summary ?? null);
-      const track: AisTrack = { ...trackRes, mmsi: String(trackRes.mmsi), summary, points: trackRes.points || [] };
+      const track = normalizeTrackPayload(trackRes);
       patch({
         pinnedVessels: state.pinnedVessels.map((v) =>
           v.mmsi === mmsi
@@ -1264,9 +1277,7 @@ function createVtsStore() {
     } catch (error) {
       patch({
         pinnedVessels: state.pinnedVessels.map((v) =>
-          v.mmsi === mmsi
-            ? { ...v, loading: false, error: error instanceof Error ? error.message : '加载轨迹失败' }
-            : v,
+          v.mmsi === mmsi ? { ...v, loading: false, error: errMsg(error, '加载轨迹失败') } : v,
         ),
       });
     }
@@ -1542,6 +1553,13 @@ function createVtsStore() {
     };
   }
 
+  function refreshAreaSelectionViews() {
+    void fetchAnalysisRectMoment(1);
+    void fetchAnalysisRectPeriod(1);
+    if (state.spatialGridVisible && state.spatialGridScope === 'area') void fetchSpatialGrid({ silent: true });
+    if (state.areaTrendData) void fetchAreaTrend({ openTray: false, silent: true });
+  }
+
   function setAnalysisCircle(lat: number, lon: number, radiusOverrideNm?: number) {
     const radiusNm = Math.max(
       1,
@@ -1579,10 +1597,7 @@ function createVtsStore() {
       },
       toast: `已划定圆形选船海域（中心 ${circleObj.lat.toFixed(2)}°N, ${circleObj.lon.toFixed(2)}°E，半径 ${circleObj.radius_nm} nm）`,
     });
-    void fetchAnalysisRectMoment(1);
-    void fetchAnalysisRectPeriod(1);
-    if (state.spatialGridVisible && state.spatialGridScope === 'area') void fetchSpatialGrid({ silent: true });
-    if (state.areaTrendData) void fetchAreaTrend({ openTray: false, silent: true });
+    refreshAreaSelectionViews();
   }
 
   function finishAnalysisPolyDraw() {
@@ -1629,10 +1644,7 @@ function createVtsStore() {
       },
       toast: `已闭合多边形选船区域（${vertices.length} 个顶点，平移地图不改变选区）`,
     });
-    void fetchAnalysisRectMoment(1);
-    void fetchAnalysisRectPeriod(1);
-    if (state.spatialGridVisible && state.spatialGridScope === 'area') void fetchSpatialGrid({ silent: true });
-    if (state.areaTrendData) void fetchAreaTrend({ openTray: false, silent: true });
+    refreshAreaSelectionViews();
   }
 
   function setDraftRectCorner(corner: [number, number] | null) {
@@ -1694,7 +1706,7 @@ function createVtsStore() {
         analysisRect: {
           ...state.analysisRect,
           loading: false,
-          error: error instanceof Error ? error.message : '查询框选区域当前时刻船舶失败',
+          error: errMsg(error, '查询框选区域当前时刻船舶失败'),
         },
       });
     }
@@ -1744,7 +1756,7 @@ function createVtsStore() {
         analysisRect: {
           ...state.analysisRect,
           loading: false,
-          error: error instanceof Error ? error.message : '查询框选区域时段船舶失败',
+          error: errMsg(error, '查询框选区域时段船舶失败'),
         },
       });
     }
@@ -1785,10 +1797,7 @@ function createVtsStore() {
       },
       toast: '已固定海域分析矩形框（地图平移不会改变选区）',
     });
-    void fetchAnalysisRectMoment(1);
-    void fetchAnalysisRectPeriod(1);
-    if (state.spatialGridVisible && state.spatialGridScope === 'area') void fetchSpatialGrid({ silent: true });
-    if (state.areaTrendData) void fetchAreaTrend({ openTray: false, silent: true });
+    refreshAreaSelectionViews();
   }
 
   // ===== C08: 保存 / 复载 / 删除常用研究海域 =====
@@ -1828,10 +1837,7 @@ function createVtsStore() {
       flyTo: nextFly({ bounds: found.bbox }),
       toast: `已载入已保存研究海域「${found.name}」`,
     });
-    void fetchAnalysisRectMoment(1);
-    void fetchAnalysisRectPeriod(1);
-    if (state.spatialGridVisible && state.spatialGridScope === 'area') void fetchSpatialGrid({ silent: true });
-    if (state.areaTrendData) void fetchAreaTrend({ openTray: false, silent: true });
+    refreshAreaSelectionViews();
   }
 
   function deleteSavedStudyArea(id: string) {
@@ -1868,14 +1874,7 @@ function createVtsStore() {
       qs.set('max_lat', hiLat.toFixed(4));
     }
 
-    if (state.aisFilters.shipTypes.length > 0) qs.set('ship_types', state.aisFilters.shipTypes.join(','));
-    if (state.aisFilters.statuses.length > 0) qs.set('statuses', state.aisFilters.statuses.join(','));
-    if (state.aisFilters.minSpeed.trim() && Number.isFinite(Number(state.aisFilters.minSpeed))) {
-      qs.set('min_speed', state.aisFilters.minSpeed.trim());
-    }
-    if (state.aisFilters.maxSpeed.trim() && Number.isFinite(Number(state.aisFilters.maxSpeed))) {
-      qs.set('max_speed', state.aisFilters.maxSpeed.trim());
-    }
+    appendBasicAisFilters(state.aisFilters, qs);
     return qs;
   }
 
@@ -1931,7 +1930,7 @@ function createVtsStore() {
       if (isAbortError(error) || seq !== spatialGridSeq) return;
       patch({
         spatialGridLoading: false,
-        spatialGridError: error instanceof Error ? error.message : '计算空间密度网格失败',
+        spatialGridError: errMsg(error, '计算空间密度网格失败'),
       });
     }
   }
@@ -1983,7 +1982,6 @@ function createVtsStore() {
 
     patch({
       selectedGridCell: { gx, gy },
-      gridCellPage: page,
       gridCellLoading: !opts?.silent,
       gridCellError: '',
       ...(opts?.openPanel !== false ? { activePanel: 'area', areaSubTab: 'grid', mode: 'ais' } : {}),
@@ -2004,7 +2002,6 @@ function createVtsStore() {
       if (seq !== gridCellSeq) return;
       patch({
         gridCellDetail: res,
-        gridCellPage: res.page,
         gridCellLoading: false,
         gridCellError: '',
         ...(opts?.flyToCell && res.cell?.bbox ? { flyTo: nextFly({ bounds: res.cell.bbox }) } : {}),
@@ -2013,7 +2010,7 @@ function createVtsStore() {
       if (isAbortError(error) || seq !== gridCellSeq) return;
       patch({
         gridCellLoading: false,
-        gridCellError: error instanceof Error ? error.message : '加载网格船舶明细失败',
+        gridCellError: errMsg(error, '加载网格船舶明细失败'),
       });
     }
   }
@@ -2047,17 +2044,8 @@ function createVtsStore() {
     });
     if (state.aisWindowStart) qs.set('start_time', state.aisWindowStart);
     if (state.aisWindowEnd) qs.set('end_time', state.aisWindowEnd);
-    if (state.analysisRect) {
-      appendAreaGeometryParams(state.analysisRect, qs);
-    }
-    if (state.aisFilters.shipTypes.length > 0) qs.set('ship_types', state.aisFilters.shipTypes.join(','));
-    if (state.aisFilters.statuses.length > 0) qs.set('statuses', state.aisFilters.statuses.join(','));
-    if (state.aisFilters.minSpeed.trim() && Number.isFinite(Number(state.aisFilters.minSpeed))) {
-      qs.set('min_speed', state.aisFilters.minSpeed.trim());
-    }
-    if (state.aisFilters.maxSpeed.trim() && Number.isFinite(Number(state.aisFilters.maxSpeed))) {
-      qs.set('max_speed', state.aisFilters.maxSpeed.trim());
-    }
+    if (state.analysisRect) appendAreaGeometryParams(state.analysisRect, qs);
+    appendBasicAisFilters(state.aisFilters, qs);
 
     try {
       const res = await apiGet<AreaTrendResponse>(`/api/vts/spatial/area/trend?${qs.toString()}`, {
@@ -2075,7 +2063,7 @@ function createVtsStore() {
       if (isAbortError(error) || seq !== areaTrendSeq) return;
       patch({
         areaTrendLoading: false,
-        areaTrendError: error instanceof Error ? error.message : '加载区域时间趋势失败',
+        areaTrendError: errMsg(error, '加载区域时间趋势失败'),
       });
     }
   }
@@ -2126,14 +2114,7 @@ function createVtsStore() {
     appendAreaGeometryParams(rect, qs);
     if (state.aisWindowStart) qs.set('start_time', state.aisWindowStart);
     if (state.aisWindowEnd) qs.set('end_time', state.aisWindowEnd);
-    if (state.aisFilters.shipTypes.length > 0) qs.set('ship_types', state.aisFilters.shipTypes.join(','));
-    if (state.aisFilters.statuses.length > 0) qs.set('statuses', state.aisFilters.statuses.join(','));
-    if (state.aisFilters.minSpeed.trim() && Number.isFinite(Number(state.aisFilters.minSpeed))) {
-      qs.set('min_speed', state.aisFilters.minSpeed.trim());
-    }
-    if (state.aisFilters.maxSpeed.trim() && Number.isFinite(Number(state.aisFilters.maxSpeed))) {
-      qs.set('max_speed', state.aisFilters.maxSpeed.trim());
-    }
+    appendBasicAisFilters(state.aisFilters, qs);
 
     try {
       const res = await apiGet<AreaFlowDwellResponse>(`/api/vts/spatial/area/flow-dwell?${qs.toString()}`, {
@@ -2150,7 +2131,7 @@ function createVtsStore() {
       if (isAbortError(error) || seq !== flowDwellSeq) return;
       patch({
         areaFlowDwellLoading: false,
-        areaFlowDwellError: error instanceof Error ? error.message : '计算区域进出与停留分析失败',
+        areaFlowDwellError: errMsg(error, '计算区域进出与停留分析失败'),
       });
     }
   }
@@ -2185,14 +2166,7 @@ function createVtsStore() {
     if (rect) appendAreaGeometryParams(rect, qs);
     if (state.aisWindowStart) qs.set('start_time', state.aisWindowStart);
     if (state.aisWindowEnd) qs.set('end_time', state.aisWindowEnd);
-    if (state.aisFilters.shipTypes.length > 0) qs.set('ship_types', state.aisFilters.shipTypes.join(','));
-    if (state.aisFilters.statuses.length > 0) qs.set('statuses', state.aisFilters.statuses.join(','));
-    if (state.aisFilters.minSpeed.trim() && Number.isFinite(Number(state.aisFilters.minSpeed))) {
-      qs.set('min_speed', state.aisFilters.minSpeed.trim());
-    }
-    if (state.aisFilters.maxSpeed.trim() && Number.isFinite(Number(state.aisFilters.maxSpeed))) {
-      qs.set('max_speed', state.aisFilters.maxSpeed.trim());
-    }
+    appendBasicAisFilters(state.aisFilters, qs);
 
     try {
       const res = await apiGet<AreaReportResponse>(`/api/vts/spatial/area/report?${qs.toString()}`, {
@@ -2209,7 +2183,7 @@ function createVtsStore() {
       if (seq !== areaReportSeq) return;
       patch({
         areaReportLoading: false,
-        areaReportError: error instanceof Error ? error.message : '生成区域分析报告失败',
+        areaReportError: errMsg(error, '生成区域分析报告失败'),
       });
     }
   }
@@ -2222,6 +2196,7 @@ function createVtsStore() {
   function buildCompareGeoBody(useCurrentArea: boolean): Record<string, unknown> {
     const body: Record<string, unknown> = {
       gap_minutes: state.aisGapMinutes,
+      ...basicAisFilterBody(state.aisFilters),
     };
     if (useCurrentArea && state.analysisRect) {
       const r = state.analysisRect;
@@ -2231,14 +2206,6 @@ function createVtsStore() {
       } else if (r.shape === 'circle' && r.circle) {
         body.circle = [r.circle.lon, r.circle.lat, r.circle.radius_nm];
       }
-    }
-    if (state.aisFilters.shipTypes.length > 0) body.ship_types = state.aisFilters.shipTypes;
-    if (state.aisFilters.statuses.length > 0) body.statuses = state.aisFilters.statuses;
-    if (state.aisFilters.minSpeed.trim() && Number.isFinite(Number(state.aisFilters.minSpeed))) {
-      body.min_speed = Number(state.aisFilters.minSpeed);
-    }
-    if (state.aisFilters.maxSpeed.trim() && Number.isFinite(Number(state.aisFilters.maxSpeed))) {
-      body.max_speed = Number(state.aisFilters.maxSpeed);
     }
     return body;
   }
@@ -2315,7 +2282,7 @@ function createVtsStore() {
       if (seq !== compareSeq) return;
       patch({
         compareLoading: false,
-        compareError: error instanceof Error ? error.message : '双时段对比计算失败',
+        compareError: errMsg(error, '双时段对比计算失败'),
       });
     }
   }
@@ -2354,8 +2321,7 @@ function createVtsStore() {
         gap_minutes: state.aisGapMinutes,
         dwell_speed_kn: state.areaDwellSpeedKn,
         min_dwell_minutes: state.areaMinDwellMinutes,
-        ...(state.aisFilters.shipTypes.length > 0 ? { ship_types: state.aisFilters.shipTypes } : {}),
-        ...(state.aisFilters.statuses.length > 0 ? { statuses: state.aisFilters.statuses } : {}),
+        ...basicAisFilterBody(state.aisFilters),
       });
       if (seq !== compareSeq) return;
       patch({
@@ -2368,7 +2334,7 @@ function createVtsStore() {
       if (seq !== compareSeq) return;
       patch({
         compareLoading: false,
-        compareError: error instanceof Error ? error.message : '双区域对比计算失败',
+        compareError: errMsg(error, '双区域对比计算失败'),
       });
     }
   }
@@ -2414,7 +2380,7 @@ function createVtsStore() {
       if (seq !== compareSeq) return;
       patch({
         compareLoading: false,
-        compareError: error instanceof Error ? error.message : '台风前后交通对比失败',
+        compareError: errMsg(error, '台风前后交通对比失败'),
       });
     }
   }
@@ -2628,6 +2594,44 @@ function createVtsStore() {
   // 全局统一 UTC 时间轴控制（真实时间戳推进）
   // =========================================================================
 
+  function refreshPeriodLinkedViews(opts?: {
+    start?: string;
+    end?: string;
+    stormSid?: string;
+    includeAreaPeriod?: boolean;
+    includePeriodTyphoonScreen?: boolean;
+    includeSpatial?: boolean;
+  }) {
+    if (state.selectedVesselMmsi) {
+      void loadSelectedVesselTrack(state.selectedVesselMmsi, {
+        startTime: opts?.start,
+        endTime: opts?.end,
+        openTray: false,
+      });
+    }
+    if (state.pinnedVessels.length > 0) void refreshPinnedTracks();
+    if (opts?.includeAreaPeriod !== false && state.analysisRect) {
+      void fetchAnalysisRectPeriod(1);
+    }
+    if (opts?.includePeriodTyphoonScreen && state.typhoonVisible && state.selectedTyphoon && state.typhoonIncludeImpact) {
+      if (opts.stormSid || state.typhoonScreenMode === 'period') {
+        void fetchTyphoonScreening({ stormSid: opts.stormSid, page: 1, silent: true });
+      }
+    }
+    if (state.vesselExposure) {
+      void loadVesselExposure(state.vesselExposure.mmsi, {
+        openTray: false,
+        startTime: opts?.start,
+        endTime: opts?.end,
+        ...(opts?.stormSid ? { stormSid: opts.stormSid } : {}),
+      });
+    }
+    if (opts?.includeSpatial !== false) {
+      if (state.spatialGridVisible) void fetchSpatialGrid({ silent: true });
+      if (state.areaTrendData) void fetchAreaTrend({ openTray: false, silent: true });
+    }
+  }
+
   function setAisAtTime(
     utcStr: string,
     opts?: { refreshSnapshot?: boolean; refreshDetail?: boolean; keepWindow?: boolean; silent?: boolean; unclamped?: boolean },
@@ -2674,12 +2678,7 @@ function createVtsStore() {
     }
     if (windowShifted) {
       invalidateVesselCompare();
-      if (state.selectedVesselMmsi) void loadSelectedVesselTrack(state.selectedVesselMmsi, { openTray: false });
-      if (state.pinnedVessels.length > 0) void refreshPinnedTracks();
-      if (state.analysisRect) void fetchAnalysisRectPeriod(1);
-      if (state.vesselExposure) void loadVesselExposure(state.vesselExposure.mmsi, { openTray: false });
-      if (state.spatialGridVisible) void fetchSpatialGrid({ silent: true });
-      if (state.areaTrendData) void fetchAreaTrend({ openTray: false, silent: true });
+      refreshPeriodLinkedViews();
     }
   }
 
@@ -2698,17 +2697,7 @@ function createVtsStore() {
       aisWindowEnd: end,
       aisPlaybackPlaying: false,
     });
-    if (state.selectedVesselMmsi) {
-      void loadSelectedVesselTrack(state.selectedVesselMmsi, { startTime: start, endTime: end, openTray: false });
-    }
-    if (state.pinnedVessels.length > 0) void refreshPinnedTracks();
-    if (state.analysisRect) void fetchAnalysisRectPeriod(1);
-    if (state.vesselExposure) void loadVesselExposure(state.vesselExposure.mmsi, { openTray: false, startTime: start, endTime: end });
-    if (state.typhoonVisible && state.selectedTyphoon && state.typhoonIncludeImpact && state.typhoonScreenMode === 'period') {
-      void fetchTyphoonScreening({ page: 1, silent: true });
-    }
-    if (state.spatialGridVisible) void fetchSpatialGrid({ silent: true });
-    if (state.areaTrendData) void fetchAreaTrend({ openTray: false, silent: true });
+    refreshPeriodLinkedViews({ start, end, includePeriodTyphoonScreen: true });
   }
 
   function setAisCustomWindow(startUtc: string, endUtc: string) {
@@ -2739,21 +2728,12 @@ function createVtsStore() {
     }
     if (state.selectedVesselMmsi) {
       void selectVessel(state.selectedVesselMmsi, { keepReturnContext: true, openPanel: false });
-      void loadSelectedVesselTrack(state.selectedVesselMmsi, { startTime: start, endTime: end, openTray: false });
     }
-    if (state.pinnedVessels.length > 0) void refreshPinnedTracks();
-    if (state.analysisRect) {
-      void fetchAnalysisRectMoment(1);
-      void fetchAnalysisRectPeriod(1);
-    }
+    if (state.analysisRect) void fetchAnalysisRectMoment(1);
     if (state.typhoonVisible && state.selectedTyphoon && state.typhoonIncludeImpact) {
       void fetchTyphoonScreening({ page: 1, silent: true });
     }
-    if (state.vesselExposure) {
-      void loadVesselExposure(state.vesselExposure.mmsi, { openTray: false, startTime: start, endTime: end });
-    }
-    if (state.spatialGridVisible) void fetchSpatialGrid({ silent: true });
-    if (state.areaTrendData) void fetchAreaTrend({ openTray: false, silent: true });
+    refreshPeriodLinkedViews({ start, end });
   }
 
   function stepAisTimeMinutes(deltaMin: number, opts?: { unclamped?: boolean }) {
@@ -3196,7 +3176,7 @@ function createVtsStore() {
       ownShip: nextOwn,
       showEndpoints: true,
       mapContext: makePlanChip(replayedPlan, nextOwn),
-      ...(bounds ? { flyTo: { nonce: ++flyNonce, bounds } } : {}),
+      ...(bounds ? { flyTo: nextFly({ bounds }) } : {}),
       toast: `已在海图回放审批航线 ${decision.decision_id}`,
     });
   }
@@ -3499,14 +3479,7 @@ function createVtsStore() {
       if (state.aisWindowEnd) qs.set('end_time', state.aisWindowEnd);
       qs.set('gap_minutes', String(state.aisGapMinutes));
     }
-    if (state.aisFilters.shipTypes.length > 0) qs.set('ship_types', state.aisFilters.shipTypes.join(','));
-    if (state.aisFilters.statuses.length > 0) qs.set('statuses', state.aisFilters.statuses.join(','));
-    if (state.aisFilters.minSpeed.trim() && Number.isFinite(Number(state.aisFilters.minSpeed))) {
-      qs.set('min_speed', state.aisFilters.minSpeed.trim());
-    }
-    if (state.aisFilters.maxSpeed.trim() && Number.isFinite(Number(state.aisFilters.maxSpeed))) {
-      qs.set('max_speed', state.aisFilters.maxSpeed.trim());
-    }
+    appendBasicAisFilters(state.aisFilters, qs);
 
     try {
       const res = await apiGet<TyphoonScreenResponse>(
@@ -3539,7 +3512,7 @@ function createVtsStore() {
       if (isAbortError(error) || seq !== typhoonScreenSeq) return;
       patch({
         typhoonScreenLoading: false,
-        typhoonScreenError: error instanceof Error ? error.message : '查询台风影响船舶失败',
+        typhoonScreenError: errMsg(error, '查询台风影响船舶失败'),
       });
     }
   }
@@ -3651,14 +3624,7 @@ function createVtsStore() {
     invalidateVesselCompare();
     patch({ aisGapMinutes: clean });
     schedulePersist();
-    if (state.selectedVesselMmsi) void loadSelectedVesselTrack(state.selectedVesselMmsi, { openTray: false });
-    if (state.pinnedVessels.length > 0) void refreshPinnedTracks();
-    if (state.typhoonVisible && state.selectedTyphoon && state.typhoonIncludeImpact && state.typhoonScreenMode === 'period') {
-      void fetchTyphoonScreening({ page: 1, silent: true });
-    }
-    if (state.vesselExposure) void loadVesselExposure(state.vesselExposure.mmsi, { openTray: false });
-    if (state.spatialGridVisible) void fetchSpatialGrid({ silent: true });
-    if (state.areaTrendData) void fetchAreaTrend({ openTray: false, silent: true });
+    refreshPeriodLinkedViews({ includeAreaPeriod: false, includePeriodTyphoonScreen: true });
   }
 
   async function runVesselExposureCompare(mmsisOverride?: string[]) {
@@ -3931,19 +3897,15 @@ function createVtsStore() {
     }
     if (state.selectedVesselMmsi) {
       void selectVessel(state.selectedVesselMmsi, { keepReturnContext: true, openPanel: false });
-      void loadSelectedVesselTrack(state.selectedVesselMmsi, { startTime: winStart, endTime: winEnd, openTray: false });
     }
-    if (state.pinnedVessels.length > 0) void refreshPinnedTracks();
-    if (state.analysisRect) {
-      void fetchAnalysisRectMoment(1);
-      void fetchAnalysisRectPeriod(1);
-    }
-    if (state.typhoonIncludeImpact) {
-      void fetchTyphoonScreening({ stormSid: storm.sid, page: 1, silent: true });
-    }
-    if (state.vesselExposure) {
-      void loadVesselExposure(state.vesselExposure.mmsi, { openTray: false, startTime: winStart, endTime: winEnd, stormSid: storm.sid });
-    }
+    if (state.analysisRect) void fetchAnalysisRectMoment(1);
+    refreshPeriodLinkedViews({
+      start: winStart,
+      end: winEnd,
+      stormSid: storm.sid,
+      includePeriodTyphoonScreen: true,
+      includeSpatial: false,
+    });
   }
 
   // =========================================================================

@@ -1,4 +1,4 @@
-import { fmtFixed, SHIP_CLASS_COLORS, SHIP_CLASS_LABELS } from '../../lib/mapLayers';
+import { fmtFixed, shipClassColor, shipClassLabel } from '../../lib/mapLayers';
 import { exportAreaReportMarkdown, exportJsonReport } from '../../lib/spatialExport';
 import { vtsStore, type VtsState } from '../../lib/vtsStore';
 import type { MapContextChip } from '../../types/vts';
@@ -128,8 +128,8 @@ export default function VtsReportModal({ state, onAskNow }: Props) {
                   <div className="vts-filter-chips">
                     {Object.entries(rep.overview.ship_type_counts).map(([cls, cnt]) => (
                       <span key={cls} className="vts-stat-chip">
-                        <i style={{ background: SHIP_CLASS_COLORS[cls] || SHIP_CLASS_COLORS.Unknown }} />
-                        {SHIP_CLASS_LABELS[cls] || cls} <b className="vts-mono">{cnt}</b>
+                        <i style={{ background: shipClassColor(cls) }} />
+                        {shipClassLabel(cls)} <b className="vts-mono">{cnt}</b>
                       </span>
                     ))}
                   </div>

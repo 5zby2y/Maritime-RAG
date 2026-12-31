@@ -983,6 +983,18 @@ class AISRepository:
         """对外暴露同口径的全海域单时刻真实船位快照（供台风当前帧选船复用，含 LRU 缓存）。"""
         return self._load_full_sea_snapshot(at_dt, dataset=dataset, max_age_min=max_age_min)
 
+    @staticmethod
+    def _resolve_at_dt(at_time: str | None, t_range: dict[str, Any]) -> datetime:
+        if at_time:
+            at_dt = parse_utc_timestamp(at_time, "at_time")
+            if at_dt is None:
+                raise ValueError("at_time 无效")
+            return at_dt
+        at_dt = _parse_iso_dt(t_range.get("max_time"))
+        if at_dt is None:
+            raise ValueError("AIS 数据集中没有有效时间记录")
+        return at_dt
+
     def query_vessel_snapshot(
         self,
         *,
@@ -1020,13 +1032,7 @@ class AISRepository:
         meta = self.get_coverage_meta(dataset=dataset)
         data_bbox = meta.get("bbox")
         t_range = meta.get("time_range") or {}
-        if at_time:
-            at_dt = parse_utc_timestamp(at_time, "at_time")
-            assert at_dt is not None
-        else:
-            at_dt = _parse_iso_dt(t_range.get("max_time"))
-            if at_dt is None:
-                raise ValueError("AIS 数据集中没有有效时间记录")
+        at_dt = self._resolve_at_dt(at_time, t_range)
 
         norm_poly_pair = _normalize_polygon(polygon) if polygon else None
         norm_poly = norm_poly_pair[0] if norm_poly_pair else None
@@ -1038,10 +1044,10 @@ class AISRepository:
         elif norm_circle is not None:
             bbox = norm_circle[3]
         elif any(v is not None for v in (min_lon, min_lat, max_lon, max_lat)):
-            if not all(v is not None for v in (min_lon, min_lat, max_lon, max_lat)):
+            if min_lon is None or min_lat is None or max_lon is None or max_lat is None:
                 raise ValueError("min_lon/min_lat/max_lon/max_lat 必须同时提供或同时省略")
-            lo_lon, lo_lat = float(min_lon), float(min_lat)  # type: ignore[arg-type]
-            hi_lon, hi_lat = float(max_lon), float(max_lat)  # type: ignore[arg-type]
+            lo_lon, lo_lat = float(min_lon), float(min_lat)
+            hi_lon, hi_lat = float(max_lon), float(max_lat)
             if not (-180 <= lo_lon < hi_lon <= 180 and -90 <= lo_lat < hi_lat <= 90):
                 raise ValueError("经纬度边界框不合法（需满足 min < max 且在有效经纬度范围内）")
             bbox = (lo_lon, lo_lat, hi_lon, hi_lat)
@@ -1117,14 +1123,18 @@ class AISRepository:
             st = str(v.get("status") or "").strip() or "未知"
             status_counts[st] = status_counts.get(st, 0) + 1
 
+        def _num_or(row: dict[str, Any], key: str, fallback: float) -> float:
+            val = row.get(key)
+            return float(val) if val is not None else fallback
+
         if sort_by == "draught_desc":
-            matched.sort(key=lambda r: (-(r.get("draught") if r.get("draught") is not None else -1.0), int(r["mmsi"])))
+            matched.sort(key=lambda r: (-_num_or(r, "draught", -1.0), int(r["mmsi"])))
         elif sort_by == "age_asc":
-            matched.sort(key=lambda r: (r.get("age_sec") if r.get("age_sec") is not None else 10**9, int(r["mmsi"])))
+            matched.sort(key=lambda r: (_num_or(r, "age_sec", 1e9), int(r["mmsi"])))
         elif sort_by == "mmsi_asc":
             matched.sort(key=lambda r: int(r["mmsi"]))
         else:
-            matched.sort(key=lambda r: (-(r.get("speed") if r.get("speed") is not None else -1.0), int(r["mmsi"])))
+            matched.sort(key=lambda r: (-_num_or(r, "speed", -1.0), int(r["mmsi"])))
 
         total_in_view = len(matched)
         total_pages = max(1, math.ceil(total_in_view / page_size))
@@ -1192,14 +1202,7 @@ class AISRepository:
             raise ValueError("max_age_min 必须在 1 到 240 分钟之间")
 
         meta = self.get_coverage_meta(dataset=dataset)
-        t_range = meta.get("time_range") or {}
-        if at_time:
-            at_dt = parse_utc_timestamp(at_time, "at_time")
-            assert at_dt is not None
-        else:
-            at_dt = _parse_iso_dt(t_range.get("max_time"))
-            if at_dt is None:
-                raise ValueError("AIS 数据集中没有有效时间记录")
+        at_dt = self._resolve_at_dt(at_time, meta.get("time_range") or {})
 
         at_key = at_dt.isoformat(sep=" ")
         window_start = (at_dt - timedelta(minutes=max_age_min)).isoformat(sep=" ")
@@ -1492,10 +1495,10 @@ class AISRepository:
         else:
             norm_poly = None
             shape_name = "rectangle"
-            if any(v is None for v in (min_lon, max_lon, min_lat, max_lat)):
+            if min_lon is None or max_lon is None or min_lat is None or max_lat is None:
                 raise ValueError("必须提供合法的矩形经纬度边界、圆形选区或至少 3 个顶点的多边形")
-            lo_lon, hi_lon = float(min_lon), float(max_lon)  # type: ignore[arg-type]
-            lo_lat, hi_lat = float(min_lat), float(max_lat)  # type: ignore[arg-type]
+            lo_lon, hi_lon = float(min_lon), float(max_lon)
+            lo_lat, hi_lat = float(min_lat), float(max_lat)
             if not (-180 <= lo_lon < hi_lon <= 180 and -90 <= lo_lat < hi_lat <= 90):
                 raise ValueError("经纬度边界框不合法（需满足 min < max 且在有效经纬度范围内）")
         if not 1 <= page_size <= 200:

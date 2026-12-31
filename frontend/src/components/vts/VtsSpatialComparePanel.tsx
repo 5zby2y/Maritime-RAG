@@ -2,8 +2,8 @@ import { useMemo, useState } from 'react';
 import {
   fmtFixed,
   getDeltaLegendStops,
-  SHIP_CLASS_COLORS,
-  SHIP_CLASS_LABELS,
+  shipClassColor,
+  shipClassLabel,
   SPATIAL_METRIC_META,
 } from '../../lib/mapLayers';
 import {
@@ -853,8 +853,8 @@ export function SpatialCompareTab({ state, onAskNow }: Props) {
                         .slice(0, 4)
                         .map(([cls, cnt]) => (
                           <span key={cls} className="vts-stat-chip">
-                            <i style={{ background: SHIP_CLASS_COLORS[cls] || SHIP_CLASS_COLORS.Unknown }} />
-                            {SHIP_CLASS_LABELS[cls] || cls} <b className="vts-mono">{cnt}</b>
+                            <i style={{ background: shipClassColor(cls) }} />
+                            {shipClassLabel(cls)} <b className="vts-mono">{cnt}</b>
                           </span>
                         ))}
                     </div>

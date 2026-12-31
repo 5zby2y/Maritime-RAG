@@ -431,6 +431,7 @@ def test_audit_36aac9c_full_track_sampling_invariance_and_exact_extrema(tmp_path
     2) 361 点等速向东在 06:01 穿过台风中心，绘制 180/240 点及多船对比均须报最近 0.0nm 且 06:01 强制保留在图中。
     """
     from datetime import datetime, timedelta
+
     from backends.app.repository.ais_repo import AISRepository
 
     weather_dir = _create_synthetic_weather_dir(tmp_path)

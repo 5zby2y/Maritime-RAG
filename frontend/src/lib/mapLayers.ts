@@ -66,6 +66,16 @@ export const SHIP_CLASS_LABELS: Record<string, string> = {
   Unknown: '其他 / 未知',
 };
 
+export function shipClassColor(cls: string | null | undefined): string {
+  const key = cls?.trim() || 'Unknown';
+  return SHIP_CLASS_COLORS[key] || SHIP_CLASS_COLORS.Unknown;
+}
+
+export function shipClassLabel(cls: string | null | undefined): string {
+  const key = cls?.trim() || 'Unknown';
+  return SHIP_CLASS_LABELS[key] || key;
+}
+
 export const PINNED_VESSEL_COLORS: readonly string[] = [
   '#0284c7',
   '#7c3aed',
@@ -603,7 +613,6 @@ export function registerMaritimeIcons(map: MapLibreMap) {
   // 3. 周边他船（选中态高亮外框）
   addCanvasIcon(map, 'target-ship-selected-icon', 54, (ctx, s) => {
     const cx = s / 2;
-    const cy = s / 2;
     ctx.strokeStyle = '#fbbf24';
     ctx.lineWidth = 2.6;
     ctx.strokeRect(8, 8, s - 16, s - 16);
@@ -619,7 +628,6 @@ export function registerMaritimeIcons(map: MapLibreMap) {
     ctx.lineWidth = 2.8;
     ctx.strokeStyle = '#ffffff';
     ctx.stroke();
-    void cy;
   });
 
   // 4. 本船目的航路点十字靶标

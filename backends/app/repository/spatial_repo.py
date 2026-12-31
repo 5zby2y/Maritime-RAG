@@ -25,6 +25,7 @@ from .ais_repo import (
     _build_circle_sql,
     _build_polygon_sql,
     _build_where,
+    _haversine_nm,
     _normalize_circle,
     _normalize_polygon,
     _parse_iso_dt,
@@ -33,6 +34,17 @@ from .ais_repo import (
 GRID_CACHE_SIZE = 8
 ALLOWED_CELL_DEGS = (0.05, 0.1, 0.25, 0.5)
 MAX_TREND_BUCKETS = 744  # 31 天 × 24 小时
+_METRIC_FIELD_MAP = {
+    "density": "vessel_count",
+    "activity_hours": "activity_hours",
+    "distance_nm": "distance_nm",
+    "mean_speed": "mean_speed_kn",
+}
+_HAVERSINE_SEG_SQL = (
+    "3440.065 * 2.0 * asin(sqrt(least(1.0, "
+    "pow(sin(radians(lat - prev_lat) / 2.0), 2) "
+    "+ cos(radians(lat)) * cos(radians(prev_lat)) * pow(sin(radians(lon - prev_lon) / 2.0), 2))))"
+)
 
 
 def traverse_grid_segment(
@@ -107,15 +119,76 @@ def _normalize_ship_class(raw: Any) -> str:
     return s if s else "Unknown"
 
 
-def _haversine_nm(lon1: float, lat1: float, lon2: float, lat2: float) -> float:
-    r = 3440.065
-    dlat = math.radians(lat2 - lat1)
-    dlon = math.radians(lon2 - lon1)
-    a = (
-        math.sin(dlat / 2.0) ** 2
-        + math.cos(math.radians(lat1)) * math.cos(math.radians(lat2)) * math.sin(dlon / 2.0) ** 2
-    )
-    return 2.0 * r * math.asin(min(1.0, math.sqrt(a)))
+def _normalize_grid_metric(metric: str | None) -> str:
+    clean = (metric or "density").strip().lower()
+    if clean not in _METRIC_FIELD_MAP:
+        raise ValueError("metric 必须是 density、activity_hours、distance_nm 或 mean_speed")
+    return clean
+
+
+def _append_vessel_filters(
+    conds: list[str],
+    params: dict[str, Any],
+    *,
+    ship_types: Sequence[str] | None,
+    statuses: Sequence[str] | None,
+    min_speed: float | None,
+    max_speed: float | None,
+) -> None:
+    norm_types = sorted({s.strip().lower() for s in (ship_types or []) if s and s.strip()})
+    if norm_types:
+        if "unknown" in norm_types:
+            conds.append(
+                "list_contains($ship_types, lower(coalesce(nullif(trim(CAST(ship_class AS VARCHAR)), ''), 'unknown')))"
+            )
+        else:
+            conds.append("list_contains($ship_types, lower(ship_class))")
+        params["ship_types"] = norm_types
+    norm_statuses = sorted({s.strip() for s in (statuses or []) if s and s.strip()})
+    if norm_statuses:
+        conds.append("list_contains($statuses, status)")
+        params["statuses"] = norm_statuses
+    if min_speed is not None:
+        conds.append("(speed IS NOT NULL AND speed >= $min_speed)")
+        params["min_speed"] = float(min_speed)
+    if max_speed is not None:
+        conds.append("(speed IS NOT NULL AND speed <= $max_speed)")
+        params["max_speed"] = float(max_speed)
+
+
+def _empty_grid_pack(
+    *,
+    dataset: str,
+    coverage_status: str,
+    shape: str,
+    bbox: list[float],
+    cell_deg: float,
+    gap_minutes: int,
+    start_str: str,
+    end_str: str,
+) -> dict[str, Any]:
+    return {
+        "dataset": dataset,
+        "timezone": "UTC",
+        "coverage_status": coverage_status,
+        "shape": shape,
+        "bbox": bbox,
+        "cell_deg": cell_deg,
+        "gap_minutes": int(gap_minutes),
+        "time_window": {"start_time": start_str, "end_time": end_str},
+        "totals": {
+            "total_vessels": 0,
+            "total_cells": 0,
+            "total_activity_hours": 0.0,
+            "total_distance_nm": 0.0,
+            "weighted_mean_speed_kn": None,
+            "excluded_gap_hours": 0.0,
+            "excluded_gap_count": 0,
+        },
+        "ship_type_counts": {},
+        "cells_by_key": {},
+        "cell_vessels_by_key": {},
+    }
 
 
 def _bearing_deg(lon1: float, lat1: float, lon2: float, lat2: float) -> float:
@@ -215,10 +288,10 @@ class SpatialRepository:
         if norm_circle is not None:
             return "circle", norm_circle[3], None, (norm_circle[0], norm_circle[1], norm_circle[2])
         if any(v is not None for v in (min_lon, min_lat, max_lon, max_lat)):
-            if not all(v is not None for v in (min_lon, min_lat, max_lon, max_lat)):
+            if min_lon is None or min_lat is None or max_lon is None or max_lat is None:
                 raise ValueError("min_lon/min_lat/max_lon/max_lat 必须同时提供或同时省略")
-            lo_lon, hi_lon = float(min_lon), float(max_lon)  # type: ignore[arg-type]
-            lo_lat, hi_lat = float(min_lat), float(max_lat)  # type: ignore[arg-type]
+            lo_lon, hi_lon = float(min_lon), float(max_lon)
+            lo_lat, hi_lat = float(min_lat), float(max_lat)
             if not (-180 <= lo_lon < hi_lon <= 180 and -90 <= lo_lat < hi_lat <= 90):
                 raise ValueError("经纬度边界框不合法（需满足 min < max 且在有效经纬度范围内）")
             return "rectangle", (lo_lon, lo_lat, hi_lon, hi_lat), None, None
@@ -313,31 +386,19 @@ class SpatialRepository:
 
         start_str = t_start.isoformat(sep=" ")
         end_str = t_end.isoformat(sep=" ")
+        rounded_bbox = [round(lo_lon, 4), round(lo_lat, 4), round(hi_lon, 4), round(hi_lat, 4)]
 
         if coverage_status != "covered":
-            empty_pack = {
-                "dataset": dataset,
-                "timezone": "UTC",
-                "coverage_status": coverage_status,
-                "shape": shape_name,
-                "bbox": [round(lo_lon, 4), round(lo_lat, 4), round(hi_lon, 4), round(hi_lat, 4)],
-                "cell_deg": c_deg,
-                "gap_minutes": int(gap_minutes),
-                "time_window": {"start_time": start_str, "end_time": end_str},
-                "totals": {
-                    "total_vessels": 0,
-                    "total_cells": 0,
-                    "total_activity_hours": 0.0,
-                    "total_distance_nm": 0.0,
-                    "weighted_mean_speed_kn": None,
-                    "excluded_gap_hours": 0.0,
-                    "excluded_gap_count": 0,
-                },
-                "ship_type_counts": {},
-                "cells_by_key": {},
-                "cell_vessels_by_key": {},
-            }
-            return empty_pack
+            return _empty_grid_pack(
+                dataset=dataset,
+                coverage_status=coverage_status,
+                shape=shape_name,
+                bbox=rounded_bbox,
+                cell_deg=c_deg,
+                gap_minutes=gap_minutes,
+                start_str=start_str,
+                end_str=end_str,
+            )
 
         params: dict[str, Any] = {
             "min_lon": lo_lon,
@@ -356,23 +417,14 @@ class SpatialRepository:
             conds.append(_build_polygon_sql(norm_poly))
         elif norm_circle is not None:
             conds.append(_build_circle_sql(norm_circle[0], norm_circle[1], norm_circle[2]))
-        if norm_types:
-            if "unknown" in norm_types:
-                conds.append(
-                    "list_contains($ship_types, lower(coalesce(nullif(trim(CAST(ship_class AS VARCHAR)), ''), 'unknown')))"
-                )
-            else:
-                conds.append("list_contains($ship_types, lower(ship_class))")
-            params["ship_types"] = list(norm_types)
-        if norm_statuses:
-            conds.append("list_contains($statuses, status)")
-            params["statuses"] = list(norm_statuses)
-        if min_speed is not None:
-            conds.append("(speed IS NOT NULL AND speed >= $min_speed)")
-            params["min_speed"] = float(min_speed)
-        if max_speed is not None:
-            conds.append("(speed IS NOT NULL AND speed <= $max_speed)")
-            params["max_speed"] = float(max_speed)
+        _append_vessel_filters(
+            conds,
+            params,
+            ship_types=norm_types,
+            statuses=norm_statuses,
+            min_speed=min_speed,
+            max_speed=max_speed,
+        )
 
         where = _build_where(conds, params, start_time=start_str, end_time=end_str)
 
@@ -407,14 +459,7 @@ class SpatialRepository:
                     mmsi, updatetime, lon, lat, speed, ship_class, gx, gy,
                     prev_t, prev_lon, prev_lat, prev_speed, prev_gx, prev_gy,
                     CASE WHEN prev_t IS NOT NULL THEN epoch(updatetime) - epoch(prev_t) END AS dt_sec,
-                    CASE
-                        WHEN prev_lon IS NOT NULL AND prev_lat IS NOT NULL THEN
-                            3440.065 * 2.0 * asin(sqrt(least(1.0,
-                                pow(sin(radians(lat - prev_lat) / 2.0), 2)
-                                + cos(radians(lat)) * cos(radians(prev_lat))
-                                * pow(sin(radians(lon - prev_lon) / 2.0), 2)
-                            )))
-                    END AS dist_nm,
+                    CASE WHEN prev_lon IS NOT NULL AND prev_lat IS NOT NULL THEN {_HAVERSINE_SEG_SQL} END AS dist_nm,
                     CASE
                         WHEN speed IS NOT NULL AND prev_speed IS NOT NULL THEN 0.5 * (speed + prev_speed)
                         WHEN speed IS NOT NULL THEN speed
@@ -682,9 +727,7 @@ class SpatialRepository:
         dataset: str = "ais_all",
     ) -> dict[str, Any]:
         """C01-C05: 固定网格空间统计图（去重船数 / 活动时长船时 / 航行距离 / 时间加权平均航速 / 船型分布）。"""
-        metric_clean = (metric or "density").strip().lower()
-        if metric_clean not in ("density", "activity_hours", "distance_nm", "mean_speed"):
-            raise ValueError("metric 必须是 density、activity_hours、distance_nm 或 mean_speed")
+        metric_clean = _normalize_grid_metric(metric)
 
         pack = self._compute_or_get_grid(
             start_time=start_time,
@@ -704,12 +747,7 @@ class SpatialRepository:
             dataset=dataset,
         )
 
-        val_field = {
-            "density": "vessel_count",
-            "activity_hours": "activity_hours",
-            "distance_nm": "distance_nm",
-            "mean_speed": "mean_speed_kn",
-        }[metric_clean]
+        val_field = _METRIC_FIELD_MAP[metric_clean]
 
         cells = list(pack["cells_by_key"].values())
         vals = sorted(
@@ -927,25 +965,14 @@ class SpatialRepository:
                 conds.append(_build_polygon_sql(norm_poly))
             elif norm_circle is not None:
                 conds.append(_build_circle_sql(norm_circle[0], norm_circle[1], norm_circle[2]))
-            norm_types = [s.strip().lower() for s in (ship_types or []) if s and s.strip()]
-            if norm_types:
-                if "unknown" in norm_types:
-                    conds.append(
-                        "list_contains($ship_types, lower(coalesce(nullif(trim(CAST(ship_class AS VARCHAR)), ''), 'unknown')))"
-                    )
-                else:
-                    conds.append("list_contains($ship_types, lower(ship_class))")
-                params["ship_types"] = norm_types
-            norm_statuses = [s.strip() for s in (statuses or []) if s and s.strip()]
-            if norm_statuses:
-                conds.append("list_contains($statuses, status)")
-                params["statuses"] = norm_statuses
-            if min_speed is not None:
-                conds.append("(speed IS NOT NULL AND speed >= $min_speed)")
-                params["min_speed"] = float(min_speed)
-            if max_speed is not None:
-                conds.append("(speed IS NOT NULL AND speed <= $max_speed)")
-                params["max_speed"] = float(max_speed)
+            _append_vessel_filters(
+                conds,
+                params,
+                ship_types=ship_types,
+                statuses=statuses,
+                min_speed=min_speed,
+                max_speed=max_speed,
+            )
 
             where = _build_where(conds, params, start_time=start_str, end_time=end_str)
             trunc_unit = "hour" if b_clean == "hour" else "day"
@@ -977,12 +1004,8 @@ class SpatialRepository:
                     _eval AS (
                         SELECT *,
                             CASE
-                                WHEN dt_sec > 0 AND dt_sec <= $gap_sec AND prev_lon IS NOT NULL AND prev_lat IS NOT NULL THEN
-                                    3440.065 * 2.0 * asin(sqrt(least(1.0,
-                                        pow(sin(radians(lat - prev_lat) / 2.0), 2)
-                                        + cos(radians(lat)) * cos(radians(prev_lat))
-                                        * pow(sin(radians(lon - prev_lon) / 2.0), 2)
-                                    )))
+                                WHEN dt_sec > 0 AND dt_sec <= $gap_sec AND prev_lon IS NOT NULL AND prev_lat IS NOT NULL
+                                THEN {_HAVERSINE_SEG_SQL}
                                 ELSE 0.0
                             END AS seg_dist_nm,
                             CASE
@@ -1242,25 +1265,14 @@ class SpatialRepository:
             "lon BETWEEN $halo_min_lon AND $halo_max_lon",
             "lat BETWEEN $halo_min_lat AND $halo_max_lat",
         ]
-        norm_types = [s.strip().lower() for s in (ship_types or []) if s and s.strip()]
-        if norm_types:
-            if "unknown" in norm_types:
-                conds.append(
-                    "list_contains($ship_types, lower(coalesce(nullif(trim(CAST(ship_class AS VARCHAR)), ''), 'unknown')))"
-                )
-            else:
-                conds.append("list_contains($ship_types, lower(ship_class))")
-            params["ship_types"] = norm_types
-        norm_statuses = [s.strip() for s in (statuses or []) if s and s.strip()]
-        if norm_statuses:
-            conds.append("list_contains($statuses, status)")
-            params["statuses"] = norm_statuses
-        if min_speed is not None:
-            conds.append("(speed IS NOT NULL AND speed >= $min_speed)")
-            params["min_speed"] = float(min_speed)
-        if max_speed is not None:
-            conds.append("(speed IS NOT NULL AND speed <= $max_speed)")
-            params["max_speed"] = float(max_speed)
+        _append_vessel_filters(
+            conds,
+            params,
+            ship_types=ship_types,
+            statuses=statuses,
+            min_speed=min_speed,
+            max_speed=max_speed,
+        )
 
         where = _build_where(conds, params, start_time=start_str, end_time=end_str)
 
@@ -1304,15 +1316,7 @@ class SpatialRepository:
                         WHEN prev_speed IS NOT NULL THEN prev_speed
                         ELSE NULL
                     END AS seg_speed,
-                    CASE
-                        WHEN prev_lon IS NOT NULL AND prev_lat IS NOT NULL THEN
-                            3440.065 * 2.0 * asin(sqrt(least(1.0,
-                                pow(sin(radians(lat - prev_lat) / 2.0), 2)
-                                + cos(radians(lat)) * cos(radians(prev_lat))
-                                * pow(sin(radians(lon - prev_lon) / 2.0), 2)
-                            )))
-                        ELSE 0.0
-                    END AS seg_dist_nm
+                    CASE WHEN prev_lon IS NOT NULL AND prev_lat IS NOT NULL THEN {_HAVERSINE_SEG_SQL} ELSE 0.0 END AS seg_dist_nm
                 FROM _seg
             )
         """
@@ -1777,12 +1781,7 @@ class SpatialRepository:
         metric: str,
     ) -> dict[str, Any]:
         """C16 密度变化网格 + C18 航路空间偏移（活动加权质心位移、经纬度断面分布、Top 5 增减热点格）。"""
-        val_field = {
-            "density": "vessel_count",
-            "activity_hours": "activity_hours",
-            "distance_nm": "distance_nm",
-            "mean_speed": "mean_speed_kn",
-        }[metric]
+        val_field = _METRIC_FIELD_MAP[metric]
 
         cells_a: dict[tuple[int, int], dict[str, Any]] = pack_a["cells_by_key"]
         cells_b: dict[tuple[int, int], dict[str, Any]] = pack_b["cells_by_key"]
@@ -1796,6 +1795,9 @@ class SpatialRepository:
         for gx, gy in all_keys:
             ca = cells_a.get((gx, gy))
             cb = cells_b.get((gx, gy))
+            ref = cb if cb is not None else ca
+            if ref is None:
+                continue
             va = float(ca[val_field]) if (ca and ca.get(val_field) is not None) else 0.0
             vb = float(cb[val_field]) if (cb and cb.get(val_field) is not None) else 0.0
             if metric == "mean_speed" and (ca is None or cb is None or ca.get("mean_speed_kn") is None or cb.get("mean_speed_kn") is None):
@@ -1811,8 +1813,6 @@ class SpatialRepository:
             if abs(d) > 1e-6:
                 abs_deltas.append(abs(d))
 
-            ref = cb or ca
-            assert ref is not None
             delta_cells.append(
                 {
                     "cell_id": f"{gx}_{gy}",
@@ -1971,9 +1971,7 @@ class SpatialRepository:
         dataset: str = "ais_all",
     ) -> dict[str, Any]:
         """C14 + C16 + C18: 同海域双时段对比（KPI 变化、逐格密度增减热力图与航路质心/断面偏移分析）。"""
-        metric_clean = (metric or "density").strip().lower()
-        if metric_clean not in ("density", "activity_hours", "distance_nm", "mean_speed"):
-            raise ValueError("metric 必须是 density、activity_hours、distance_nm 或 mean_speed")
+        metric_clean = _normalize_grid_metric(metric)
 
         common = dict(
             cell_deg=cell_deg,
@@ -2164,9 +2162,7 @@ class SpatialRepository:
         dataset: str = "ais_all",
     ) -> dict[str, Any]:
         """C17 + C16 + C18: 台风影响前/中/后三阶段海上交通对比、密度增减图与航路偏移分析。"""
-        metric_clean = (metric or "density").strip().lower()
-        if metric_clean not in ("density", "activity_hours", "distance_nm", "mean_speed"):
-            raise ValueError("metric 必须是 density、activity_hours、distance_nm 或 mean_speed")
+        metric_clean = _normalize_grid_metric(metric)
         if not 12 <= stage_hours <= 168:
             raise ValueError("stage_hours 必须在 12 到 168 小时之间")
 
@@ -2195,15 +2191,20 @@ class SpatialRepository:
         # 自动推算等时长的前/中/后三阶段 UTC 窗口（锚定台风在 AIS 覆盖区内的峰值时刻）
         notes: list[str] = []
         if before_window and during_window and after_window:
-            b_s, b_e = parse_utc_timestamp(before_window[0], "before_start"), parse_utc_timestamp(before_window[1], "before_end")
-            d_s, d_e = parse_utc_timestamp(during_window[0], "during_start"), parse_utc_timestamp(during_window[1], "during_end")
-            a_s, a_e = parse_utc_timestamp(after_window[0], "after_start"), parse_utc_timestamp(after_window[1], "after_end")
-            assert b_s and b_e and d_s and d_e and a_s and a_e
+            b_s = parse_utc_timestamp(before_window[0], "before_start")
+            b_e = parse_utc_timestamp(before_window[1], "before_end")
+            d_s = parse_utc_timestamp(during_window[0], "during_start")
+            d_e = parse_utc_timestamp(during_window[1], "during_end")
+            a_s = parse_utc_timestamp(after_window[0], "after_start")
+            a_e = parse_utc_timestamp(after_window[1], "after_end")
+            if not (b_s and b_e and d_s and d_e and a_s and a_e):
+                raise ValueError("台风三阶段时间参数不能为空")
         else:
             ov_win = ov.get("overlap_window") or {}
             ov_s = _parse_iso_dt(ov_win.get("start")) or ds_min
             ov_e = _parse_iso_dt(ov_win.get("end")) or ds_max
-            assert ov_s and ov_e and ds_min and ds_max
+            if not (ov_s and ov_e and ds_min and ds_max):
+                raise ValueError("AIS 数据集时间范围缺失，无法推算台风三阶段时间窗口")
 
             # 优先选取重叠期内进入 AIS 空间覆盖区或风速最大的时刻作为“台风影响中”锚点
             ais_bbox = ais_meta.get("bbox")
@@ -2268,23 +2269,16 @@ class SpatialRepository:
         pack_after = (
             self._compute_or_get_grid(start_time=_fmt(a_s), end_time=_fmt(a_e), **common)
             if a_e > a_s + timedelta(minutes=15)
-            else {
-                **pack_before,
-                "coverage_status": "outside_time_range",
-                "time_window": {"start_time": _fmt(a_s), "end_time": _fmt(a_e)},
-                "totals": {
-                    "total_vessels": 0,
-                    "total_cells": 0,
-                    "total_activity_hours": 0.0,
-                    "total_distance_nm": 0.0,
-                    "weighted_mean_speed_kn": None,
-                    "excluded_gap_hours": 0.0,
-                    "excluded_gap_count": 0,
-                },
-                "ship_type_counts": {},
-                "cells_by_key": {},
-                "cell_vessels_by_key": {},
-            }
+            else _empty_grid_pack(
+                dataset=dataset,
+                coverage_status="outside_time_range",
+                shape=pack_before["shape"],
+                bbox=pack_before["bbox"],
+                cell_deg=pack_before["cell_deg"],
+                gap_minutes=gap_minutes,
+                start_str=_fmt(a_s),
+                end_str=_fmt(a_e),
+            )
         )
 
         def _stage_card(label: str, s_dt: datetime, e_dt: datetime, pk: dict[str, Any]) -> dict[str, Any]:

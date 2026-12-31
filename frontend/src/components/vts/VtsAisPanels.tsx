@@ -10,7 +10,8 @@ import {
   parseUtcMs,
   polygonAreaNm2,
   SHIP_CLASS_COLORS,
-  SHIP_CLASS_LABELS,
+  shipClassColor as shipColor,
+  shipClassLabel as shipLabel,
   SPATIAL_METRIC_META,
   SPEED_COLOR_BANDS,
 } from '../../lib/mapLayers';
@@ -54,16 +55,6 @@ const S100_OVERLAY_KEYS: LayerToggleKey[] = [
   'aids',
   's102frame',
 ];
-
-function shipLabel(cls: string | null | undefined): string {
-  if (!cls) return '未知船型';
-  return SHIP_CLASS_LABELS[cls] || cls;
-}
-
-function shipColor(cls: string | null | undefined): string {
-  if (!cls) return SHIP_CLASS_COLORS.Unknown;
-  return SHIP_CLASS_COLORS[cls] || SHIP_CLASS_COLORS.Unknown;
-}
 
 // =========================================================================
 // 1. 船位面板：统一船舶详情卡 + HiFleet 船舶筛选/分页列表
@@ -2425,7 +2416,7 @@ export function LayersPanel({ state }: { state: VtsState }) {
           {Object.entries(SHIP_CLASS_COLORS).map(([cls, color]) => (
             <span key={cls} className="vts-legend-row">
               <i style={{ background: color }} />
-              <span>{SHIP_CLASS_LABELS[cls] || cls}</span>
+              <span>{shipLabel(cls)}</span>
             </span>
           ))}
         </div>

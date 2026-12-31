@@ -38,7 +38,8 @@ import {
   renderEra5GridToDataUrl,
   RING_STATUS_META,
   SHIP_CLASS_COLORS,
-  SHIP_CLASS_LABELS,
+  shipClassColor,
+  shipClassLabel,
   SHIP_TYPE_LABELS,
   SPATIAL_METRIC_META,
   spatialValueToColor,
@@ -99,6 +100,18 @@ function shipIconName(shipClass: string | null | undefined, selected: boolean): 
   if (selected) return 'ais-ship-selected';
   const key = shipClass && shipClass in SHIP_CLASS_COLORS ? shipClass : 'Unknown';
   return `ais-ship-${key}`;
+}
+
+/** MapLibre GeoJSON feature properties 会将 null 序列化为 'null' 或 undefined，统一安全提取数值与字符串（严格保留合法 0 值） */
+function propNum(val: unknown): number | null {
+  if (val == null || val === '' || val === 'null') return null;
+  const n = Number(val);
+  return Number.isFinite(n) ? n : null;
+}
+
+function propStr(val: unknown): string | undefined {
+  if (val == null || val === '' || val === 'null') return undefined;
+  return String(val);
 }
 
 function buildRectPolygon(c1: [number, number], c2: [number, number]): GeoJSON.Polygon {
@@ -2421,7 +2434,7 @@ export default function VtsMapCanvas({ state, onChartMeta, onAskNow }: Props) {
             course: null,
             status: `距台风 ${Number(props.distance_nm || 0).toFixed(1)} nm${rsMeta ? ` · ${rsMeta.label}` : ''}`,
             draught: null,
-            reportTime: props.report_time && props.report_time !== 'null' ? String(props.report_time) : undefined,
+            reportTime: propStr(props.report_time),
             ageSec: null,
           });
         } else {
@@ -2431,12 +2444,12 @@ export default function VtsMapCanvas({ state, onChartMeta, onAskNow }: Props) {
             kind: 'vessel',
             mmsi: String(props.mmsi || ''),
             shipClass: String(props.ship_class || 'Unknown'),
-            speed: props.speed != null && props.speed !== 'null' ? Number(props.speed) : null,
-            course: props.course != null && props.course !== 'null' ? Number(props.course) : null,
-            status: props.status && props.status !== 'null' ? String(props.status) : null,
-            draught: props.draught != null && props.draught !== 'null' ? Number(props.draught) : null,
-            reportTime: props.report_time ? String(props.report_time) : undefined,
-            ageSec: props.age_sec != null && props.age_sec !== 'null' ? Number(props.age_sec) : null,
+            speed: propNum(props.speed),
+            course: propNum(props.course),
+            status: propStr(props.status) ?? null,
+            draught: propNum(props.draught),
+            reportTime: propStr(props.report_time),
+            ageSec: propNum(props.age_sec),
           });
         }
       });
@@ -2548,14 +2561,44 @@ export default function VtsMapCanvas({ state, onChartMeta, onAskNow }: Props) {
         }
       }
 
-      // 2. 命中 AIS 独立船位或回放实时游标 -> 打开统一船舶详情卡片
-      const vesselHitLayers = ['vts-ais-live-ship', 'vts-ais-vessels-sym', 'vts-typhoon-impact-pts'].filter((id) =>
-        Boolean(map.getLayer(id)),
-      );
+      // 2. 优先命中台风筛查高亮船点 -> 点击直接还原关键时刻与距离连线 (B26)
+      if (map.getLayer('vts-typhoon-impact-pts')) {
+        const impHits = map.queryRenderedFeatures(event.point, { layers: ['vts-typhoon-impact-pts'] });
+        if (impHits.length > 0) {
+          const p = impHits[0].properties || {};
+          const mmsi = propStr(p.mmsi);
+          const coords = impHits[0].geometry.type === 'Point' ? impHits[0].geometry.coordinates : null;
+          const reportTime = propStr(p.report_time);
+          const stormLat = propNum(p.storm_lat);
+          const stormLon = propNum(p.storm_lon);
+          if (mmsi && coords && reportTime && stormLat != null && stormLon != null) {
+            vtsStore.restoreTyphoonKeyMoment({
+              mmsi,
+              aisTime: reportTime,
+              vesselLat: Number(coords[1]),
+              vesselLon: Number(coords[0]),
+              stormLat,
+              stormLon,
+              distanceNm: propNum(p.distance_nm) ?? 0,
+              r34Ratio: propNum(p.r34_ratio),
+              stormObsTime: propStr(p.storm_obs_time) ?? null,
+              label: cur.typhoonScreenMode === 'moment' ? '当前帧位置' : '最近观测时刻',
+            });
+            return;
+          }
+          if (mmsi) {
+            void vtsStore.selectVessel(mmsi, { flyIfPresent: false, openPanel: true, loadTrack: true });
+            return;
+          }
+        }
+      }
+
+      // 3. 命中 AIS 独立船位或回放实时游标 -> 打开统一船舶详情卡片
+      const vesselHitLayers = ['vts-ais-live-ship', 'vts-ais-vessels-sym'].filter((id) => Boolean(map.getLayer(id)));
       if (vesselHitLayers.length > 0) {
         const vHits = map.queryRenderedFeatures(event.point, { layers: vesselHitLayers });
         if (vHits.length > 0) {
-          const mmsi = String(vHits[0].properties?.mmsi || '');
+          const mmsi = propStr(vHits[0].properties?.mmsi);
           if (mmsi) {
             vtsStore.setInspect(null);
             void vtsStore.selectVessel(mmsi, { openPanel: true });
@@ -2564,42 +2607,13 @@ export default function VtsMapCanvas({ state, onChartMeta, onAskNow }: Props) {
         }
       }
 
-      // 3. 命中周边他船图标（吴淞口航线会遇他船）
+      // 4. 命中周边他船图标（吴淞口航线会遇他船）
       if (map.getLayer('vts-target-symbol')) {
         const targetHits = map.queryRenderedFeatures(event.point, { layers: ['vts-target-symbol'] });
         if (targetHits.length > 0) {
-          const tid = String(targetHits[0].properties?.id || '');
+          const tid = propStr(targetHits[0].properties?.id);
           if (tid) {
             vtsStore.patch({ selectedTargetId: tid, activePanel: 'route', routeSubTab: 'targets' });
-            return;
-          }
-        }
-      }
-
-      // 4. 命中台风筛查高亮船点（点击直接还原关键时刻与距离连线）
-      if (map.getLayer('vts-typhoon-impact-pts')) {
-        const impHits = map.queryRenderedFeatures(event.point, { layers: ['vts-typhoon-impact-pts'] });
-        if (impHits.length > 0) {
-          const p = impHits[0].properties || {};
-          const mmsi = String(p.mmsi || '');
-          const coords = impHits[0].geometry.type === 'Point' ? impHits[0].geometry.coordinates : null;
-          if (mmsi && coords && p.report_time && p.storm_lat != null && p.storm_lon != null) {
-            vtsStore.restoreTyphoonKeyMoment({
-              mmsi,
-              aisTime: String(p.report_time),
-              vesselLat: Number(coords[1]),
-              vesselLon: Number(coords[0]),
-              stormLat: Number(p.storm_lat),
-              stormLon: Number(p.storm_lon),
-              distanceNm: Number(p.distance_nm || 0),
-              r34Ratio: p.r34_ratio != null && p.r34_ratio !== 'null' ? Number(p.r34_ratio) : null,
-              stormObsTime: p.storm_obs_time ? String(p.storm_obs_time) : null,
-              label: cur.typhoonScreenMode === 'moment' ? '当前帧位置' : '最近观测时刻',
-            });
-            return;
-          }
-          if (mmsi) {
-            void vtsStore.selectVessel(mmsi, { flyIfPresent: false, openPanel: true, loadTrack: true });
             return;
           }
         }
@@ -2730,7 +2744,7 @@ export default function VtsMapCanvas({ state, onChartMeta, onAskNow }: Props) {
                 <strong>聚合区域 · {hoverTip.count} 艘</strong>
               </div>
               <div className="vts-hover-meta">
-                主力船型：{SHIP_CLASS_LABELS[hoverTip.dominantClass || ''] || hoverTip.dominantClass} · 点击放大查看单船
+                主力船型：{shipClassLabel(hoverTip.dominantClass)} · 点击放大查看单船
               </div>
             </>
           ) : hoverTip.kind === 'delta' ? (
@@ -2776,10 +2790,10 @@ export default function VtsMapCanvas({ state, onChartMeta, onAskNow }: Props) {
               <div className="vts-hover-head">
                 <i
                   className="vts-swatch-dot"
-                  style={{ background: SHIP_CLASS_COLORS[hoverTip.shipClass || ''] || '#475569' }}
+                  style={{ background: shipClassColor(hoverTip.shipClass) }}
                 />
                 <strong className="vts-mono">{hoverTip.mmsi}</strong>
-                <span>{SHIP_CLASS_LABELS[hoverTip.shipClass || ''] || hoverTip.shipClass}</span>
+                <span>{shipClassLabel(hoverTip.shipClass)}</span>
               </div>
               <div className="vts-hover-meta vts-mono">
                 <span>航速 {fmtFixed(hoverTip.speed, 1, ' kn')}</span>

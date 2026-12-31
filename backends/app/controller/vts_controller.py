@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Callable
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Query, Request
@@ -15,6 +16,15 @@ from ..repository.spatial_repo import SpatialRepository
 from ..repository.weather_repo import WeatherRepository
 
 router = APIRouter(prefix="/api/vts", tags=["VTS Situation"])
+_GRID_METRIC_PATTERN = "^(density|activity_hours|distance_nm|mean_speed)$"
+
+
+async def _run_validated[T](func: Callable[..., T], /, *args: Any, **kwargs: Any) -> T:
+    """在工作线程执行仓储查询，并将业务参数 ValueError 统一转换为 HTTP 422。"""
+    try:
+        return await asyncio.to_thread(func, *args, **kwargs)
+    except ValueError as exc:
+        raise AppError(ErrorCode.VALIDATION_FAILED, str(exc)) from None
 
 
 class VesselExposureCompareRequest(BaseModel):
@@ -38,41 +48,64 @@ class SpatialAreaSpec(BaseModel):
     circle: list[float] | None = None  # [lon, lat, radius_nm]
 
 
-class ComparePeriodsRequest(BaseModel):
+class SpatialCommonFilters(BaseModel):
+    cell_deg: float = Field(default=0.1, ge=0.02, le=1.0)
+    ship_types: list[str] | None = None
+    statuses: list[str] | None = None
+    min_speed: float | None = Field(default=None, ge=0.0, le=80.0)
+    max_speed: float | None = Field(default=None, ge=0.0, le=80.0)
+    gap_minutes: int = Field(default=30, ge=5, le=360)
+
+    def common_kwargs(self) -> dict[str, Any]:
+        return {
+            "cell_deg": self.cell_deg,
+            "ship_types": self.ship_types,
+            "statuses": self.statuses,
+            "min_speed": self.min_speed,
+            "max_speed": self.max_speed,
+            "gap_minutes": self.gap_minutes,
+        }
+
+
+class SpatialRegionFilters(SpatialCommonFilters):
+    metric: str = Field(default="density", pattern=_GRID_METRIC_PATTERN)
+    bbox: list[float] | None = None
+    polygon: list[list[float]] | None = None
+    circle: list[float] | None = None
+
+    def region_kwargs(self) -> dict[str, Any]:
+        lo_lon, lo_lat, hi_lon, hi_lat = _unpack_bbox(self.bbox)
+        return {
+            **self.common_kwargs(),
+            "metric": self.metric,
+            "min_lon": lo_lon,
+            "min_lat": lo_lat,
+            "max_lon": hi_lon,
+            "max_lat": hi_lat,
+            "polygon": self.polygon,
+            "circle": self.circle,
+        }
+
+
+class ComparePeriodsRequest(SpatialRegionFilters):
     start_a: str
     end_a: str
     start_b: str
     end_b: str
     label_a: str = "基期 A"
     label_b: str = "对比期 B"
-    cell_deg: float = Field(default=0.1, ge=0.02, le=1.0)
-    metric: str = Field(default="density", pattern="^(density|activity_hours|distance_nm|mean_speed)$")
-    bbox: list[float] | None = None
-    polygon: list[list[float]] | None = None
-    circle: list[float] | None = None
-    ship_types: list[str] | None = None
-    statuses: list[str] | None = None
-    min_speed: float | None = Field(default=None, ge=0.0, le=80.0)
-    max_speed: float | None = Field(default=None, ge=0.0, le=80.0)
-    gap_minutes: int = Field(default=30, ge=5, le=360)
 
 
-class CompareAreasRequest(BaseModel):
+class CompareAreasRequest(SpatialCommonFilters):
     area_a: SpatialAreaSpec
     area_b: SpatialAreaSpec
     start_time: str | None = None
     end_time: str | None = None
-    cell_deg: float = Field(default=0.1, ge=0.02, le=1.0)
-    ship_types: list[str] | None = None
-    statuses: list[str] | None = None
-    min_speed: float | None = Field(default=None, ge=0.0, le=80.0)
-    max_speed: float | None = Field(default=None, ge=0.0, le=80.0)
-    gap_minutes: int = Field(default=30, ge=5, le=360)
     dwell_speed_kn: float = Field(default=1.0, ge=0.0, le=10.0)
     min_dwell_minutes: int = Field(default=30, ge=5, le=1440)
 
 
-class CompareTyphoonRequest(BaseModel):
+class CompareTyphoonRequest(SpatialRegionFilters):
     storm: str = Field(min_length=1)
     stage_hours: int = Field(default=48, ge=12, le=168)
     before_start: str | None = None
@@ -81,16 +114,6 @@ class CompareTyphoonRequest(BaseModel):
     during_end: str | None = None
     after_start: str | None = None
     after_end: str | None = None
-    cell_deg: float = Field(default=0.1, ge=0.02, le=1.0)
-    metric: str = Field(default="density", pattern="^(density|activity_hours|distance_nm|mean_speed)$")
-    bbox: list[float] | None = None
-    polygon: list[list[float]] | None = None
-    circle: list[float] | None = None
-    ship_types: list[str] | None = None
-    statuses: list[str] | None = None
-    min_speed: float | None = Field(default=None, ge=0.0, le=80.0)
-    max_speed: float | None = Field(default=None, ge=0.0, le=80.0)
-    gap_minutes: int = Field(default=30, ge=5, le=360)
 
 # 精选重点港口预设（匹配本地 2023-06~07 闽台及华东沿海 AIS 数据覆盖区）
 PORT_PRESETS: list[dict[str, Any]] = [
@@ -138,12 +161,11 @@ def _parse_circle_params(
     circle_lat: float | None,
     circle_radius_nm: float | None,
 ) -> tuple[float, float, float] | None:
-    vals = (circle_lon, circle_lat, circle_radius_nm)
-    if all(v is None for v in vals):
+    if circle_lon is None and circle_lat is None and circle_radius_nm is None:
         return None
-    if any(v is None for v in vals):
+    if circle_lon is None or circle_lat is None or circle_radius_nm is None:
         raise ValueError("circle_lon、circle_lat、circle_radius_nm 必须同时提供")
-    return (float(circle_lon), float(circle_lat), float(circle_radius_nm))  # type: ignore[arg-type]
+    return (float(circle_lon), float(circle_lat), float(circle_radius_nm))
 
 
 def _split_csv_param(raw: str | None) -> list[str] | None:
@@ -176,6 +198,63 @@ def _parse_polygon_param(raw: str | None) -> list[list[float]] | None:
             raise ValueError("polygon 顶点格式应为 lon,lat;lon,lat;...")
         pts.append([float(pair[0]), float(pair[1])])
     return pts or None
+
+
+def _parse_shape_query(
+    polygon: str | None,
+    circle_lon: float | None,
+    circle_lat: float | None,
+    circle_radius_nm: float | None,
+) -> tuple[list[list[float]] | None, tuple[float, float, float] | None]:
+    try:
+        return _parse_polygon_param(polygon), _parse_circle_params(circle_lon, circle_lat, circle_radius_nm)
+    except ValueError as exc:
+        raise AppError(ErrorCode.VALIDATION_FAILED, str(exc)) from None
+
+
+def _spatial_filter_params(
+    start_time: str | None = None,
+    end_time: str | None = None,
+    min_lon: float | None = None,
+    min_lat: float | None = None,
+    max_lon: float | None = None,
+    max_lat: float | None = None,
+    polygon: str | None = None,
+    circle_lon: float | None = None,
+    circle_lat: float | None = None,
+    circle_radius_nm: float | None = None,
+    ship_types: str | None = None,
+    statuses: str | None = None,
+    min_speed: Annotated[float | None, Query(ge=0.0, le=80.0)] = None,
+    max_speed: Annotated[float | None, Query(ge=0.0, le=80.0)] = None,
+    gap_minutes: Annotated[int, Query(ge=5, le=360)] = 30,
+) -> dict[str, Any]:
+    poly_pts, circle_val = _parse_shape_query(polygon, circle_lon, circle_lat, circle_radius_nm)
+    return {
+        "start_time": start_time,
+        "end_time": end_time,
+        "min_lon": min_lon,
+        "min_lat": min_lat,
+        "max_lon": max_lon,
+        "max_lat": max_lat,
+        "polygon": poly_pts,
+        "circle": circle_val,
+        "ship_types": _split_csv_param(ship_types),
+        "statuses": _split_csv_param(statuses),
+        "min_speed": min_speed,
+        "max_speed": max_speed,
+        "gap_minutes": gap_minutes,
+    }
+
+
+SpatialFiltersDep = Annotated[dict[str, Any], Depends(_spatial_filter_params)]
+
+
+def _parse_mmsi(raw: str) -> int:
+    try:
+        return int(raw.strip())
+    except ValueError as exc:
+        raise AppError(ErrorCode.VALIDATION_FAILED, str(exc)) from None
 
 
 @router.get("/coverage")
@@ -288,34 +367,32 @@ async def get_ais_snapshot(
     page: Annotated[int, Query(ge=1, le=10000)] = 1,
     page_size: Annotated[int, Query(ge=1, le=200)] = 25,
 ) -> dict[str, Any]:
-    try:
-        return await asyncio.to_thread(
-            ais.query_vessel_snapshot,
-            at_time=at_time,
-            max_age_min=max_age_min,
-            min_lon=min_lon,
-            min_lat=min_lat,
-            max_lon=max_lon,
-            max_lat=max_lat,
-            polygon=_parse_polygon_param(polygon),
-            circle=_parse_circle_params(circle_lon, circle_lat, circle_radius_nm),
-            ship_types=_split_csv_param(ship_types),
-            statuses=_split_csv_param(statuses),
-            min_speed=min_speed,
-            max_speed=max_speed,
-            include_missing_speed=include_missing_speed,
-            min_draught=min_draught,
-            max_draught=max_draught,
-            include_missing_draught=include_missing_draught,
-            mmsi_query=mmsi,
-            zoom=zoom,
-            render_mode=render_mode,
-            sort_by=sort_by,
-            page=page,
-            page_size=page_size,
-        )
-    except ValueError as exc:
-        raise AppError(ErrorCode.VALIDATION_FAILED, str(exc)) from None
+    poly_pts, circle_val = _parse_shape_query(polygon, circle_lon, circle_lat, circle_radius_nm)
+    return await _run_validated(
+        ais.query_vessel_snapshot,
+        at_time=at_time,
+        max_age_min=max_age_min,
+        min_lon=min_lon,
+        min_lat=min_lat,
+        max_lon=max_lon,
+        max_lat=max_lat,
+        polygon=poly_pts,
+        circle=circle_val,
+        ship_types=_split_csv_param(ship_types),
+        statuses=_split_csv_param(statuses),
+        min_speed=min_speed,
+        max_speed=max_speed,
+        include_missing_speed=include_missing_speed,
+        min_draught=min_draught,
+        max_draught=max_draught,
+        include_missing_draught=include_missing_draught,
+        mmsi_query=mmsi,
+        zoom=zoom,
+        render_mode=render_mode,
+        sort_by=sort_by,
+        page=page,
+        page_size=page_size,
+    )
 
 
 @router.get("/ais/vessel/{mmsi}")
@@ -325,16 +402,12 @@ async def get_ais_vessel_detail(
     at_time: str | None = None,
     max_age_min: Annotated[int, Query(ge=1, le=240)] = 15,
 ) -> dict[str, Any]:
-    try:
-        mmsi_int = int(mmsi.strip())
-        return await asyncio.to_thread(
-            ais.get_vessel_detail,
-            mmsi_int,
-            at_time=at_time,
-            max_age_min=max_age_min,
-        )
-    except ValueError as exc:
-        raise AppError(ErrorCode.VALIDATION_FAILED, str(exc)) from None
+    return await _run_validated(
+        ais.get_vessel_detail,
+        _parse_mmsi(mmsi),
+        at_time=at_time,
+        max_age_min=max_age_min,
+    )
 
 
 @router.get("/ais/area")
@@ -361,30 +434,28 @@ async def query_ais_period_area(
     page: Annotated[int, Query(ge=1, le=10000)] = 1,
     page_size: Annotated[int, Query(ge=1, le=200)] = 25,
 ) -> dict[str, Any]:
-    try:
-        return await asyncio.to_thread(
-            ais.query_period_area,
-            min_lon,
-            max_lon,
-            min_lat,
-            max_lat,
-            polygon=_parse_polygon_param(polygon),
-            circle=_parse_circle_params(circle_lon, circle_lat, circle_radius_nm),
-            start_time=start_time,
-            end_time=end_time,
-            ship_types=_split_csv_param(ship_types),
-            statuses=_split_csv_param(statuses),
-            min_speed=min_speed,
-            max_speed=max_speed,
-            include_missing_speed=include_missing_speed,
-            min_draught=min_draught,
-            max_draught=max_draught,
-            include_missing_draught=include_missing_draught,
-            page=page,
-            page_size=page_size,
-        )
-    except ValueError as exc:
-        raise AppError(ErrorCode.VALIDATION_FAILED, str(exc)) from None
+    poly_pts, circle_val = _parse_shape_query(polygon, circle_lon, circle_lat, circle_radius_nm)
+    return await _run_validated(
+        ais.query_period_area,
+        min_lon,
+        max_lon,
+        min_lat,
+        max_lat,
+        polygon=poly_pts,
+        circle=circle_val,
+        start_time=start_time,
+        end_time=end_time,
+        ship_types=_split_csv_param(ship_types),
+        statuses=_split_csv_param(statuses),
+        min_speed=min_speed,
+        max_speed=max_speed,
+        include_missing_speed=include_missing_speed,
+        min_draught=min_draught,
+        max_draught=max_draught,
+        include_missing_draught=include_missing_draught,
+        page=page,
+        page_size=page_size,
+    )
 
 
 @router.get("/ais/track/{mmsi}")
@@ -396,17 +467,14 @@ async def get_ais_vessel_track(
     gap_minutes: Annotated[float, Query(ge=1.0, le=720.0)] = 30.0,
     limit: Annotated[int, Query(ge=10, le=1000)] = 400,
 ) -> dict[str, Any]:
-    try:
-        return await asyncio.to_thread(
-            ais.get_vessel_track_v2,
-            int(mmsi.strip()),
-            start_time=start_time,
-            end_time=end_time,
-            limit=limit,
-            gap_minutes=gap_minutes,
-        )
-    except ValueError as exc:
-        raise AppError(ErrorCode.VALIDATION_FAILED, str(exc)) from None
+    return await _run_validated(
+        ais.get_vessel_track_v2,
+        _parse_mmsi(mmsi),
+        start_time=start_time,
+        end_time=end_time,
+        limit=limit,
+        gap_minutes=gap_minutes,
+    )
 
 
 @router.get("/weather/era5/field")
@@ -421,20 +489,17 @@ async def get_era5_weather_field(
     max_dim: Annotated[int, Query(ge=16, le=160)] = 84,
     arrow_target: Annotated[int, Query(ge=6, le=28)] = 16,
 ) -> dict[str, Any]:
-    try:
-        return await asyncio.to_thread(
-            weather.get_era5_field,
-            field,
-            at_time,
-            min_lon=min_lon,
-            min_lat=min_lat,
-            max_lon=max_lon,
-            max_lat=max_lat,
-            max_dim=max_dim,
-            arrow_target=arrow_target,
-        )
-    except ValueError as exc:
-        raise AppError(ErrorCode.VALIDATION_FAILED, str(exc)) from None
+    return await _run_validated(
+        weather.get_era5_field,
+        field,
+        at_time,
+        min_lon=min_lon,
+        min_lat=min_lat,
+        max_lon=max_lon,
+        max_lat=max_lat,
+        max_dim=max_dim,
+        arrow_target=arrow_target,
+    )
 
 
 @router.get("/weather/era5/point")
@@ -444,10 +509,7 @@ async def get_era5_weather_point(
     lon: Annotated[float, Query(ge=-180.0, le=180.0)],
     at_time: str = "2023-07-26 12:00:00",
 ) -> dict[str, Any]:
-    try:
-        return await asyncio.to_thread(weather.get_era5_point, lat, lon, at_time)
-    except ValueError as exc:
-        raise AppError(ErrorCode.VALIDATION_FAILED, str(exc)) from None
+    return await _run_validated(weather.get_era5_point, lat, lon, at_time)
 
 
 def _optional_ais_repo(request: Request) -> AISRepository | None:
@@ -559,43 +621,35 @@ async def screen_typhoon_vessels(
 ) -> dict[str, Any]:
     """B20-B24: 台风影响船舶筛查（明确区分当前帧 moment 与期间去重 period，支持 R34/R50/R64 风圈与半径、全量计数及分页）。"""
     ais = _optional_ais_repo(request)
-    try:
-        if mode == "moment":
-            if not at_time:
-                raise ValueError("当前帧筛查 (mode=moment) 必须提供 at_time（UTC）")
-            return await asyncio.to_thread(
-                weather.screen_typhoon_vessels_moment,
-                storm.strip(),
-                at_time,
-                filter_mode=filter_mode,
-                max_distance_nm=max_distance_nm,
-                max_age_min=max_age_min,
-                ship_types=_split_csv_param(ship_types),
-                statuses=_split_csv_param(statuses),
-                min_speed=min_speed,
-                max_speed=max_speed,
-                page=page,
-                page_size=page_size,
-                ais_repo=ais,
-            )
-        return await asyncio.to_thread(
-            weather.screen_typhoon_vessels_period,
+    common_kwargs = {
+        "filter_mode": filter_mode,
+        "max_distance_nm": max_distance_nm,
+        "ship_types": _split_csv_param(ship_types),
+        "statuses": _split_csv_param(statuses),
+        "min_speed": min_speed,
+        "max_speed": max_speed,
+        "page": page,
+        "page_size": page_size,
+        "ais_repo": ais,
+    }
+    if mode == "moment":
+        if not at_time:
+            raise AppError(ErrorCode.VALIDATION_FAILED, "当前帧筛查 (mode=moment) 必须提供 at_time（UTC）")
+        return await _run_validated(
+            weather.screen_typhoon_vessels_moment,
             storm.strip(),
-            filter_mode=filter_mode,
-            max_distance_nm=max_distance_nm,
-            start_time=start_time,
-            end_time=end_time,
-            ship_types=_split_csv_param(ship_types),
-            statuses=_split_csv_param(statuses),
-            min_speed=min_speed,
-            max_speed=max_speed,
-            gap_minutes=gap_minutes,
-            page=page,
-            page_size=page_size,
-            ais_repo=ais,
+            at_time,
+            max_age_min=max_age_min,
+            **common_kwargs,
         )
-    except ValueError as exc:
-        raise AppError(ErrorCode.VALIDATION_FAILED, str(exc)) from None
+    return await _run_validated(
+        weather.screen_typhoon_vessels_period,
+        storm.strip(),
+        start_time=start_time,
+        end_time=end_time,
+        gap_minutes=gap_minutes,
+        **common_kwargs,
+    )
 
 
 @router.get("/weather/vessel-exposure/{mmsi}")
@@ -612,22 +666,18 @@ async def get_vessel_along_track_exposure(
     swh_threshold_m: Annotated[float, Query(ge=0.5, le=20.0)] = 4.0,
 ) -> dict[str, Any]:
     """B13-B19: 单船沿途 ERA5 风速/波高/涌浪时空匹配 + 台风中心距离与风圈比序列 + 缺报不累计的暴露统计。"""
-    ais = _optional_ais_repo(request)
-    try:
-        return await asyncio.to_thread(
-            weather.analyze_vessel_along_track_weather,
-            mmsi.strip(),
-            start_time=start_time,
-            end_time=end_time,
-            storm=storm.strip() if storm and storm.strip() else None,
-            gap_minutes=gap_minutes,
-            max_points=max_points,
-            wind_threshold_kt=wind_threshold_kt,
-            swh_threshold_m=swh_threshold_m,
-            ais_repo=ais,
-        )
-    except ValueError as exc:
-        raise AppError(ErrorCode.VALIDATION_FAILED, str(exc)) from None
+    return await _run_validated(
+        weather.analyze_vessel_along_track_weather,
+        mmsi.strip(),
+        start_time=start_time,
+        end_time=end_time,
+        storm=storm.strip() if storm and storm.strip() else None,
+        gap_minutes=gap_minutes,
+        max_points=max_points,
+        wind_threshold_kt=wind_threshold_kt,
+        swh_threshold_m=swh_threshold_m,
+        ais_repo=_optional_ais_repo(request),
+    )
 
 
 @router.post("/weather/vessels-compare")
@@ -637,180 +687,66 @@ async def compare_vessels_weather_exposure(
     weather: WeatherDep,
 ) -> dict[str, Any]:
     """B25: 同一台风与同一时间窗下多船航行与风浪/风圈暴露对比。"""
-    ais = _optional_ais_repo(request)
-    try:
-        return await asyncio.to_thread(
-            weather.compare_vessels_exposure,
-            payload.mmsis,
-            start_time=payload.start_time,
-            end_time=payload.end_time,
-            storm=payload.storm.strip() if payload.storm and payload.storm.strip() else None,
-            gap_minutes=payload.gap_minutes,
-            wind_threshold_kt=payload.wind_threshold_kt,
-            swh_threshold_m=payload.swh_threshold_m,
-            ais_repo=ais,
-        )
-    except ValueError as exc:
-        raise AppError(ErrorCode.VALIDATION_FAILED, str(exc)) from None
+    return await _run_validated(
+        weather.compare_vessels_exposure,
+        payload.mmsis,
+        start_time=payload.start_time,
+        end_time=payload.end_time,
+        storm=payload.storm.strip() if payload.storm and payload.storm.strip() else None,
+        gap_minutes=payload.gap_minutes,
+        wind_threshold_kt=payload.wind_threshold_kt,
+        swh_threshold_m=payload.swh_threshold_m,
+        ais_repo=_optional_ais_repo(request),
+    )
 
 
 @router.get("/spatial/grid")
 async def get_spatial_grid(
     spatial: SpatialDep,
-    start_time: str | None = None,
-    end_time: str | None = None,
+    filters: SpatialFiltersDep,
     cell_deg: Annotated[float, Query(ge=0.02, le=1.0)] = 0.1,
-    metric: Annotated[str, Query(pattern="^(density|activity_hours|distance_nm|mean_speed)$")] = "density",
-    min_lon: float | None = None,
-    min_lat: float | None = None,
-    max_lon: float | None = None,
-    max_lat: float | None = None,
-    polygon: str | None = None,
-    circle_lon: float | None = None,
-    circle_lat: float | None = None,
-    circle_radius_nm: float | None = None,
-    ship_types: str | None = None,
-    statuses: str | None = None,
-    min_speed: Annotated[float | None, Query(ge=0.0, le=80.0)] = None,
-    max_speed: Annotated[float | None, Query(ge=0.0, le=80.0)] = None,
-    gap_minutes: Annotated[int, Query(ge=5, le=360)] = 30,
+    metric: Annotated[str, Query(pattern=_GRID_METRIC_PATTERN)] = "density",
 ) -> dict[str, Any]:
     """C01-C05: 固定地理网格空间统计（去重船数/活动船时/航行距离/时间加权平均航速/船型分布）。"""
-    try:
-        return await asyncio.to_thread(
-            spatial.query_spatial_grid,
-            start_time=start_time,
-            end_time=end_time,
-            cell_deg=cell_deg,
-            metric=metric,
-            min_lon=min_lon,
-            min_lat=min_lat,
-            max_lon=max_lon,
-            max_lat=max_lat,
-            polygon=_parse_polygon_param(polygon),
-            circle=_parse_circle_params(circle_lon, circle_lat, circle_radius_nm),
-            ship_types=_split_csv_param(ship_types),
-            statuses=_split_csv_param(statuses),
-            min_speed=min_speed,
-            max_speed=max_speed,
-            gap_minutes=gap_minutes,
-        )
-    except ValueError as exc:
-        raise AppError(ErrorCode.VALIDATION_FAILED, str(exc)) from None
+    return await _run_validated(spatial.query_spatial_grid, cell_deg=cell_deg, metric=metric, **filters)
 
 
 @router.get("/spatial/grid/cell")
 async def get_spatial_grid_cell_detail(
     spatial: SpatialDep,
+    filters: SpatialFiltersDep,
     gx: int,
     gy: int,
-    start_time: str | None = None,
-    end_time: str | None = None,
     cell_deg: Annotated[float, Query(ge=0.02, le=1.0)] = 0.1,
-    min_lon: float | None = None,
-    min_lat: float | None = None,
-    max_lon: float | None = None,
-    max_lat: float | None = None,
-    polygon: str | None = None,
-    circle_lon: float | None = None,
-    circle_lat: float | None = None,
-    circle_radius_nm: float | None = None,
-    ship_types: str | None = None,
-    statuses: str | None = None,
-    min_speed: Annotated[float | None, Query(ge=0.0, le=80.0)] = None,
-    max_speed: Annotated[float | None, Query(ge=0.0, le=80.0)] = None,
-    gap_minutes: Annotated[int, Query(ge=5, le=360)] = 30,
     page: Annotated[int, Query(ge=1, le=5000)] = 1,
     page_size: Annotated[int, Query(ge=1, le=200)] = 20,
 ) -> dict[str, Any]:
     """C06: 点击任意统计网格查看指标详情及与 C01 100% 同口径的去重船舶分页清单。"""
-    try:
-        return await asyncio.to_thread(
-            spatial.query_grid_cell_detail,
-            gx=gx,
-            gy=gy,
-            start_time=start_time,
-            end_time=end_time,
-            cell_deg=cell_deg,
-            min_lon=min_lon,
-            min_lat=min_lat,
-            max_lon=max_lon,
-            max_lat=max_lat,
-            polygon=_parse_polygon_param(polygon),
-            circle=_parse_circle_params(circle_lon, circle_lat, circle_radius_nm),
-            ship_types=_split_csv_param(ship_types),
-            statuses=_split_csv_param(statuses),
-            min_speed=min_speed,
-            max_speed=max_speed,
-            gap_minutes=gap_minutes,
-            page=page,
-            page_size=page_size,
-        )
-    except ValueError as exc:
-        raise AppError(ErrorCode.VALIDATION_FAILED, str(exc)) from None
+    return await _run_validated(
+        spatial.query_grid_cell_detail,
+        gx=gx,
+        gy=gy,
+        cell_deg=cell_deg,
+        page=page,
+        page_size=page_size,
+        **filters,
+    )
 
 
 @router.get("/spatial/area/trend")
 async def get_spatial_area_trend(
     spatial: SpatialDep,
+    filters: SpatialFiltersDep,
     bucket: Annotated[str, Query(pattern="^(hour|day)$")] = "hour",
-    start_time: str | None = None,
-    end_time: str | None = None,
-    min_lon: float | None = None,
-    min_lat: float | None = None,
-    max_lon: float | None = None,
-    max_lat: float | None = None,
-    polygon: str | None = None,
-    circle_lon: float | None = None,
-    circle_lat: float | None = None,
-    circle_radius_nm: float | None = None,
-    ship_types: str | None = None,
-    statuses: str | None = None,
-    min_speed: Annotated[float | None, Query(ge=0.0, le=80.0)] = None,
-    max_speed: Annotated[float | None, Query(ge=0.0, le=80.0)] = None,
-    gap_minutes: Annotated[int, Query(ge=5, le=360)] = 30,
 ) -> dict[str, Any]:
     """C12: 自定义区域（矩形/圆形/多边形）按小时/天分桶的交通时间趋势，明确区分 no_data 与真实零值。"""
-    try:
-        return await asyncio.to_thread(
-            spatial.query_area_trend,
-            bucket=bucket,
-            start_time=start_time,
-            end_time=end_time,
-            min_lon=min_lon,
-            min_lat=min_lat,
-            max_lon=max_lon,
-            max_lat=max_lat,
-            polygon=_parse_polygon_param(polygon),
-            circle=_parse_circle_params(circle_lon, circle_lat, circle_radius_nm),
-            ship_types=_split_csv_param(ship_types),
-            statuses=_split_csv_param(statuses),
-            min_speed=min_speed,
-            max_speed=max_speed,
-            gap_minutes=gap_minutes,
-        )
-    except ValueError as exc:
-        raise AppError(ErrorCode.VALIDATION_FAILED, str(exc)) from None
+    return await _run_validated(spatial.query_area_trend, bucket=bucket, **filters)
 
 
 @router.get("/spatial/area/flow-dwell")
 async def get_spatial_area_flow_dwell(
     spatial: SpatialDep,
-    start_time: str | None = None,
-    end_time: str | None = None,
-    min_lon: float | None = None,
-    min_lat: float | None = None,
-    max_lon: float | None = None,
-    max_lat: float | None = None,
-    polygon: str | None = None,
-    circle_lon: float | None = None,
-    circle_lat: float | None = None,
-    circle_radius_nm: float | None = None,
-    ship_types: str | None = None,
-    statuses: str | None = None,
-    min_speed: Annotated[float | None, Query(ge=0.0, le=80.0)] = None,
-    max_speed: Annotated[float | None, Query(ge=0.0, le=80.0)] = None,
-    gap_minutes: Annotated[int, Query(ge=5, le=360)] = 30,
+    filters: SpatialFiltersDep,
     dwell_speed_kn: Annotated[float, Query(ge=0.0, le=10.0)] = 1.0,
     min_dwell_minutes: Annotated[int, Query(ge=5, le=1440)] = 30,
     sort_by: Annotated[str, Query(pattern="^(dwell_desc|inside_desc|entries_desc)$")] = "dwell_desc",
@@ -818,86 +754,42 @@ async def get_spatial_area_flow_dwell(
     page_size: Annotated[int, Query(ge=1, le=200)] = 20,
 ) -> dict[str, Any]:
     """C10-C11: 自定义研究海域进入/离开/通过统计与停留时长/停留船舶分析。"""
-    try:
-        return await asyncio.to_thread(
-            spatial.query_area_flow_dwell,
-            start_time=start_time,
-            end_time=end_time,
-            min_lon=min_lon,
-            min_lat=min_lat,
-            max_lon=max_lon,
-            max_lat=max_lat,
-            polygon=_parse_polygon_param(polygon),
-            circle=_parse_circle_params(circle_lon, circle_lat, circle_radius_nm),
-            ship_types=_split_csv_param(ship_types),
-            statuses=_split_csv_param(statuses),
-            min_speed=min_speed,
-            max_speed=max_speed,
-            gap_minutes=gap_minutes,
-            dwell_speed_kn=dwell_speed_kn,
-            min_dwell_minutes=min_dwell_minutes,
-            sort_by=sort_by,
-            page=page,
-            page_size=page_size,
-        )
-    except ValueError as exc:
-        raise AppError(ErrorCode.VALIDATION_FAILED, str(exc)) from None
+    return await _run_validated(
+        spatial.query_area_flow_dwell,
+        dwell_speed_kn=dwell_speed_kn,
+        min_dwell_minutes=min_dwell_minutes,
+        sort_by=sort_by,
+        page=page,
+        page_size=page_size,
+        **filters,
+    )
 
 
 @router.get("/spatial/area/report")
 async def get_spatial_area_report(
     spatial: SpatialDep,
+    filters: SpatialFiltersDep,
     area_name: str = "自定义研究海域",
-    start_time: str | None = None,
-    end_time: str | None = None,
-    min_lon: float | None = None,
-    min_lat: float | None = None,
-    max_lon: float | None = None,
-    max_lat: float | None = None,
-    polygon: str | None = None,
-    circle_lon: float | None = None,
-    circle_lat: float | None = None,
-    circle_radius_nm: float | None = None,
-    ship_types: str | None = None,
-    statuses: str | None = None,
-    min_speed: Annotated[float | None, Query(ge=0.0, le=80.0)] = None,
-    max_speed: Annotated[float | None, Query(ge=0.0, le=80.0)] = None,
-    gap_minutes: Annotated[int, Query(ge=5, le=360)] = 30,
     dwell_speed_kn: Annotated[float, Query(ge=0.0, le=10.0)] = 1.0,
     min_dwell_minutes: Annotated[int, Query(ge=5, le=1440)] = 30,
     cell_deg: Annotated[float, Query(ge=0.02, le=1.0)] = 0.1,
 ) -> dict[str, Any]:
     """C13: 一键生成自定义区域分析报告（汇总统计、进出停留、趋势、空间热点与可下载 Markdown）。"""
-    try:
-        return await asyncio.to_thread(
-            spatial.generate_area_report,
-            area_name=area_name.strip()[:60] or "自定义研究海域",
-            start_time=start_time,
-            end_time=end_time,
-            min_lon=min_lon,
-            min_lat=min_lat,
-            max_lon=max_lon,
-            max_lat=max_lat,
-            polygon=_parse_polygon_param(polygon),
-            circle=_parse_circle_params(circle_lon, circle_lat, circle_radius_nm),
-            ship_types=_split_csv_param(ship_types),
-            statuses=_split_csv_param(statuses),
-            min_speed=min_speed,
-            max_speed=max_speed,
-            gap_minutes=gap_minutes,
-            dwell_speed_kn=dwell_speed_kn,
-            min_dwell_minutes=min_dwell_minutes,
-            cell_deg=cell_deg,
-        )
-    except ValueError as exc:
-        raise AppError(ErrorCode.VALIDATION_FAILED, str(exc)) from None
+    return await _run_validated(
+        spatial.generate_area_report,
+        area_name=area_name.strip()[:60] or "自定义研究海域",
+        dwell_speed_kn=dwell_speed_kn,
+        min_dwell_minutes=min_dwell_minutes,
+        cell_deg=cell_deg,
+        **filters,
+    )
 
 
 def _unpack_bbox(bbox: list[float] | None) -> tuple[float | None, float | None, float | None, float | None]:
     if not bbox:
         return None, None, None, None
     if len(bbox) != 4:
-        raise ValueError("bbox 必须为 [min_lon, min_lat, max_lon, max_lat]")
+        raise AppError(ErrorCode.VALIDATION_FAILED, "bbox 必须为 [min_lon, min_lat, max_lon, max_lat]")
     return float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3])
 
 
@@ -907,32 +799,16 @@ async def compare_spatial_periods(
     spatial: SpatialDep,
 ) -> dict[str, Any]:
     """C14 + C16 + C18: 同海域双时段对比、逐格密度增减热力图与航路空间偏移分析。"""
-    try:
-        lo_lon, lo_lat, hi_lon, hi_lat = _unpack_bbox(payload.bbox)
-        return await asyncio.to_thread(
-            spatial.compare_periods,
-            start_a=payload.start_a,
-            end_a=payload.end_a,
-            start_b=payload.start_b,
-            end_b=payload.end_b,
-            label_a=payload.label_a,
-            label_b=payload.label_b,
-            cell_deg=payload.cell_deg,
-            metric=payload.metric,
-            min_lon=lo_lon,
-            min_lat=lo_lat,
-            max_lon=hi_lon,
-            max_lat=hi_lat,
-            polygon=payload.polygon,
-            circle=payload.circle,
-            ship_types=payload.ship_types,
-            statuses=payload.statuses,
-            min_speed=payload.min_speed,
-            max_speed=payload.max_speed,
-            gap_minutes=payload.gap_minutes,
-        )
-    except ValueError as exc:
-        raise AppError(ErrorCode.VALIDATION_FAILED, str(exc)) from None
+    return await _run_validated(
+        spatial.compare_periods,
+        start_a=payload.start_a,
+        end_a=payload.end_a,
+        start_b=payload.start_b,
+        end_b=payload.end_b,
+        label_a=payload.label_a,
+        label_b=payload.label_b,
+        **payload.region_kwargs(),
+    )
 
 
 @router.post("/spatial/compare/areas")
@@ -941,24 +817,16 @@ async def compare_spatial_areas(
     spatial: SpatialDep,
 ) -> dict[str, Any]:
     """C15: 同一 UTC 时段下双区域交通对比（含面积归一化密度强度、进出与停留统计）。"""
-    try:
-        return await asyncio.to_thread(
-            spatial.compare_areas,
-            area_a=payload.area_a.model_dump(exclude_none=True),
-            area_b=payload.area_b.model_dump(exclude_none=True),
-            start_time=payload.start_time,
-            end_time=payload.end_time,
-            cell_deg=payload.cell_deg,
-            ship_types=payload.ship_types,
-            statuses=payload.statuses,
-            min_speed=payload.min_speed,
-            max_speed=payload.max_speed,
-            gap_minutes=payload.gap_minutes,
-            dwell_speed_kn=payload.dwell_speed_kn,
-            min_dwell_minutes=payload.min_dwell_minutes,
-        )
-    except ValueError as exc:
-        raise AppError(ErrorCode.VALIDATION_FAILED, str(exc)) from None
+    return await _run_validated(
+        spatial.compare_areas,
+        area_a=payload.area_a.model_dump(exclude_none=True),
+        area_b=payload.area_b.model_dump(exclude_none=True),
+        start_time=payload.start_time,
+        end_time=payload.end_time,
+        dwell_speed_kn=payload.dwell_speed_kn,
+        min_dwell_minutes=payload.min_dwell_minutes,
+        **payload.common_kwargs(),
+    )
 
 
 @router.post("/spatial/compare/typhoon")
@@ -968,32 +836,16 @@ async def compare_spatial_typhoon_stages(
     weather: WeatherDep,
 ) -> dict[str, Any]:
     """C17 + C16 + C18: 台风影响前/中/后三阶段交通对比、密度增减图与航路偏移分析。"""
-    try:
-        lo_lon, lo_lat, hi_lon, hi_lat = _unpack_bbox(payload.bbox)
-        bw = (payload.before_start, payload.before_end) if (payload.before_start and payload.before_end) else None
-        dw = (payload.during_start, payload.during_end) if (payload.during_start and payload.during_end) else None
-        aw = (payload.after_start, payload.after_end) if (payload.after_start and payload.after_end) else None
-        return await asyncio.to_thread(
-            spatial.compare_typhoon_stages,
-            storm=payload.storm.strip(),
-            weather_repo=weather,
-            stage_hours=payload.stage_hours,
-            before_window=bw,
-            during_window=dw,
-            after_window=aw,
-            cell_deg=payload.cell_deg,
-            metric=payload.metric,
-            min_lon=lo_lon,
-            min_lat=lo_lat,
-            max_lon=hi_lon,
-            max_lat=hi_lat,
-            polygon=payload.polygon,
-            circle=payload.circle,
-            ship_types=payload.ship_types,
-            statuses=payload.statuses,
-            min_speed=payload.min_speed,
-            max_speed=payload.max_speed,
-            gap_minutes=payload.gap_minutes,
-        )
-    except ValueError as exc:
-        raise AppError(ErrorCode.VALIDATION_FAILED, str(exc)) from None
+    bw = (payload.before_start, payload.before_end) if (payload.before_start and payload.before_end) else None
+    dw = (payload.during_start, payload.during_end) if (payload.during_start and payload.during_end) else None
+    aw = (payload.after_start, payload.after_end) if (payload.after_start and payload.after_end) else None
+    return await _run_validated(
+        spatial.compare_typhoon_stages,
+        storm=payload.storm.strip(),
+        weather_repo=weather,
+        stage_hours=payload.stage_hours,
+        before_window=bw,
+        during_window=dw,
+        after_window=aw,
+        **payload.region_kwargs(),
+    )
