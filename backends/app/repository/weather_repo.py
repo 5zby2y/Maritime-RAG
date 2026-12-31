@@ -1226,119 +1226,6 @@ class WeatherRepository:
             "timeline": timeline,
         }
 
-    def query_typhoon_impact(
-        self,
-        storm: str,
-        *,
-        year: int | None = None,
-        max_distance_nm: float = 200.0,
-        start_time: str | None = None,
-        end_time: str | None = None,
-        ship_type: str | None = None,
-        in_port: int | None = None,
-        limit: int = 50,
-    ) -> dict[str, Any]:
-        """动态将台风路径与纯 AIS 轨迹按 UTC 时间对齐（ASOF JOIN），计算受影响船舶。"""
-        if not 1 <= max_distance_nm <= 500:
-            raise ValueError("max_distance_nm 必须在 1 到 500 海里之间")
-        if not 1 <= limit <= 200:
-            raise ValueError("limit 必须在 1 到 200 之间")
-        if in_port is not None and in_port not in (0, 1):
-            raise ValueError("in_port 必须是 0（在航/开阔海）或 1（在港）")
-        t_start = parse_utc_timestamp(start_time, "start_time")
-        t_end = parse_utc_timestamp(end_time, "end_time")
-        if t_start and t_end and t_start > t_end:
-            raise ValueError("start_time 不能晚于 end_time")
-
-        with self._duckdb_conn(include_ais=True) as conn:
-            info = self._resolve_storm(conn, storm, year)
-            storm_t0, storm_t1 = datetime.fromisoformat(str(info["start_time"])), datetime.fromisoformat(str(info["end_time"]))
-            win_start = max(storm_t0, t_start) if t_start else storm_t0
-            win_end = min(storm_t1, t_end) if t_end else storm_t1
-            storm_meta = {k: info[k] for k in _STORM_KEYS}
-            if win_start > win_end:
-                return {
-                    "timezone": "UTC",
-                    "storm": storm_meta,
-                    "max_distance_nm": max_distance_nm,
-                    "impact_summary": [],
-                    "returned_vessels": 0,
-                    "closest_vessels": [],
-                }
-
-            pad_deg = max_distance_nm / 60.0 + 2.0
-            min_lat, max_lat = max(-90.0, float(info["min_lat"]) - pad_deg), min(90.0, float(info["max_lat"]) + pad_deg)
-            lon_pad = pad_deg / max(math.cos(math.radians(min(89.0, max(abs(min_lat), abs(max_lat))))), 0.1)
-            ais_conds = [
-                "updatetime BETWEEN CAST($win_start AS TIMESTAMP) AND CAST($win_end AS TIMESTAMP)",
-                "lat BETWEEN $min_lat AND $max_lat",
-                "lon BETWEEN $min_lon AND $max_lon",
-            ]
-            params: dict[str, Any] = {
-                "sid": info["sid"],
-                "win_start": win_start.isoformat(sep=" "),
-                "win_end": win_end.isoformat(sep=" "),
-                "min_lat": min_lat,
-                "max_lat": max_lat,
-                "min_lon": float(info["min_lon"]) - lon_pad,
-                "max_lon": float(info["max_lon"]) + lon_pad,
-                "max_dist": float(max_distance_nm),
-            }
-            if ship_type:
-                ais_conds.append("lower(ship_class) = lower($ship_type)")
-                params["ship_type"] = ship_type.strip()
-            if in_port is not None:
-                ais_conds.append("port_event <> 'Open_Sea'" if in_port == 1 else "port_event = 'Open_Sea'")
-
-            conn.execute(
-                f"""CREATE TEMP TABLE _impacted AS
-                WITH storm_pts AS (
-                    SELECT obs_time, lat AS t_lat, lon AS t_lon, max_wind_kt AS t_wind_kt
-                    FROM typhoon_tracks WHERE sid = $sid ORDER BY obs_time
-                ),
-                ais_sub AS (
-                    SELECT mmsi, updatetime, lon, lat, speed, ship_class, matched_port, destination, port_event
-                    FROM ais_all WHERE {' AND '.join(ais_conds)}
-                ),
-                joined AS (
-                    SELECT a.*, s.obs_time AS storm_obs_time, s.t_wind_kt,
-                        3440.065 * 2.0 * asin(sqrt(least(1.0,
-                            pow(sin(radians(a.lat - s.t_lat) / 2.0), 2)
-                            + cos(radians(a.lat)) * cos(radians(s.t_lat))
-                            * pow(sin(radians(a.lon - s.t_lon) / 2.0), 2)
-                        ))) AS dist_nm
-                    FROM ais_sub a ASOF JOIN storm_pts s ON a.updatetime >= s.obs_time
-                    WHERE epoch(a.updatetime) - epoch(s.obs_time) <= 21600
-                )
-                SELECT * FROM joined WHERE dist_nm <= $max_dist""",
-                params,
-            )
-            stats = exec_duckdb(
-                conn,
-                "SELECT ship_class AS ship_type, CASE WHEN port_event <> 'Open_Sea' THEN 1 ELSE 0 END AS is_in_port, "
-                "count(DISTINCT mmsi) AS vessel_count, round(min(dist_nm), 2) AS min_distance_nm, "
-                "round(avg(speed), 2) AS avg_speed FROM _impacted GROUP BY 1, 2 ORDER BY vessel_count DESC",
-            )
-            vessels = exec_duckdb(
-                conn,
-                "SELECT mmsi, max(ship_class) AS ship_class, min(updatetime) AS first_seen, max(updatetime) AS last_seen, "
-                "round(avg(speed), 2) AS avg_speed, round(min(dist_nm), 2) AS closest_distance_nm, "
-                "round(arg_min(lat, dist_nm), 5) AS lat, round(arg_min(lon, dist_nm), 5) AS lon, "
-                "max(CASE WHEN matched_port <> 'Open_Sea' THEN matched_port END) AS matched_port, "
-                "max(destination) AS destination, max(CASE WHEN port_event <> 'Open_Sea' THEN 1 ELSE 0 END) AS was_in_port "
-                "FROM _impacted GROUP BY mmsi ORDER BY closest_distance_nm ASC LIMIT $limit",
-                {"limit": int(limit)},
-            )
-
-        return {
-            "timezone": "UTC",
-            "storm": storm_meta,
-            "max_distance_nm": max_distance_nm,
-            "impact_summary": stats,
-            "returned_vessels": len(vessels),
-            "closest_vessels": vessels,
-        }
-
     # =========================================================================
     # Round 2B (B13-B26): 真实时空覆盖校验、台风分模式/风圈筛查、单船沿途气象与多船暴露对比
     # =========================================================================
@@ -1637,6 +1524,7 @@ class WeatherRepository:
         end_time: str | None = None,
         ship_types: list[str] | None = None,
         statuses: list[str] | None = None,
+        in_port: int | None = None,
         min_speed: float | None = None,
         max_speed: float | None = None,
         gap_minutes: int = 30,
@@ -1648,6 +1536,8 @@ class WeatherRepository:
         mode_clean = (filter_mode or "r34").strip().lower()
         if mode_clean not in ("r34", "r50", "r64", "radius"):
             raise ValueError("filter_mode 必须是 r34、r50、r64 或 radius")
+        if in_port is not None and in_port not in (0, 1):
+            raise ValueError("in_port 必须是 0（在航/开阔海）或 1（在港）")
         if not 10.0 <= max_distance_nm <= 600.0:
             raise ValueError("max_distance_nm 必须在 10 到 600 海里之间")
         if not 5 <= gap_minutes <= 360:
@@ -1748,6 +1638,7 @@ class WeatherRepository:
             win_end.isoformat(sep=" "),
             norm_types,
             norm_statuses,
+            in_port,
             min_speed,
             max_speed,
             int(gap_minutes),
@@ -1802,6 +1693,8 @@ class WeatherRepository:
             if norm_types:
                 ais_conds.append("list_contains($ship_types, lower(ship_class))")
                 params["ship_types"] = list(norm_types)
+            if in_port is not None:
+                ais_conds.append("port_event <> 'Open_Sea'" if in_port == 1 else "port_event = 'Open_Sea'")
 
             extra_row_conds: list[str] = ["1 = 1"]
             if norm_statuses:

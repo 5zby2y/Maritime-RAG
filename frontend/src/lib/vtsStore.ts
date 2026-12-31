@@ -7,9 +7,12 @@ import type {
   AisPortPreset,
   AisSnapshotResponse,
   AisTrack,
-  AisVessel,
   AisVesselDetail,
   AnalysisRectState,
+  AreaCompareResponse,
+  AreaFlowDwellResponse,
+  AreaReportResponse,
+  AreaTrendResponse,
   BasemapStyle,
   BottomTrayTab,
   ClickMode,
@@ -26,17 +29,26 @@ import type {
   MapContextChip,
   NoGoZone,
   OwnShipState,
+  PeriodCompareResponse,
   PinnedVessel,
   PointInspectResult,
   RouteCandidate,
   RouteCandidatesResponse,
   RouteProfileResponse,
   RouteSubTab,
+  SavedAnalysisSnapshot,
+  SavedStudyArea,
   SavedViewport,
   SelectPlanResponse,
+  SpatialCompareKind,
+  SpatialGridCellDetailResponse,
+  SpatialGridMetric,
+  SpatialGridResponse,
+  SpatialGridScope,
   TargetShip,
   TargetShipType,
   TrackWindowPreset,
+  TyphoonCompareResponse,
   TyphoonDistanceLink,
   TyphoonFilterMode,
   TyphoonScreenMode,
@@ -69,6 +81,51 @@ import {
 } from './mapLayers';
 
 const AIS_STORAGE_KEY = 'vts_ais_workspace_v1';
+const SAVED_AREAS_STORAGE_KEY = 'vts_saved_study_areas_v1';
+const SAVED_ANALYSES_STORAGE_KEY = 'vts_saved_analyses_v1';
+
+function loadSavedAnalyses(): SavedAnalysisSnapshot[] {
+  try {
+    const raw = localStorage.getItem(SAVED_ANALYSES_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((a): a is SavedAnalysisSnapshot => Boolean(a && typeof a.id === 'string' && typeof a.name === 'string'));
+  } catch {
+    return [];
+  }
+}
+
+function saveSavedAnalyses(items: SavedAnalysisSnapshot[]) {
+  try {
+    localStorage.setItem(SAVED_ANALYSES_STORAGE_KEY, JSON.stringify(items));
+  } catch {
+    /* ignore quota */
+  }
+}
+
+function loadSavedStudyAreas(): SavedStudyArea[] {
+  try {
+    const raw = localStorage.getItem(SAVED_AREAS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (a): a is SavedStudyArea =>
+        Boolean(a && typeof a.id === 'string' && typeof a.name === 'string' && Array.isArray(a.bbox) && a.bbox.length === 4),
+    );
+  } catch {
+    return [];
+  }
+}
+
+function saveSavedStudyAreas(areas: SavedStudyArea[]) {
+  try {
+    localStorage.setItem(SAVED_AREAS_STORAGE_KEY, JSON.stringify(areas));
+  } catch {
+    /* ignore quota */
+  }
+}
 
 interface PersistedAisSession {
   viewport?: SavedViewport;
@@ -153,9 +210,55 @@ export interface VtsState {
   followMmsi: string | null;
 
   analysisRect: AnalysisRectState | null;
+  areaSubTab: 'custom' | 'grid' | 'compare' | 'saved';
+  analysisCircleRadiusNm: string;
+  savedStudyAreas: SavedStudyArea[];
   draftRectCorner: [number, number] | null;
   draftAnalysisPoly: [number, number][];
   aisPorts: AisPortPreset[];
+
+  // ===== Round 3A/3B 固定网格空间统计(C01-C06)、进出停留(C10-C11)、趋势(C12)、报告(C13)、时空对比(C14-C18)、存档(C19) =====
+  spatialGridVisible: boolean;
+  spatialGridMetric: SpatialGridMetric;
+  spatialGridCellDeg: number;
+  spatialGridScope: SpatialGridScope;
+  spatialGridData: SpatialGridResponse | null;
+  spatialGridLoading: boolean;
+  spatialGridError: string;
+  selectedGridCell: { gx: number; gy: number } | null;
+  gridCellDetail: SpatialGridCellDetailResponse | null;
+  gridCellLoading: boolean;
+  gridCellError: string;
+  gridCellPage: number;
+  areaTrendBucket: 'hour' | 'day';
+  areaTrendData: AreaTrendResponse | null;
+  areaTrendLoading: boolean;
+  areaTrendError: string;
+
+  areaFlowDwell: AreaFlowDwellResponse | null;
+  areaFlowDwellLoading: boolean;
+  areaFlowDwellError: string;
+  areaDwellSpeedKn: number;
+  areaMinDwellMinutes: number;
+  areaFlowSortBy: 'dwell_desc' | 'inside_desc' | 'entries_desc';
+
+  areaReport: AreaReportResponse | null;
+  areaReportLoading: boolean;
+  areaReportError: string;
+  areaReportModalOpen: boolean;
+
+  compareKind: SpatialCompareKind;
+  compareMetric: SpatialGridMetric;
+  compareCellDeg: number;
+  deltaLayerVisible: boolean;
+  typhoonCompareDiffView: 'during' | 'after';
+  periodCompareData: PeriodCompareResponse | null;
+  areaCompareData: AreaCompareResponse | null;
+  typhoonCompareData: TyphoonCompareResponse | null;
+  compareLoading: boolean;
+  compareError: string;
+
+  savedAnalyses: SavedAnalysisSnapshot[];
 
   // ===== M12 各类数据有效覆盖范围 =====
   dataCoverage: DataCoverageItem[];
@@ -178,7 +281,6 @@ export interface VtsState {
   typhoons: TyphoonSummary[];
   selectedTyphoon: TyphoonSummary | null;
   typhoonTrack: TyphoonTrackPoint[];
-  typhoonImpactVessels: AisVessel[];
   typhoonIncludeImpact: boolean;
   typhoonLoading: boolean;
   typhoonError: string;
@@ -475,6 +577,12 @@ function createVtsStore() {
   let typhoonScreenSeq = 0;
   let exposureReqSeq = 0;
   let compareReqSeq = 0;
+  let spatialGridSeq = 0;
+  let gridCellSeq = 0;
+  let areaTrendSeq = 0;
+  let flowDwellSeq = 0;
+  let areaReportSeq = 0;
+  let compareSeq = 0;
   let lastWeatherHourKey = '';
   let nogoSeq = 1;
   let targetSeq = 2;
@@ -487,6 +595,10 @@ function createVtsStore() {
   let weatherFieldAbort: AbortController | null = null;
   let typhoonScreenAbort: AbortController | null = null;
   let exposureAbort: AbortController | null = null;
+  let spatialGridAbort: AbortController | null = null;
+  let gridCellAbort: AbortController | null = null;
+  let areaTrendAbort: AbortController | null = null;
+  let flowDwellAbort: AbortController | null = null;
   let viewportDebounceTimer: number | null = null;
   let persistDebounceTimer: number | null = null;
 
@@ -535,9 +647,54 @@ function createVtsStore() {
     followMmsi: null,
 
     analysisRect: null,
+    areaSubTab: 'custom',
+    analysisCircleRadiusNm: '30',
+    savedStudyAreas: loadSavedStudyAreas(),
     draftRectCorner: null,
     draftAnalysisPoly: [],
     aisPorts: [],
+
+    spatialGridVisible: false,
+    spatialGridMetric: 'density',
+    spatialGridCellDeg: 0.1,
+    spatialGridScope: 'all',
+    spatialGridData: null,
+    spatialGridLoading: false,
+    spatialGridError: '',
+    selectedGridCell: null,
+    gridCellDetail: null,
+    gridCellLoading: false,
+    gridCellError: '',
+    gridCellPage: 1,
+    areaTrendBucket: 'hour',
+    areaTrendData: null,
+    areaTrendLoading: false,
+    areaTrendError: '',
+
+    areaFlowDwell: null,
+    areaFlowDwellLoading: false,
+    areaFlowDwellError: '',
+    areaDwellSpeedKn: 1.0,
+    areaMinDwellMinutes: 30,
+    areaFlowSortBy: 'dwell_desc',
+
+    areaReport: null,
+    areaReportLoading: false,
+    areaReportError: '',
+    areaReportModalOpen: false,
+
+    compareKind: 'typhoon',
+    compareMetric: 'density',
+    compareCellDeg: 0.1,
+    deltaLayerVisible: false,
+    typhoonCompareDiffView: 'during',
+    periodCompareData: null,
+    areaCompareData: null,
+    typhoonCompareData: null,
+    compareLoading: false,
+    compareError: '',
+
+    savedAnalyses: loadSavedAnalyses(),
 
     dataCoverage: [],
     showDataCoverage: false,
@@ -557,7 +714,6 @@ function createVtsStore() {
     typhoons: [],
     selectedTyphoon: null,
     typhoonTrack: [],
-    typhoonImpactVessels: [],
     typhoonIncludeImpact: false,
     typhoonLoading: false,
     typhoonError: '',
@@ -825,6 +981,8 @@ function createVtsStore() {
     if (state.typhoonVisible && state.selectedTyphoon && state.typhoonIncludeImpact) {
       void fetchTyphoonScreening({ page: 1, silent: true });
     }
+    if (state.spatialGridVisible) void fetchSpatialGrid({ silent: true });
+    if (state.areaTrendData) void fetchAreaTrend({ openTray: false, silent: true });
   }
 
   function resetAisFilters() {
@@ -838,6 +996,8 @@ function createVtsStore() {
     if (state.typhoonVisible && state.selectedTyphoon && state.typhoonIncludeImpact) {
       void fetchTyphoonScreening({ page: 1, silent: true });
     }
+    if (state.spatialGridVisible) void fetchSpatialGrid({ silent: true });
+    if (state.areaTrendData) void fetchAreaTrend({ openTray: false, silent: true });
   }
 
   function setAisListPage(page: number) {
@@ -1067,15 +1227,6 @@ function createVtsStore() {
     }
   }
 
-  function clearSelectedVessel() {
-    patch({
-      selectedVesselMmsi: null,
-      selectedVesselDetail: null,
-      selectedVesselTrack: null,
-      selectedVesselError: '',
-    });
-  }
-
   // =========================================================================
   // AIS v2: 多船固定对比（我的船舶）—— 跨面板/跨区域/叠台风均持久保留
   // =========================================================================
@@ -1300,13 +1451,21 @@ function createVtsStore() {
   }
 
   // =========================================================================
-  // AIS v2: 矩形选船（固定分析区域，平移地图不改变，与禁航区严格分离）
+  // AIS v2 / Round 3A: 矩形 / 圆形 / 多边形选船、研究海域保存(C08)、空间密度网格(C01-C06)与趋势(C12)
   // =========================================================================
+
+  function setAreaSubTab(areaSubTab: 'custom' | 'grid' | 'compare' | 'saved') {
+    patch({ areaSubTab });
+    if (areaSubTab === 'compare' && state.typhoons.length === 0) {
+      void loadTyphoons();
+    }
+  }
 
   function startAnalysisRectDraw() {
     patch({
       mode: 'ais',
       activePanel: 'area',
+      areaSubTab: 'custom',
       clickMode: 'draw_analysis_rect',
       draftRectCorner: null,
       draftAnalysisPoly: [],
@@ -1314,10 +1473,28 @@ function createVtsStore() {
     });
   }
 
+  function setAnalysisCircleRadiusNm(analysisCircleRadiusNm: string) {
+    patch({ analysisCircleRadiusNm });
+  }
+
+  function startAnalysisCircleDraw() {
+    const r = Math.max(1, Math.min(500, parseFiniteNumber(state.analysisCircleRadiusNm, 30)));
+    patch({
+      mode: 'ais',
+      activePanel: 'area',
+      areaSubTab: 'custom',
+      clickMode: 'draw_analysis_circle',
+      draftRectCorner: null,
+      draftAnalysisPoly: [],
+      toast: `圆形选船（半径 ${r} nm）：请在海图点击圆心位置完成圈选`,
+    });
+  }
+
   function startAnalysisPolyDraw() {
     patch({
       mode: 'ais',
       activePanel: 'area',
+      areaSubTab: 'custom',
       clickMode: 'draw_analysis_poly',
       draftRectCorner: null,
       draftAnalysisPoly: [],
@@ -1334,6 +1511,78 @@ function createVtsStore() {
   function undoAnalysisPolyVertex() {
     if (!state.draftAnalysisPoly.length) return;
     patch({ draftAnalysisPoly: state.draftAnalysisPoly.slice(0, -1) });
+  }
+
+  function makeEmptyAnalysisRect(
+    shape: 'rectangle' | 'circle' | 'polygon',
+    bbox: [number, number, number, number],
+    extra?: { polygon?: [number, number][]; circle?: { lat: number; lon: number; radius_nm: number } },
+  ): AnalysisRectState {
+    return {
+      shape,
+      bbox,
+      polygon: extra?.polygon,
+      circle: extra?.circle,
+      tab: 'moment',
+      coverageStatus: 'covered',
+      momentVessels: [],
+      momentTotal: 0,
+      momentPage: 1,
+      momentTotalPages: 1,
+      momentShipTypeCounts: {},
+      momentStatusCounts: {},
+      periodVessels: [],
+      periodTotal: 0,
+      periodPage: 1,
+      periodTotalPages: 1,
+      periodShipTypeCounts: {},
+      periodStatusCounts: {},
+      loading: true,
+      error: '',
+    };
+  }
+
+  function setAnalysisCircle(lat: number, lon: number, radiusOverrideNm?: number) {
+    const radiusNm = Math.max(
+      1,
+      Math.min(500, radiusOverrideNm ?? parseFiniteNumber(state.analysisCircleRadiusNm, 30)),
+    );
+    const dLat = radiusNm / 60.0;
+    const cosLat = Math.max(0.1, Math.cos((lat * Math.PI) / 180));
+    const dLon = Math.min(179.9, radiusNm / (60.0 * cosLat));
+    const cleanBbox: [number, number, number, number] = [
+      Number(Math.max(-180, lon - dLon).toFixed(4)),
+      Number(Math.max(-90, lat - dLat).toFixed(4)),
+      Number(Math.min(180, lon + dLon).toFixed(4)),
+      Number(Math.min(90, lat + dLat).toFixed(4)),
+    ];
+    const circleObj = { lat: Number(lat.toFixed(5)), lon: Number(lon.toFixed(5)), radius_nm: Number(radiusNm.toFixed(2)) };
+    const nextRect = makeEmptyAnalysisRect('circle', cleanBbox, { circle: circleObj });
+    patch({
+      analysisRect: nextRect,
+      clickMode: 'inspect',
+      draftRectCorner: null,
+      draftAnalysisPoly: [],
+      activePanel: 'area',
+      areaSubTab: 'custom',
+      mapContext: {
+        type: 'ais_area',
+        label: `圆形研究区 (${circleObj.lat.toFixed(2)}°N, ${circleObj.lon.toFixed(2)}°E · R=${circleObj.radius_nm}nm)`,
+        payload: {
+          shape: 'circle',
+          circle: circleObj,
+          bbox: cleanBbox,
+          at_time: state.aisAtTime,
+          time_window: { start: state.aisWindowStart, end: state.aisWindowEnd },
+          filters: state.aisFilters,
+        },
+      },
+      toast: `已划定圆形选船海域（中心 ${circleObj.lat.toFixed(2)}°N, ${circleObj.lon.toFixed(2)}°E，半径 ${circleObj.radius_nm} nm）`,
+    });
+    void fetchAnalysisRectMoment(1);
+    void fetchAnalysisRectPeriod(1);
+    if (state.spatialGridVisible && state.spatialGridScope === 'area') void fetchSpatialGrid({ silent: true });
+    if (state.areaTrendData) void fetchAreaTrend({ openTray: false, silent: true });
   }
 
   function finishAnalysisPolyDraw() {
@@ -1358,31 +1607,14 @@ function createVtsStore() {
       Number(hiLon.toFixed(4)),
       Number(hiLat.toFixed(4)),
     ];
-    const nextRect: AnalysisRectState = {
-      shape: 'polygon',
-      bbox: cleanBbox,
-      polygon: vertices,
-      tab: 'moment',
-      coverageStatus: 'covered',
-      momentVessels: [],
-      momentTotal: 0,
-      momentPage: 1,
-      momentTotalPages: 1,
-      momentShipTypeCounts: {},
-      periodVessels: [],
-      periodTotal: 0,
-      periodPage: 1,
-      periodTotalPages: 1,
-      periodShipTypeCounts: {},
-      loading: true,
-      error: '',
-    };
+    const nextRect = makeEmptyAnalysisRect('polygon', cleanBbox, { polygon: vertices });
     patch({
       analysisRect: nextRect,
       clickMode: 'inspect',
       draftRectCorner: null,
       draftAnalysisPoly: [],
       activePanel: 'area',
+      areaSubTab: 'custom',
       mapContext: {
         type: 'ais_area',
         label: `多边形选区 (${vertices.length} 顶点)`,
@@ -1399,22 +1631,33 @@ function createVtsStore() {
     });
     void fetchAnalysisRectMoment(1);
     void fetchAnalysisRectPeriod(1);
+    if (state.spatialGridVisible && state.spatialGridScope === 'area') void fetchSpatialGrid({ silent: true });
+    if (state.areaTrendData) void fetchAreaTrend({ openTray: false, silent: true });
   }
 
   function setDraftRectCorner(corner: [number, number] | null) {
     patch({ draftRectCorner: corner });
   }
 
-  function serializeAnalysisPolygon(rect: AnalysisRectState): string | null {
-    if (rect.shape !== 'polygon' || !rect.polygon || rect.polygon.length < 3) return null;
-    return rect.polygon.map(([lat, lon]) => `${lon.toFixed(5)},${lat.toFixed(5)}`).join(';');
+  function appendAreaGeometryParams(rect: AnalysisRectState, qs: URLSearchParams) {
+    const [minLon, minLat, maxLon, maxLat] = rect.bbox;
+    qs.set('min_lon', minLon.toFixed(5));
+    qs.set('min_lat', minLat.toFixed(5));
+    qs.set('max_lon', maxLon.toFixed(5));
+    qs.set('max_lat', maxLat.toFixed(5));
+    if (rect.shape === 'polygon' && rect.polygon && rect.polygon.length >= 3) {
+      qs.set('polygon', rect.polygon.map(([lat, lon]) => `${lon.toFixed(5)},${lat.toFixed(5)}`).join(';'));
+    } else if (rect.shape === 'circle' && rect.circle) {
+      qs.set('circle_lon', rect.circle.lon.toFixed(5));
+      qs.set('circle_lat', rect.circle.lat.toFixed(5));
+      qs.set('circle_radius_nm', rect.circle.radius_nm.toFixed(2));
+    }
   }
 
   async function fetchAnalysisRectMoment(page = 1) {
     const rect = state.analysisRect;
     if (!rect) return;
     const seq = ++rectMomentSeq;
-    const [minLon, minLat, maxLon, maxLat] = rect.bbox;
     patch({ analysisRect: { ...rect, loading: true, error: '' } });
 
     const qs = new URLSearchParams({
@@ -1423,13 +1666,8 @@ function createVtsStore() {
       render_mode: 'vessels',
       page: String(page),
       page_size: '20',
-      min_lon: minLon.toFixed(5),
-      min_lat: minLat.toFixed(5),
-      max_lon: maxLon.toFixed(5),
-      max_lat: maxLat.toFixed(5),
     });
-    const polyParam = serializeAnalysisPolygon(rect);
-    if (polyParam) qs.set('polygon', polyParam);
+    appendAreaGeometryParams(rect, qs);
     if (state.aisAtTime) qs.set('at_time', state.aisAtTime);
     buildFilterSearchParams(state.aisFilters, qs);
 
@@ -1445,6 +1683,7 @@ function createVtsStore() {
           momentPage: res.page,
           momentTotalPages: res.total_pages,
           momentShipTypeCounts: res.ship_type_counts,
+          momentStatusCounts: res.status_counts || {},
           loading: false,
           error: '',
         },
@@ -1468,19 +1707,13 @@ function createVtsStore() {
     const controller = new AbortController();
     rectAbort = controller;
     const seq = ++rectPeriodSeq;
-    const [minLon, minLat, maxLon, maxLat] = rect.bbox;
     patch({ analysisRect: { ...rect, loading: true, error: '' } });
 
     const qs = new URLSearchParams({
-      min_lon: minLon.toFixed(5),
-      min_lat: minLat.toFixed(5),
-      max_lon: maxLon.toFixed(5),
-      max_lat: maxLat.toFixed(5),
       page: String(page),
       page_size: '20',
     });
-    const polyParam = serializeAnalysisPolygon(rect);
-    if (polyParam) qs.set('polygon', polyParam);
+    appendAreaGeometryParams(rect, qs);
     if (state.aisWindowStart) qs.set('start_time', state.aisWindowStart);
     if (state.aisWindowEnd) qs.set('end_time', state.aisWindowEnd);
     buildFilterSearchParams(state.aisFilters, qs);
@@ -1499,6 +1732,8 @@ function createVtsStore() {
           periodPage: res.page,
           periodTotalPages: res.total_pages,
           periodShipTypeCounts: res.ship_type_counts,
+          periodStatusCounts: res.status_counts || {},
+          methodology: res.methodology,
           loading: false,
           error: '',
         },
@@ -1530,33 +1765,18 @@ function createVtsStore() {
       Number(hiLon.toFixed(4)),
       Number(hiLat.toFixed(4)),
     ];
-    const nextRect: AnalysisRectState = {
-      shape: 'rectangle',
-      bbox: cleanBbox,
-      tab: 'moment',
-      coverageStatus: 'covered',
-      momentVessels: [],
-      momentTotal: 0,
-      momentPage: 1,
-      momentTotalPages: 1,
-      momentShipTypeCounts: {},
-      periodVessels: [],
-      periodTotal: 0,
-      periodPage: 1,
-      periodTotalPages: 1,
-      periodShipTypeCounts: {},
-      loading: true,
-      error: '',
-    };
+    const nextRect = makeEmptyAnalysisRect('rectangle', cleanBbox);
     patch({
       analysisRect: nextRect,
       clickMode: 'inspect',
       draftRectCorner: null,
       activePanel: 'area',
+      areaSubTab: 'custom',
       mapContext: {
         type: 'ais_area',
         label: `框选海域 (${loLat.toFixed(2)}°N~${hiLat.toFixed(2)}°N, ${loLon.toFixed(2)}°E~${hiLon.toFixed(2)}°E)`,
         payload: {
+          shape: 'rectangle',
           bbox: cleanBbox,
           at_time: state.aisAtTime,
           time_window: { start: state.aisWindowStart, end: state.aisWindowEnd },
@@ -1567,6 +1787,794 @@ function createVtsStore() {
     });
     void fetchAnalysisRectMoment(1);
     void fetchAnalysisRectPeriod(1);
+    if (state.spatialGridVisible && state.spatialGridScope === 'area') void fetchSpatialGrid({ silent: true });
+    if (state.areaTrendData) void fetchAreaTrend({ openTray: false, silent: true });
+  }
+
+  // ===== C08: 保存 / 复载 / 删除常用研究海域 =====
+  function saveCurrentStudyArea(rawName: string) {
+    const rect = state.analysisRect;
+    if (!rect) {
+      patch({ toast: '请先在海图划定矩形、圆形或多边形研究海域' });
+      return;
+    }
+    const name = rawName.trim().slice(0, 32) || `研究海域 ${state.savedStudyAreas.length + 1}`;
+    const area: SavedStudyArea = {
+      id: `area_${Date.now().toString(36)}`,
+      name,
+      shape: rect.shape,
+      bbox: [...rect.bbox] as [number, number, number, number],
+      ...(rect.polygon ? { polygon: rect.polygon.map((p) => [p[0], p[1]] as [number, number]) } : {}),
+      ...(rect.circle ? { circle: { ...rect.circle } } : {}),
+      createdAt: new Date().toISOString().slice(0, 19).replace('T', ' '),
+    };
+    const next = [area, ...state.savedStudyAreas].slice(0, 30);
+    saveSavedStudyAreas(next);
+    patch({ savedStudyAreas: next, toast: `已保存研究海域「${name}」` });
+  }
+
+  function loadSavedStudyArea(id: string) {
+    const found = state.savedStudyAreas.find((a) => a.id === id);
+    if (!found) return;
+    const nextRect = makeEmptyAnalysisRect(found.shape, [...found.bbox] as [number, number, number, number], {
+      polygon: found.polygon?.map((p) => [p[0], p[1]] as [number, number]),
+      circle: found.circle ? { ...found.circle } : undefined,
+    });
+    patch({
+      mode: 'ais',
+      activePanel: 'area',
+      areaSubTab: 'custom',
+      analysisRect: nextRect,
+      flyTo: nextFly({ bounds: found.bbox }),
+      toast: `已载入已保存研究海域「${found.name}」`,
+    });
+    void fetchAnalysisRectMoment(1);
+    void fetchAnalysisRectPeriod(1);
+    if (state.spatialGridVisible && state.spatialGridScope === 'area') void fetchSpatialGrid({ silent: true });
+    if (state.areaTrendData) void fetchAreaTrend({ openTray: false, silent: true });
+  }
+
+  function deleteSavedStudyArea(id: string) {
+    const next = state.savedStudyAreas.filter((a) => a.id !== id);
+    saveSavedStudyAreas(next);
+    patch({ savedStudyAreas: next, toast: '已删除保存的研究海域' });
+  }
+
+  // ===== C01-C06: 固定网格空间统计（密度/活动船时/航行距离/时间加权平均航速/船型）与网格点击下钻 =====
+  function buildSpatialQueryParams(opts?: {
+    metric?: SpatialGridMetric;
+    cellDeg?: number;
+    scope?: SpatialGridScope;
+  }): URLSearchParams {
+    const metric = opts?.metric ?? state.spatialGridMetric;
+    const cellDeg = opts?.cellDeg ?? state.spatialGridCellDeg;
+    const scope = opts?.scope ?? state.spatialGridScope;
+
+    const qs = new URLSearchParams({
+      cell_deg: String(cellDeg),
+      metric,
+      gap_minutes: String(state.aisGapMinutes),
+    });
+    if (state.aisWindowStart) qs.set('start_time', state.aisWindowStart);
+    if (state.aisWindowEnd) qs.set('end_time', state.aisWindowEnd);
+
+    if (scope === 'area' && state.analysisRect) {
+      appendAreaGeometryParams(state.analysisRect, qs);
+    } else if (scope === 'viewport' && state.currentViewport?.bbox) {
+      const [loLon, loLat, hiLon, hiLat] = state.currentViewport.bbox;
+      qs.set('min_lon', loLon.toFixed(4));
+      qs.set('min_lat', loLat.toFixed(4));
+      qs.set('max_lon', hiLon.toFixed(4));
+      qs.set('max_lat', hiLat.toFixed(4));
+    }
+
+    if (state.aisFilters.shipTypes.length > 0) qs.set('ship_types', state.aisFilters.shipTypes.join(','));
+    if (state.aisFilters.statuses.length > 0) qs.set('statuses', state.aisFilters.statuses.join(','));
+    if (state.aisFilters.minSpeed.trim() && Number.isFinite(Number(state.aisFilters.minSpeed))) {
+      qs.set('min_speed', state.aisFilters.minSpeed.trim());
+    }
+    if (state.aisFilters.maxSpeed.trim() && Number.isFinite(Number(state.aisFilters.maxSpeed))) {
+      qs.set('max_speed', state.aisFilters.maxSpeed.trim());
+    }
+    return qs;
+  }
+
+  async function fetchSpatialGrid(opts?: {
+    metric?: SpatialGridMetric;
+    cellDeg?: number;
+    scope?: SpatialGridScope;
+    silent?: boolean;
+  }) {
+    const metric = opts?.metric ?? state.spatialGridMetric;
+    const cellDeg = opts?.cellDeg ?? state.spatialGridCellDeg;
+    const scope = opts?.scope ?? state.spatialGridScope;
+    if (scope === 'area' && !state.analysisRect) {
+      patch({ toast: '请先在“自定义区域”中绘制或载入研究海域，再按当前研究区统计网格' });
+      return;
+    }
+
+    if (spatialGridAbort) spatialGridAbort.abort();
+    const controller = new AbortController();
+    spatialGridAbort = controller;
+    const seq = ++spatialGridSeq;
+
+    patch({
+      spatialGridVisible: true,
+      deltaLayerVisible: false,
+      spatialGridMetric: metric,
+      spatialGridCellDeg: cellDeg,
+      spatialGridScope: scope,
+      spatialGridLoading: !opts?.silent,
+      spatialGridError: '',
+      ...(opts?.cellDeg !== undefined || opts?.scope !== undefined
+        ? { selectedGridCell: null, gridCellDetail: null, gridCellError: '' }
+        : {}),
+    });
+
+    const qs = buildSpatialQueryParams({ metric, cellDeg, scope });
+    try {
+      const res = await apiGet<SpatialGridResponse>(`/api/vts/spatial/grid?${qs.toString()}`, {
+        signal: controller.signal,
+        timeoutMs: 45000,
+      });
+      if (seq !== spatialGridSeq) return;
+      patch({
+        spatialGridData: res,
+        spatialGridLoading: false,
+        spatialGridError: '',
+      });
+      // 若此前选中了某个网格且步长未变，同步刷新明细
+      if (state.selectedGridCell && opts?.cellDeg === undefined && opts?.scope === undefined) {
+        void selectSpatialGridCell(state.selectedGridCell.gx, state.selectedGridCell.gy, 1, { silent: true, openPanel: false });
+      }
+    } catch (error) {
+      if (isAbortError(error) || seq !== spatialGridSeq) return;
+      patch({
+        spatialGridLoading: false,
+        spatialGridError: error instanceof Error ? error.message : '计算空间密度网格失败',
+      });
+    }
+  }
+
+  function setSpatialGridVisible(visible: boolean) {
+    if (!visible) {
+      if (spatialGridAbort) spatialGridAbort.abort();
+      patch({
+        spatialGridVisible: false,
+        selectedGridCell: null,
+        gridCellDetail: null,
+        gridCellError: '',
+      });
+      return;
+    }
+    patch({ spatialGridVisible: true });
+    void fetchSpatialGrid();
+  }
+
+  function setSpatialGridMetric(metric: SpatialGridMetric) {
+    patch({ spatialGridMetric: metric });
+    if (state.spatialGridVisible) void fetchSpatialGrid({ metric });
+  }
+
+  function setSpatialGridCellDeg(cellDeg: number) {
+    patch({ spatialGridCellDeg: cellDeg, selectedGridCell: null, gridCellDetail: null });
+    if (state.spatialGridVisible) void fetchSpatialGrid({ cellDeg });
+  }
+
+  function setSpatialGridScope(scope: SpatialGridScope) {
+    if (scope === 'area' && !state.analysisRect) {
+      patch({ toast: '请先绘制或载入自定义研究海域，再切换为「仅当前研究区」范围' });
+      return;
+    }
+    patch({ spatialGridScope: scope, selectedGridCell: null, gridCellDetail: null });
+    if (state.spatialGridVisible) void fetchSpatialGrid({ scope });
+  }
+
+  async function selectSpatialGridCell(
+    gx: number,
+    gy: number,
+    page = 1,
+    opts?: { silent?: boolean; openPanel?: boolean; flyToCell?: boolean },
+  ) {
+    if (gridCellAbort) gridCellAbort.abort();
+    const controller = new AbortController();
+    gridCellAbort = controller;
+    const seq = ++gridCellSeq;
+
+    patch({
+      selectedGridCell: { gx, gy },
+      gridCellPage: page,
+      gridCellLoading: !opts?.silent,
+      gridCellError: '',
+      ...(opts?.openPanel !== false ? { activePanel: 'area', areaSubTab: 'grid', mode: 'ais' } : {}),
+    });
+
+    const qs = buildSpatialQueryParams();
+    qs.delete('metric');
+    qs.set('gx', String(gx));
+    qs.set('gy', String(gy));
+    qs.set('page', String(page));
+    qs.set('page_size', '20');
+
+    try {
+      const res = await apiGet<SpatialGridCellDetailResponse>(`/api/vts/spatial/grid/cell?${qs.toString()}`, {
+        signal: controller.signal,
+        timeoutMs: 30000,
+      });
+      if (seq !== gridCellSeq) return;
+      patch({
+        gridCellDetail: res,
+        gridCellPage: res.page,
+        gridCellLoading: false,
+        gridCellError: '',
+        ...(opts?.flyToCell && res.cell?.bbox ? { flyTo: nextFly({ bounds: res.cell.bbox }) } : {}),
+      });
+    } catch (error) {
+      if (isAbortError(error) || seq !== gridCellSeq) return;
+      patch({
+        gridCellLoading: false,
+        gridCellError: error instanceof Error ? error.message : '加载网格船舶明细失败',
+      });
+    }
+  }
+
+  function clearSelectedGridCell() {
+    patch({ selectedGridCell: null, gridCellDetail: null, gridCellError: '' });
+  }
+
+  // ===== C12: 区域交通时间趋势（按小时 / 按天，明确区分 no_data 与真实零值） =====
+  async function fetchAreaTrend(opts?: {
+    bucket?: 'hour' | 'day';
+    openTray?: boolean;
+    silent?: boolean;
+  }) {
+    const bucket = opts?.bucket ?? state.areaTrendBucket;
+    if (areaTrendAbort) areaTrendAbort.abort();
+    const controller = new AbortController();
+    areaTrendAbort = controller;
+    const seq = ++areaTrendSeq;
+
+    patch({
+      areaTrendBucket: bucket,
+      areaTrendLoading: !opts?.silent,
+      areaTrendError: '',
+      ...(opts?.openTray !== false ? { bottomTrayOpen: true, bottomTrayTab: 'trend' } : {}),
+    });
+
+    const qs = new URLSearchParams({
+      bucket,
+      gap_minutes: String(state.aisGapMinutes),
+    });
+    if (state.aisWindowStart) qs.set('start_time', state.aisWindowStart);
+    if (state.aisWindowEnd) qs.set('end_time', state.aisWindowEnd);
+    if (state.analysisRect) {
+      appendAreaGeometryParams(state.analysisRect, qs);
+    }
+    if (state.aisFilters.shipTypes.length > 0) qs.set('ship_types', state.aisFilters.shipTypes.join(','));
+    if (state.aisFilters.statuses.length > 0) qs.set('statuses', state.aisFilters.statuses.join(','));
+    if (state.aisFilters.minSpeed.trim() && Number.isFinite(Number(state.aisFilters.minSpeed))) {
+      qs.set('min_speed', state.aisFilters.minSpeed.trim());
+    }
+    if (state.aisFilters.maxSpeed.trim() && Number.isFinite(Number(state.aisFilters.maxSpeed))) {
+      qs.set('max_speed', state.aisFilters.maxSpeed.trim());
+    }
+
+    try {
+      const res = await apiGet<AreaTrendResponse>(`/api/vts/spatial/area/trend?${qs.toString()}`, {
+        signal: controller.signal,
+        timeoutMs: 35000,
+      });
+      if (seq !== areaTrendSeq) return;
+      patch({
+        areaTrendData: res,
+        areaTrendLoading: false,
+        areaTrendError: '',
+        ...(opts?.openTray !== false ? { bottomTrayOpen: true, bottomTrayTab: 'trend' } : {}),
+      });
+    } catch (error) {
+      if (isAbortError(error) || seq !== areaTrendSeq) return;
+      patch({
+        areaTrendLoading: false,
+        areaTrendError: error instanceof Error ? error.message : '加载区域时间趋势失败',
+      });
+    }
+  }
+
+  function setAreaTrendBucket(bucket: 'hour' | 'day') {
+    void fetchAreaTrend({ bucket, openTray: true });
+  }
+
+  // ===== Round 3B C10-C11: 区域进出统计与停留分析 =====
+  async function fetchAreaFlowDwell(opts?: {
+    page?: number;
+    sortBy?: 'dwell_desc' | 'inside_desc' | 'entries_desc';
+    dwellSpeedKn?: number;
+    minDwellMinutes?: number;
+    silent?: boolean;
+  }) {
+    const rect = state.analysisRect;
+    if (!rect) {
+      patch({ toast: '请先绘制或载入一个研究海域，再计算区域进出与停留分析' });
+      return;
+    }
+    if (flowDwellAbort) flowDwellAbort.abort();
+    const controller = new AbortController();
+    flowDwellAbort = controller;
+    const seq = ++flowDwellSeq;
+
+    const sortBy = opts?.sortBy ?? state.areaFlowSortBy;
+    const dwellSpeedKn = opts?.dwellSpeedKn ?? state.areaDwellSpeedKn;
+    const minDwellMinutes = opts?.minDwellMinutes ?? state.areaMinDwellMinutes;
+    const page = Math.max(1, opts?.page ?? 1);
+
+    patch({
+      areaFlowSortBy: sortBy,
+      areaDwellSpeedKn: dwellSpeedKn,
+      areaMinDwellMinutes: minDwellMinutes,
+      areaFlowDwellLoading: !opts?.silent,
+      areaFlowDwellError: '',
+    });
+
+    const qs = new URLSearchParams({
+      gap_minutes: String(state.aisGapMinutes),
+      dwell_speed_kn: String(dwellSpeedKn),
+      min_dwell_minutes: String(minDwellMinutes),
+      sort_by: sortBy,
+      page: String(page),
+      page_size: '15',
+    });
+    appendAreaGeometryParams(rect, qs);
+    if (state.aisWindowStart) qs.set('start_time', state.aisWindowStart);
+    if (state.aisWindowEnd) qs.set('end_time', state.aisWindowEnd);
+    if (state.aisFilters.shipTypes.length > 0) qs.set('ship_types', state.aisFilters.shipTypes.join(','));
+    if (state.aisFilters.statuses.length > 0) qs.set('statuses', state.aisFilters.statuses.join(','));
+    if (state.aisFilters.minSpeed.trim() && Number.isFinite(Number(state.aisFilters.minSpeed))) {
+      qs.set('min_speed', state.aisFilters.minSpeed.trim());
+    }
+    if (state.aisFilters.maxSpeed.trim() && Number.isFinite(Number(state.aisFilters.maxSpeed))) {
+      qs.set('max_speed', state.aisFilters.maxSpeed.trim());
+    }
+
+    try {
+      const res = await apiGet<AreaFlowDwellResponse>(`/api/vts/spatial/area/flow-dwell?${qs.toString()}`, {
+        signal: controller.signal,
+        timeoutMs: 45000,
+      });
+      if (seq !== flowDwellSeq) return;
+      patch({
+        areaFlowDwell: res,
+        areaFlowDwellLoading: false,
+        areaFlowDwellError: '',
+      });
+    } catch (error) {
+      if (isAbortError(error) || seq !== flowDwellSeq) return;
+      patch({
+        areaFlowDwellLoading: false,
+        areaFlowDwellError: error instanceof Error ? error.message : '计算区域进出与停留分析失败',
+      });
+    }
+  }
+
+  // ===== Round 3B C13: 一键生成自定义区域分析报告 =====
+  async function generateAreaReport(areaNameOverride?: string) {
+    const rect = state.analysisRect;
+    const seq = ++areaReportSeq;
+    const areaName =
+      areaNameOverride?.trim() ||
+      (rect
+        ? rect.shape === 'circle'
+          ? `圆形研究区 (R=${rect.circle?.radius_nm}nm)`
+          : rect.shape === 'polygon'
+            ? `多边形研究区 (${rect.polygon?.length || 0}顶点)`
+            : '矩形研究海域'
+        : '全 AIS 覆盖海域');
+
+    patch({
+      areaReportLoading: true,
+      areaReportError: '',
+      areaReportModalOpen: true,
+    });
+
+    const qs = new URLSearchParams({
+      area_name: areaName,
+      gap_minutes: String(state.aisGapMinutes),
+      dwell_speed_kn: String(state.areaDwellSpeedKn),
+      min_dwell_minutes: String(state.areaMinDwellMinutes),
+      cell_deg: String(state.spatialGridCellDeg),
+    });
+    if (rect) appendAreaGeometryParams(rect, qs);
+    if (state.aisWindowStart) qs.set('start_time', state.aisWindowStart);
+    if (state.aisWindowEnd) qs.set('end_time', state.aisWindowEnd);
+    if (state.aisFilters.shipTypes.length > 0) qs.set('ship_types', state.aisFilters.shipTypes.join(','));
+    if (state.aisFilters.statuses.length > 0) qs.set('statuses', state.aisFilters.statuses.join(','));
+    if (state.aisFilters.minSpeed.trim() && Number.isFinite(Number(state.aisFilters.minSpeed))) {
+      qs.set('min_speed', state.aisFilters.minSpeed.trim());
+    }
+    if (state.aisFilters.maxSpeed.trim() && Number.isFinite(Number(state.aisFilters.maxSpeed))) {
+      qs.set('max_speed', state.aisFilters.maxSpeed.trim());
+    }
+
+    try {
+      const res = await apiGet<AreaReportResponse>(`/api/vts/spatial/area/report?${qs.toString()}`, {
+        timeoutMs: 60000,
+      });
+      if (seq !== areaReportSeq) return;
+      patch({
+        areaReport: res,
+        areaReportLoading: false,
+        areaReportError: '',
+        areaReportModalOpen: true,
+      });
+    } catch (error) {
+      if (seq !== areaReportSeq) return;
+      patch({
+        areaReportLoading: false,
+        areaReportError: error instanceof Error ? error.message : '生成区域分析报告失败',
+      });
+    }
+  }
+
+  function closeAreaReportModal() {
+    patch({ areaReportModalOpen: false });
+  }
+
+  // ===== Round 3B C14-C18: 双时段 / 双区域 / 台风前后时空对比与密度变化热力图 =====
+  function buildCompareGeoBody(useCurrentArea: boolean): Record<string, unknown> {
+    const body: Record<string, unknown> = {
+      gap_minutes: state.aisGapMinutes,
+    };
+    if (useCurrentArea && state.analysisRect) {
+      const r = state.analysisRect;
+      body.bbox = r.bbox;
+      if (r.shape === 'polygon' && r.polygon && r.polygon.length >= 3) {
+        body.polygon = r.polygon.map(([lat, lon]) => [lon, lat]);
+      } else if (r.shape === 'circle' && r.circle) {
+        body.circle = [r.circle.lon, r.circle.lat, r.circle.radius_nm];
+      }
+    }
+    if (state.aisFilters.shipTypes.length > 0) body.ship_types = state.aisFilters.shipTypes;
+    if (state.aisFilters.statuses.length > 0) body.statuses = state.aisFilters.statuses;
+    if (state.aisFilters.minSpeed.trim() && Number.isFinite(Number(state.aisFilters.minSpeed))) {
+      body.min_speed = Number(state.aisFilters.minSpeed);
+    }
+    if (state.aisFilters.maxSpeed.trim() && Number.isFinite(Number(state.aisFilters.maxSpeed))) {
+      body.max_speed = Number(state.aisFilters.maxSpeed);
+    }
+    return body;
+  }
+
+  function setCompareKind(compareKind: SpatialCompareKind) {
+    patch({ compareKind, compareError: '' });
+    if (compareKind === 'typhoon' && state.typhoons.length === 0) {
+      void loadTyphoons();
+    }
+  }
+
+  function setCompareMetric(compareMetric: SpatialGridMetric) {
+    patch({ compareMetric });
+  }
+
+  function setCompareCellDeg(compareCellDeg: number) {
+    patch({ compareCellDeg });
+  }
+
+  function setDeltaLayerVisible(visible: boolean) {
+    patch({
+      deltaLayerVisible: visible,
+      ...(visible ? { spatialGridVisible: false } : {}),
+    });
+  }
+
+  function setTyphoonCompareDiffView(typhoonCompareDiffView: 'during' | 'after') {
+    patch({ typhoonCompareDiffView });
+  }
+
+  async function runPeriodCompare(params: {
+    startA: string;
+    endA: string;
+    startB: string;
+    endB: string;
+    labelA?: string;
+    labelB?: string;
+    useCurrentArea?: boolean;
+    metric?: SpatialGridMetric;
+    cellDeg?: number;
+  }) {
+    const seq = ++compareSeq;
+    const metric = params.metric ?? state.compareMetric;
+    const cellDeg = params.cellDeg ?? state.compareCellDeg;
+    patch({
+      compareKind: 'periods',
+      compareMetric: metric,
+      compareCellDeg: cellDeg,
+      compareLoading: true,
+      compareError: '',
+    });
+    try {
+      const res = await api<PeriodCompareResponse>('/api/vts/spatial/compare/periods', {
+        start_a: params.startA,
+        end_a: params.endA,
+        start_b: params.startB,
+        end_b: params.endB,
+        label_a: params.labelA || '基期 A',
+        label_b: params.labelB || '对比期 B',
+        cell_deg: cellDeg,
+        metric,
+        ...buildCompareGeoBody(Boolean(params.useCurrentArea)),
+      });
+      if (seq !== compareSeq) return;
+      patch({
+        periodCompareData: res,
+        compareLoading: false,
+        compareError: '',
+        deltaLayerVisible: true,
+        spatialGridVisible: false,
+        toast: `已完成双时段对比：${res.delta_stats.increased_cells} 格增加 / ${res.delta_stats.decreased_cells} 格减少`,
+      });
+    } catch (error) {
+      if (seq !== compareSeq) return;
+      patch({
+        compareLoading: false,
+        compareError: error instanceof Error ? error.message : '双时段对比计算失败',
+      });
+    }
+  }
+
+  async function runAreaCompare(params: {
+    areaA: {
+      name: string;
+      bbox?: [number, number, number, number];
+      polygon?: [number, number][];
+      circle?: { lat: number; lon: number; radius_nm: number };
+    };
+    areaB: {
+      name: string;
+      bbox?: [number, number, number, number];
+      polygon?: [number, number][];
+      circle?: { lat: number; lon: number; radius_nm: number };
+    };
+  }) {
+    const seq = ++compareSeq;
+    patch({ compareKind: 'areas', compareLoading: true, compareError: '' });
+
+    const toSpec = (a: typeof params.areaA) => ({
+      name: a.name,
+      ...(a.bbox ? { bbox: a.bbox } : {}),
+      ...(a.polygon && a.polygon.length >= 3 ? { polygon: a.polygon.map(([lat, lon]) => [lon, lat]) } : {}),
+      ...(a.circle ? { circle: [a.circle.lon, a.circle.lat, a.circle.radius_nm] } : {}),
+    });
+
+    try {
+      const res = await api<AreaCompareResponse>('/api/vts/spatial/compare/areas', {
+        area_a: toSpec(params.areaA),
+        area_b: toSpec(params.areaB),
+        start_time: state.aisWindowStart || null,
+        end_time: state.aisWindowEnd || null,
+        cell_deg: state.compareCellDeg,
+        gap_minutes: state.aisGapMinutes,
+        dwell_speed_kn: state.areaDwellSpeedKn,
+        min_dwell_minutes: state.areaMinDwellMinutes,
+        ...(state.aisFilters.shipTypes.length > 0 ? { ship_types: state.aisFilters.shipTypes } : {}),
+        ...(state.aisFilters.statuses.length > 0 ? { statuses: state.aisFilters.statuses } : {}),
+      });
+      if (seq !== compareSeq) return;
+      patch({
+        areaCompareData: res,
+        compareLoading: false,
+        compareError: '',
+        toast: `已完成「${res.area_a.name}」与「${res.area_b.name}」双区域交通对比`,
+      });
+    } catch (error) {
+      if (seq !== compareSeq) return;
+      patch({
+        compareLoading: false,
+        compareError: error instanceof Error ? error.message : '双区域对比计算失败',
+      });
+    }
+  }
+
+  async function runTyphoonCompare(params: {
+    storm: string;
+    stageHours?: number;
+    useCurrentArea?: boolean;
+    metric?: SpatialGridMetric;
+    cellDeg?: number;
+  }) {
+    const seq = ++compareSeq;
+    const metric = params.metric ?? state.compareMetric;
+    const cellDeg = params.cellDeg ?? state.compareCellDeg;
+    patch({
+      compareKind: 'typhoon',
+      compareMetric: metric,
+      compareCellDeg: cellDeg,
+      compareLoading: true,
+      compareError: '',
+    });
+    try {
+      const res = await api<TyphoonCompareResponse>('/api/vts/spatial/compare/typhoon', {
+        storm: params.storm,
+        stage_hours: params.stageHours ?? 48,
+        cell_deg: cellDeg,
+        metric,
+        ...buildCompareGeoBody(Boolean(params.useCurrentArea)),
+      });
+      if (seq !== compareSeq) return;
+      patch({
+        typhoonCompareData: res,
+        compareLoading: false,
+        compareError: '',
+        typhoonCompareDiffView: 'during',
+        ...(res.status === 'ok' ? { deltaLayerVisible: true, spatialGridVisible: false } : {}),
+        toast:
+          res.status === 'ok'
+            ? `已完成台风 ${res.storm.name} 前/中/后交通对比并叠加密度变化图`
+            : res.message || '该台风与本地 AIS 无覆盖交集',
+      });
+    } catch (error) {
+      if (seq !== compareSeq) return;
+      patch({
+        compareLoading: false,
+        compareError: error instanceof Error ? error.message : '台风前后交通对比失败',
+      });
+    }
+  }
+
+  function clearCompareResults() {
+    patch({
+      deltaLayerVisible: false,
+      periodCompareData: null,
+      areaCompareData: null,
+      typhoonCompareData: null,
+      compareError: '',
+    });
+  }
+
+  // ===== Round 3B C19: 分析方案与查询条件持久化保存与一键复现 =====
+  function saveCurrentAnalysis(rawName: string) {
+    let kind: SavedAnalysisSnapshot['kind'] = 'area';
+    let summary = '';
+    if (state.areaSubTab === 'grid' || state.spatialGridVisible) {
+      kind = 'grid';
+      summary = `空间网格 ${state.spatialGridMetric} (${state.spatialGridCellDeg}°) · ${state.aisWindowStart.slice(5, 16)}~${state.aisWindowEnd.slice(5, 16)}`;
+    } else if (state.areaSubTab === 'compare' || state.deltaLayerVisible) {
+      if (state.compareKind === 'typhoon' && state.typhoonCompareData) {
+        kind = 'compare_typhoon';
+        summary = `台风 ${state.typhoonCompareData.storm.name} 前/中/后对比 (${state.compareCellDeg}°)`;
+      } else if (state.compareKind === 'areas' && state.areaCompareData) {
+        kind = 'compare_areas';
+        summary = `双区域对比：${state.areaCompareData.area_a.name} vs ${state.areaCompareData.area_b.name}`;
+      } else if (state.periodCompareData) {
+        kind = 'compare_periods';
+        summary = `双时段对比：${state.periodCompareData.period_a.time_window.start_time.slice(5, 10)} vs ${state.periodCompareData.period_b.time_window.start_time.slice(5, 10)}`;
+      }
+    } else {
+      summary = `区域分析 · ${state.aisWindowStart.slice(5, 16)}~${state.aisWindowEnd.slice(5, 16)}`;
+    }
+
+    const name = rawName.trim().slice(0, 36) || `${summary.slice(0, 26)}`;
+    const snap: SavedAnalysisSnapshot = {
+      id: `ana_${Date.now().toString(36)}`,
+      name,
+      kind,
+      savedAt: new Date().toISOString().slice(0, 19).replace('T', ' '),
+      summary,
+      windowStart: state.aisWindowStart,
+      windowEnd: state.aisWindowEnd,
+      gapMinutes: state.aisGapMinutes,
+      shipTypes: [...state.aisFilters.shipTypes],
+      statuses: [...state.aisFilters.statuses],
+      minSpeed: state.aisFilters.minSpeed,
+      maxSpeed: state.aisFilters.maxSpeed,
+      gridMetric: state.spatialGridMetric,
+      gridCellDeg: state.spatialGridCellDeg,
+      gridScope: state.spatialGridScope,
+      area: state.analysisRect
+        ? {
+            shape: state.analysisRect.shape,
+            bbox: [...state.analysisRect.bbox] as [number, number, number, number],
+            ...(state.analysisRect.polygon ? { polygon: state.analysisRect.polygon.map((p) => [p[0], p[1]] as [number, number]) } : {}),
+            ...(state.analysisRect.circle ? { circle: { ...state.analysisRect.circle } } : {}),
+          }
+        : null,
+      ...(kind === 'compare_periods' && state.periodCompareData
+        ? {
+            comparePeriods: {
+              startA: state.periodCompareData.period_a.time_window.start_time,
+              endA: state.periodCompareData.period_a.time_window.end_time,
+              startB: state.periodCompareData.period_b.time_window.start_time,
+              endB: state.periodCompareData.period_b.time_window.end_time,
+              metric: state.periodCompareData.metric,
+              cellDeg: state.periodCompareData.cell_deg,
+            },
+          }
+        : {}),
+      ...(kind === 'compare_typhoon' && state.typhoonCompareData
+        ? {
+            compareTyphoon: {
+              stormSid: state.typhoonCompareData.storm.sid,
+              stormName: state.typhoonCompareData.storm.name,
+              stageHours: state.typhoonCompareData.stages?.during.duration_hours || 48,
+              metric: state.typhoonCompareData.metric || state.compareMetric,
+              cellDeg: state.typhoonCompareData.cell_deg || state.compareCellDeg,
+            },
+          }
+        : {}),
+    };
+    const next = [snap, ...state.savedAnalyses].slice(0, 30);
+    saveSavedAnalyses(next);
+    patch({ savedAnalyses: next, toast: `已保存分析方案「${name}」` });
+  }
+
+  function restoreSavedAnalysis(id: string) {
+    const snap = state.savedAnalyses.find((s) => s.id === id);
+    if (!snap) return;
+
+    const restoredRect = snap.area
+      ? makeEmptyAnalysisRect(snap.area.shape, [...snap.area.bbox] as [number, number, number, number], {
+          polygon: snap.area.polygon?.map((p) => [p[0], p[1]] as [number, number]),
+          circle: snap.area.circle ? { ...snap.area.circle } : undefined,
+        })
+      : null;
+
+    patch({
+      mode: 'ais',
+      activePanel: 'area',
+      aisWindowPreset: 'custom',
+      aisWindowStart: snap.windowStart || state.aisWindowStart,
+      aisWindowEnd: snap.windowEnd || state.aisWindowEnd,
+      aisGapMinutes: snap.gapMinutes || 30,
+      aisFilters: {
+        ...state.aisFilters,
+        shipTypes: [...snap.shipTypes],
+        statuses: [...snap.statuses],
+        minSpeed: snap.minSpeed,
+        maxSpeed: snap.maxSpeed,
+      },
+      analysisRect: restoredRect,
+      spatialGridMetric: snap.gridMetric,
+      spatialGridCellDeg: snap.gridCellDeg,
+      spatialGridScope: snap.gridScope,
+      ...(restoredRect ? { flyTo: nextFly({ bounds: restoredRect.bbox }) } : {}),
+      toast: `已还原分析方案「${snap.name}」，正在重新计算…`,
+    });
+
+    if (restoredRect) {
+      void fetchAnalysisRectMoment(1);
+      void fetchAnalysisRectPeriod(1);
+    }
+    if (snap.kind === 'grid') {
+      patch({ areaSubTab: 'grid' });
+      void fetchSpatialGrid({ metric: snap.gridMetric, cellDeg: snap.gridCellDeg, scope: snap.gridScope });
+    } else if (snap.kind === 'compare_periods' && snap.comparePeriods) {
+      patch({ areaSubTab: 'compare', compareKind: 'periods' });
+      void runPeriodCompare({
+        startA: snap.comparePeriods.startA,
+        endA: snap.comparePeriods.endA,
+        startB: snap.comparePeriods.startB,
+        endB: snap.comparePeriods.endB,
+        useCurrentArea: Boolean(restoredRect),
+        metric: snap.comparePeriods.metric,
+        cellDeg: snap.comparePeriods.cellDeg,
+      });
+    } else if (snap.kind === 'compare_typhoon' && snap.compareTyphoon) {
+      patch({ areaSubTab: 'compare', compareKind: 'typhoon' });
+      void runTyphoonCompare({
+        storm: snap.compareTyphoon.stormSid,
+        stageHours: Math.round(snap.compareTyphoon.stageHours),
+        useCurrentArea: Boolean(restoredRect),
+        metric: snap.compareTyphoon.metric,
+        cellDeg: snap.compareTyphoon.cellDeg,
+      });
+    } else {
+      patch({ areaSubTab: 'custom' });
+      if (restoredRect) void fetchAreaFlowDwell({ page: 1 });
+    }
+  }
+
+  function deleteSavedAnalysis(id: string) {
+    const next = state.savedAnalyses.filter((s) => s.id !== id);
+    saveSavedAnalyses(next);
+    patch({ savedAnalyses: next, toast: '已删除保存的分析方案' });
   }
 
   function setAnalysisRectTab(tab: 'moment' | 'period') {
@@ -1586,11 +2594,17 @@ function createVtsStore() {
       draftRectCorner: null,
       draftAnalysisPoly: [],
       clickMode:
-        state.clickMode === 'draw_analysis_rect' || state.clickMode === 'draw_analysis_poly'
+        state.clickMode === 'draw_analysis_rect' ||
+        state.clickMode === 'draw_analysis_circle' ||
+        state.clickMode === 'draw_analysis_poly'
           ? 'inspect'
           : state.clickMode,
       mapContext: state.mapContext?.type === 'ais_area' ? null : state.mapContext,
     });
+    if (state.spatialGridVisible && state.spatialGridScope === 'area') {
+      patch({ spatialGridScope: 'all' });
+      void fetchSpatialGrid({ scope: 'all', silent: true });
+    }
   }
 
   function setShowDataCoverage(showDataCoverage: boolean) {
@@ -1664,6 +2678,8 @@ function createVtsStore() {
       if (state.pinnedVessels.length > 0) void refreshPinnedTracks();
       if (state.analysisRect) void fetchAnalysisRectPeriod(1);
       if (state.vesselExposure) void loadVesselExposure(state.vesselExposure.mmsi, { openTray: false });
+      if (state.spatialGridVisible) void fetchSpatialGrid({ silent: true });
+      if (state.areaTrendData) void fetchAreaTrend({ openTray: false, silent: true });
     }
   }
 
@@ -1691,6 +2707,8 @@ function createVtsStore() {
     if (state.typhoonVisible && state.selectedTyphoon && state.typhoonIncludeImpact && state.typhoonScreenMode === 'period') {
       void fetchTyphoonScreening({ page: 1, silent: true });
     }
+    if (state.spatialGridVisible) void fetchSpatialGrid({ silent: true });
+    if (state.areaTrendData) void fetchAreaTrend({ openTray: false, silent: true });
   }
 
   function setAisCustomWindow(startUtc: string, endUtc: string) {
@@ -1734,6 +2752,8 @@ function createVtsStore() {
     if (state.vesselExposure) {
       void loadVesselExposure(state.vesselExposure.mmsi, { openTray: false, startTime: start, endTime: end });
     }
+    if (state.spatialGridVisible) void fetchSpatialGrid({ silent: true });
+    if (state.areaTrendData) void fetchAreaTrend({ openTray: false, silent: true });
   }
 
   function stepAisTimeMinutes(deltaMin: number, opts?: { unclamped?: boolean }) {
@@ -1896,7 +2916,7 @@ function createVtsStore() {
 
     if (action.action === 'set_ais_vessels') {
       const coords = action.vessels
-        .map((v) => [Number(v.lon ?? v.avg_lon), Number(v.lat ?? v.avg_lat)] as [number, number])
+        .map((v) => [Number(v.lon), Number(v.lat)] as [number, number])
         .filter(([lon, lat]) => Number.isFinite(lon) && Number.isFinite(lat));
       const bounds = boundsOfCoords(coords);
       patch({
@@ -1959,14 +2979,14 @@ function createVtsStore() {
     }
 
     if (action.action === 'set_typhoon_impact') {
-      const vessels = (action.vessels || []).filter((v) => Number.isFinite(Number(v.lat ?? v.avg_lat)));
-      patch({
-        typhoonVisible: true,
-        activePanel: 'weather',
-        selectedTyphoon: action.storm,
-        typhoonImpactVessels: vessels,
-        ...(silentToast ? {} : { toast: `已标出 ${vessels.length} 艘受台风影响船舶` }),
-      });
+      const stormKey = action.storm?.sid || action.storm?.name;
+      if (stormKey) {
+        patch({ typhoonVisible: true, activePanel: 'weather', typhoonIncludeImpact: true });
+        void loadTyphoonDetail(stormKey, true, { fitBounds: true });
+        if (!silentToast) {
+          patch({ toast: `已加载台风 ${action.storm.name} 及受影响船舶筛查` });
+        }
+      }
     }
   }
 
@@ -2637,6 +3657,8 @@ function createVtsStore() {
       void fetchTyphoonScreening({ page: 1, silent: true });
     }
     if (state.vesselExposure) void loadVesselExposure(state.vesselExposure.mmsi, { openTray: false });
+    if (state.spatialGridVisible) void fetchSpatialGrid({ silent: true });
+    if (state.areaTrendData) void fetchAreaTrend({ openTray: false, silent: true });
   }
 
   async function runVesselExposureCompare(mmsisOverride?: string[]) {
@@ -2792,7 +3814,6 @@ function createVtsStore() {
         typhoonVisible: true,
         selectedTyphoon: mergedStorm,
         typhoonTrack: track,
-        typhoonImpactVessels: [],
         typhoonScreenData: null,
         typhoonScreenPage: 1,
         typhoonScreenError: '',
@@ -2823,7 +3844,6 @@ function createVtsStore() {
       if (reqId !== typhoonReqSeq) return;
       patch({
         typhoonTrack: [],
-        typhoonImpactVessels: [],
         typhoonScreenData: null,
         typhoonLoading: false,
         typhoonError: error instanceof Error ? error.message : '加载台风详情失败',
@@ -3192,7 +4212,6 @@ function createVtsStore() {
     loadSelectedVesselTrack,
     jumpToVesselNearestTime,
     backFromVesselDetail,
-    clearSelectedVessel,
     pinVessel,
     createVesselGroup,
     deleteVesselGroup,
@@ -3201,10 +4220,13 @@ function createVtsStore() {
     unpinVessel,
     togglePinnedVisibility,
     clearPinnedVessels,
-    refreshPinnedTracks,
     pinBatchVessels,
     toggleFollowVessel,
+    setAreaSubTab,
     startAnalysisRectDraw,
+    setAnalysisCircleRadiusNm,
+    startAnalysisCircleDraw,
+    setAnalysisCircle,
     startAnalysisPolyDraw,
     addAnalysisPolyVertex,
     undoAnalysisPolyVertex,
@@ -3214,6 +4236,33 @@ function createVtsStore() {
     setAnalysisRectTab,
     setAnalysisRectPage,
     clearAnalysisRect,
+    saveCurrentStudyArea,
+    loadSavedStudyArea,
+    deleteSavedStudyArea,
+    fetchSpatialGrid,
+    setSpatialGridVisible,
+    setSpatialGridMetric,
+    setSpatialGridCellDeg,
+    setSpatialGridScope,
+    selectSpatialGridCell,
+    clearSelectedGridCell,
+    fetchAreaTrend,
+    setAreaTrendBucket,
+    fetchAreaFlowDwell,
+    generateAreaReport,
+    closeAreaReportModal,
+    setCompareKind,
+    setCompareMetric,
+    setCompareCellDeg,
+    setDeltaLayerVisible,
+    setTyphoonCompareDiffView,
+    runPeriodCompare,
+    runAreaCompare,
+    runTyphoonCompare,
+    clearCompareResults,
+    saveCurrentAnalysis,
+    restoreSavedAnalysis,
+    deleteSavedAnalysis,
     setShowDataCoverage,
     focusDataCoverage,
     openAreaPanel,
@@ -3409,7 +4458,6 @@ function createVtsStore() {
     clearToast: () => patch({ toast: '' }),
     applyMapAction,
     replayTurnOverlays,
-    syncRecentPlans,
     loadDecisions,
     deleteDecision,
     clearDecisions,
@@ -3434,7 +4482,6 @@ function createVtsStore() {
     runVesselExposureCompare,
     clearVesselCompare: () => patch({ vesselCompare: null, vesselCompareError: '' }),
     setTrackHoverTimeUtc: (trackHoverTimeUtc: string | null) => patch({ trackHoverTimeUtc }),
-    fetchWeatherField,
     setWeatherField,
     setWeatherArrowsVisible,
     setWeatherOpacity,

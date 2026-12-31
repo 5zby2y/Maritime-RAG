@@ -28,7 +28,7 @@ interface Props {
 
 const PANEL_TITLES: Record<string, { title: string; subtitle: string }> = {
   vessels: { title: '船位态势', subtitle: '视野自动刷新 · 多维筛选与单船轨迹' },
-  area: { title: '区域分析', subtitle: '矩形 / 多边形选船 · 时刻与时段统计' },
+  area: { title: '空间分析', subtitle: '自定义区域、密度网格、进出停留与时空对比' },
   fleet: { title: '我的船舶', subtitle: '多船收藏固定 · 轨迹与航速同步对比' },
   weather: { title: '气象海况', subtitle: 'ERA5 风浪涌图层 · 台风专题与同步回放' },
   route: { title: '航线规划', subtitle: '吴淞口 S-101 航道与 S-102 5m 水深' },

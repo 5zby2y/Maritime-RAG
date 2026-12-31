@@ -1452,7 +1452,7 @@ class RoutingService:
 
         # 若外部传入最新动态他船或覆盖了航速，重算动态会遇 DCPA
         fresh_dyn_eval = (
-            _evaluate_dynamic_encounters(plan.waypoints, eff_speed, eff_targets or [])
+            _evaluate_route_vs_targets(plan.waypoints, eff_speed, eff_targets or [])
             if (dynamic_targets is not None or override_max_speed_kn is not None)
             else plan.dynamic_eval
         )

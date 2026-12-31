@@ -27,6 +27,7 @@ export type ClickMode =
   | 'draw_nogo_poly'
   | 'add_nogo_circle'
   | 'draw_analysis_rect'
+  | 'draw_analysis_circle'
   | 'draw_analysis_poly'
   | 'weather_probe'
   | 'measure';
@@ -43,7 +44,439 @@ export type LayerToggleKey =
   | 'aids'
   | 's102frame';
 
-export type BottomTrayTab = 'profile' | 'timeline' | 'speed' | 'typhoon' | 'exposure';
+export type BottomTrayTab = 'profile' | 'timeline' | 'speed' | 'typhoon' | 'exposure' | 'trend';
+
+export type SpatialGridMetric = 'density' | 'activity_hours' | 'distance_nm' | 'mean_speed';
+export type SpatialGridScope = 'all' | 'area' | 'viewport';
+
+export interface SpatialGridCell {
+  cell_id: string;
+  gx: number;
+  gy: number;
+  bbox: [number, number, number, number];
+  center_lon: number;
+  center_lat: number;
+  vessel_count: number;
+  point_count: number;
+  activity_hours: number;
+  distance_nm: number;
+  mean_speed_kn: number | null;
+  speed_sample_count: number;
+  speed_valid_hours: number;
+  dominant_ship_class: string | null;
+  ship_type_counts: Record<string, number>;
+}
+
+export interface SpatialGridResponse {
+  dataset: string;
+  timezone: string;
+  coverage_status: 'covered' | 'outside_coverage' | 'outside_time_range';
+  shape: 'rectangle' | 'circle' | 'polygon';
+  bbox: [number, number, number, number];
+  cell_deg: number;
+  gap_minutes: number;
+  time_window: { start_time: string; end_time: string };
+  metric: SpatialGridMetric;
+  methodology: Record<string, string>;
+  totals: {
+    total_vessels: number;
+    total_cells: number;
+    total_activity_hours: number;
+    total_distance_nm: number;
+    excluded_gap_hours: number;
+    excluded_gap_count: number;
+  };
+  value_stats: { min: number | null; max: number | null; p95: number | null };
+  cells: SpatialGridCell[];
+}
+
+export interface SpatialGridCellVessel {
+  mmsi: string;
+  ship_class: string;
+  point_count: number;
+  activity_hours: number;
+  distance_nm: number;
+  mean_speed_kn: number | null;
+  first_seen: string | null;
+  last_seen: string | null;
+}
+
+export interface SpatialGridCellDetailResponse {
+  timezone: string;
+  time_window: { start_time: string; end_time: string };
+  cell_deg: number;
+  gap_minutes: number;
+  cell: SpatialGridCell;
+  total_vessels: number;
+  page: number;
+  page_size: number;
+  total_pages: number;
+  vessels: SpatialGridCellVessel[];
+}
+
+export interface AreaTrendBucket {
+  bucket_time: string;
+  data_status: 'ok' | 'zero' | 'no_data';
+  vessel_count: number | null;
+  point_count: number;
+  activity_hours: number | null;
+  distance_nm: number | null;
+  mean_speed_kn: number | null;
+}
+
+export interface AreaTrendResponse {
+  dataset: string;
+  timezone: string;
+  bucket: 'hour' | 'day';
+  shape: 'rectangle' | 'circle' | 'polygon';
+  bbox: [number, number, number, number];
+  time_window: { start_time: string; end_time: string };
+  dataset_time_range?: { min_time?: string | null; max_time?: string | null } | null;
+  gap_minutes: number;
+  summary: {
+    total_buckets: number;
+    covered_buckets: number;
+    zero_buckets: number;
+    no_data_buckets: number;
+    peak_vessels: number;
+    total_activity_hours: number;
+  };
+  buckets: AreaTrendBucket[];
+}
+
+export interface SavedStudyArea {
+  id: string;
+  name: string;
+  shape: 'rectangle' | 'circle' | 'polygon';
+  bbox: [number, number, number, number];
+  polygon?: [number, number][];
+  circle?: { lat: number; lon: number; radius_nm: number };
+  createdAt: string;
+}
+
+// ===== Round 3B: C10-C11 进出停留、C13 报告、C14-C18 对比与航路偏移、C19 分析存档 =====
+
+export interface AreaFlowSummary {
+  total_vessels: number;
+  total_entries: number;
+  total_exits: number;
+  total_transits: number;
+  vessels_with_entry: number;
+  vessels_with_exit: number;
+  vessels_with_transit: number;
+  started_inside_vessels: number;
+  ended_inside_vessels: number;
+  gap_broken_visits: number;
+}
+
+export interface AreaDwellSummary {
+  dwell_speed_kn: number;
+  min_dwell_minutes: number;
+  dwelling_vessel_count: number;
+  total_inside_hours: number;
+  total_dwell_hours: number;
+  mean_inside_hours: number;
+  mean_dwell_hours: number;
+  median_dwell_hours: number;
+  max_dwell_hours: number;
+}
+
+export interface AreaFlowDwellVessel {
+  mmsi: string;
+  ship_class: string;
+  latest_status: string;
+  inside_points: number;
+  first_inside: string | null;
+  last_inside: string | null;
+  entries: number;
+  exits: number;
+  transits: number;
+  started_inside: boolean;
+  ended_inside: boolean;
+  inside_hours: number;
+  dwell_hours: number;
+  is_dwelling: boolean;
+  inside_dist_nm: number;
+  mean_speed_kn: number | null;
+}
+
+export interface AreaFlowDwellResponse {
+  dataset: string;
+  timezone: string;
+  coverage_status: 'covered' | 'outside_coverage' | 'outside_time_range';
+  shape: 'rectangle' | 'circle' | 'polygon';
+  bbox: [number, number, number, number];
+  area_nm2: number;
+  time_window: { start_time: string; end_time: string };
+  gap_minutes: number;
+  flow_summary: AreaFlowSummary;
+  dwell_summary: AreaDwellSummary;
+  methodology: string;
+  total_vessels: number;
+  page: number;
+  page_size: number;
+  total_pages: number;
+  vessels: AreaFlowDwellVessel[];
+  dwelling_vessels: AreaFlowDwellVessel[];
+}
+
+export interface AreaReportResponse {
+  timezone: string;
+  generated_at_utc: string;
+  area_name: string;
+  shape: 'rectangle' | 'circle' | 'polygon';
+  bbox: [number, number, number, number];
+  area_nm2: number;
+  coverage_status: string;
+  time_window: { start_time: string; end_time: string };
+  gap_minutes: number;
+  overview: {
+    total_vessels: number;
+    total_points: number;
+    total_activity_hours: number;
+    total_distance_nm: number;
+    weighted_mean_speed_kn: number | null;
+    excluded_gap_hours: number;
+    excluded_gap_count: number;
+    ship_type_counts: Record<string, number>;
+    status_counts: Record<string, number>;
+  };
+  flow_summary: AreaFlowSummary;
+  dwell_summary: AreaDwellSummary;
+  trend: {
+    bucket: 'hour' | 'day';
+    summary: AreaTrendResponse['summary'];
+    buckets: AreaTrendBucket[];
+  };
+  hotspot_cells: SpatialGridCell[];
+  top_vessels: AisAreaPeriodVessel[];
+  dwelling_vessels: AreaFlowDwellVessel[];
+  methodology: {
+    area: string;
+    flow_dwell: string;
+    grid: Record<string, string>;
+  };
+  markdown_report: string;
+}
+
+export interface DeltaGridCell {
+  cell_id: string;
+  gx: number;
+  gy: number;
+  bbox: [number, number, number, number];
+  center_lon: number;
+  center_lat: number;
+  val_a: number;
+  val_b: number;
+  delta: number;
+  pct_change: number | null;
+  vessels_a: number;
+  vessels_b: number;
+  hours_a: number;
+  hours_b: number;
+  dist_a: number;
+  dist_b: number;
+  speed_a: number | null;
+  speed_b: number | null;
+}
+
+export interface CorridorAxisBin {
+  band: string;
+  center: number;
+  val_a: number;
+  val_b: number;
+  delta: number;
+}
+
+export interface CorridorShiftInfo {
+  centroid: {
+    from_lon: number;
+    from_lat: number;
+    to_lon: number;
+    to_lat: number;
+    shift_nm: number;
+    bearing_deg: number;
+    direction_label: string;
+  } | null;
+  lon_profile: CorridorAxisBin[];
+  lat_profile: CorridorAxisBin[];
+  top_increased_cells: DeltaGridCell[];
+  top_decreased_cells: DeltaGridCell[];
+}
+
+export interface SpatialKpiDeltas {
+  vessels_delta: number;
+  vessels_pct: number | null;
+  activity_hours_delta: number;
+  activity_hours_pct: number | null;
+  distance_nm_delta: number;
+  distance_nm_pct: number | null;
+  mean_speed_delta: number | null;
+}
+
+export interface SpatialStageTotals {
+  total_vessels: number;
+  total_cells: number;
+  total_activity_hours: number;
+  total_distance_nm: number;
+  weighted_mean_speed_kn?: number | null;
+  excluded_gap_hours: number;
+  excluded_gap_count: number;
+}
+
+export interface PeriodCompareResponse {
+  timezone: string;
+  mode: 'dual_period';
+  shape: 'rectangle' | 'circle' | 'polygon';
+  bbox: [number, number, number, number];
+  cell_deg: number;
+  gap_minutes: number;
+  metric: SpatialGridMetric;
+  period_a: {
+    label: string;
+    coverage_status: string;
+    time_window: { start_time: string; end_time: string };
+    totals: SpatialStageTotals;
+    ship_type_counts: Record<string, number>;
+  };
+  period_b: {
+    label: string;
+    coverage_status: string;
+    time_window: { start_time: string; end_time: string };
+    totals: SpatialStageTotals;
+    ship_type_counts: Record<string, number>;
+  };
+  kpi_deltas: SpatialKpiDeltas;
+  delta_stats: {
+    max_abs: number;
+    p95_abs: number;
+    increased_cells: number;
+    decreased_cells: number;
+    unchanged_cells: number;
+  };
+  delta_cells: DeltaGridCell[];
+  corridor_shift: CorridorShiftInfo;
+}
+
+export interface AreaCompareSide {
+  name: string;
+  shape: 'rectangle' | 'circle' | 'polygon';
+  bbox: [number, number, number, number];
+  area_nm2: number;
+  coverage_status: string;
+  time_window: { start_time: string; end_time: string };
+  totals: SpatialStageTotals;
+  ship_type_counts: Record<string, number>;
+  flow_summary: AreaFlowSummary;
+  dwell_summary: AreaDwellSummary;
+  vessels_per_100nm2: number;
+  hours_per_100nm2: number;
+}
+
+export interface AreaCompareResponse {
+  timezone: string;
+  mode: 'dual_area';
+  time_window: { start_time: string; end_time: string };
+  gap_minutes: number;
+  area_a: AreaCompareSide;
+  area_b: AreaCompareSide;
+  deltas: {
+    vessels_delta: number;
+    vessels_pct: number | null;
+    activity_hours_delta: number;
+    activity_hours_pct: number | null;
+    distance_nm_delta: number;
+    distance_nm_pct: number | null;
+    vessels_per_100nm2_delta: number;
+    dwell_hours_delta: number;
+    transits_delta: number;
+  };
+}
+
+export interface TyphoonStageCard {
+  label: string;
+  duration_hours: number;
+  coverage_status: string;
+  time_window: { start_time: string; end_time: string };
+  totals: SpatialStageTotals;
+  ship_type_counts: Record<string, number>;
+}
+
+export interface TyphoonStageDiff {
+  metric: SpatialGridMetric;
+  kpi_deltas: SpatialKpiDeltas;
+  delta_stats: {
+    max_abs: number;
+    p95_abs: number;
+    increased_cells: number;
+    decreased_cells: number;
+    unchanged_cells: number;
+  };
+  delta_cells: DeltaGridCell[];
+  corridor_shift: CorridorShiftInfo;
+}
+
+export interface TyphoonCompareResponse {
+  timezone: string;
+  mode: 'typhoon_stages';
+  status: 'ok' | 'outside_coverage';
+  message?: string;
+  storm: TyphoonSummary;
+  shape?: 'rectangle' | 'circle' | 'polygon';
+  bbox?: [number, number, number, number];
+  cell_deg?: number;
+  gap_minutes?: number;
+  metric?: SpatialGridMetric;
+  notes?: string[];
+  stages: {
+    before: TyphoonStageCard;
+    during: TyphoonStageCard;
+    after: TyphoonStageCard;
+  } | null;
+  during_vs_before: TyphoonStageDiff | null;
+  after_vs_before: TyphoonStageDiff | null;
+}
+
+export type SpatialCompareKind = 'periods' | 'areas' | 'typhoon';
+
+export interface SavedAnalysisSnapshot {
+  id: string;
+  name: string;
+  kind: 'grid' | 'area' | 'compare_periods' | 'compare_areas' | 'compare_typhoon';
+  savedAt: string;
+  summary: string;
+  windowStart: string;
+  windowEnd: string;
+  gapMinutes: number;
+  shipTypes: string[];
+  statuses: string[];
+  minSpeed: string;
+  maxSpeed: string;
+  gridMetric: SpatialGridMetric;
+  gridCellDeg: number;
+  gridScope: SpatialGridScope;
+  area?: {
+    shape: 'rectangle' | 'circle' | 'polygon';
+    bbox: [number, number, number, number];
+    polygon?: [number, number][];
+    circle?: { lat: number; lon: number; radius_nm: number };
+  } | null;
+  comparePeriods?: {
+    startA: string;
+    endA: string;
+    startB: string;
+    endB: string;
+    metric: SpatialGridMetric;
+    cellDeg: number;
+  };
+  compareTyphoon?: {
+    stormSid: string;
+    stormName: string;
+    stageHours: number;
+    metric: SpatialGridMetric;
+    cellDeg: number;
+  };
+}
 
 export type Era5FieldMode = 'none' | 'wind' | 'wave' | 'swell';
 export type WindUnit = 'kt' | 'ms' | 'bft';
@@ -424,6 +857,7 @@ export interface AisSnapshotResponse {
   missing_draught_in_view: number;
   missing_speed_in_view: number;
   ship_type_counts: Record<string, number>;
+  status_counts?: Record<string, number>;
   clusters: AisCluster[];
   vessels: AisSnapshotVessel[];
   page: number;
@@ -497,11 +931,14 @@ export interface AisAreaPeriodResponse {
   timezone: string;
   mode: 'period';
   bbox: [number, number, number, number];
+  circle?: { lon: number; lat: number; radius_nm: number } | null;
   coverage_status: 'covered' | 'outside_coverage';
   time_window: { start_time: string | null; end_time: string | null };
   total_vessels: number;
   total_points: number;
   ship_type_counts: Record<string, number>;
+  status_counts?: Record<string, number>;
+  methodology?: string;
   page: number;
   page_size: number;
   total_pages: number;
@@ -519,9 +956,10 @@ export interface DataCoverageItem {
 }
 
 export interface AnalysisRectState {
-  shape: 'rectangle' | 'polygon';
+  shape: 'rectangle' | 'circle' | 'polygon';
   bbox: [number, number, number, number];
   polygon?: [number, number][]; // [lat, lon]
+  circle?: { lat: number; lon: number; radius_nm: number };
   tab: 'moment' | 'period';
   coverageStatus: 'covered' | 'outside_coverage';
   momentVessels: AisSnapshotVessel[];
@@ -529,11 +967,14 @@ export interface AnalysisRectState {
   momentPage: number;
   momentTotalPages: number;
   momentShipTypeCounts: Record<string, number>;
+  momentStatusCounts: Record<string, number>;
   periodVessels: AisAreaPeriodVessel[];
   periodTotal: number;
   periodPage: number;
   periodTotalPages: number;
   periodShipTypeCounts: Record<string, number>;
+  periodStatusCounts: Record<string, number>;
+  methodology?: string;
   loading: boolean;
   error: string;
 }
@@ -553,8 +994,6 @@ export interface VesselReturnContext {
 export interface AisVessel {
   mmsi: number | string;
   ship_class?: string;
-  avg_lon?: number;
-  avg_lat?: number;
   lon?: number;
   lat?: number;
   speed?: number | null;

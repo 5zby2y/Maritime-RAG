@@ -13,6 +13,7 @@ import {
   STRATEGY_SHORT,
   typhoonIntensityOf,
 } from '../../lib/mapLayers';
+import { exportTrendCsv } from '../../lib/spatialExport';
 import { vtsStore, type VtsState } from '../../lib/vtsStore';
 import type { AisTrack, AisTrackPoint, TrackWindowPreset, TyphoonTrackPoint, VesselExposurePoint } from '../../types/vts';
 import Icon from '../Icon';
@@ -147,6 +148,8 @@ function buildExposurePaths(
 export default function VtsBottomTray({ state }: Props) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const [navCurveMode, setNavCurveMode] = useState<NavCurveMode>('both');
+  const [trendMetric, setTrendMetric] = useState<'vessels' | 'hours' | 'speed'>('vessels');
+  const [trendHoverIdx, setTrendHoverIdx] = useState<number | null>(null);
   const [speedHoverPt, setSpeedHoverPt] = useState<{
     mmsi: string;
     color: string;
@@ -210,9 +213,15 @@ export default function VtsBottomTray({ state }: Props) {
       state.vesselExposureError ||
       (state.vesselExposure && state.vesselExposure.series.length >= 2),
   );
+  const hasTrendChart = Boolean(
+    state.areaTrendLoading ||
+      state.areaTrendError ||
+      (state.areaTrendData && state.areaTrendData.buckets.length > 0),
+  );
 
   const canShow =
-    state.bottomTrayOpen && (hasProfile || hasGlobalUtcTimeline || hasSpeedChart || hasTyphoonChart || hasExposureChart);
+    state.bottomTrayOpen &&
+    (hasProfile || hasGlobalUtcTimeline || hasSpeedChart || hasTyphoonChart || hasExposureChart || hasTrendChart);
 
   const winStartMs = parseUtcMs(state.aisWindowStart) ?? 0;
   const winEndMs = parseUtcMs(state.aisWindowEnd) ?? 0;
@@ -405,13 +414,15 @@ export default function VtsBottomTray({ state }: Props) {
   const activeTab =
     state.bottomTrayTab === 'profile' && hasProfile
       ? 'profile'
-      : state.bottomTrayTab === 'exposure' && hasExposureChart
-        ? 'exposure'
-        : state.bottomTrayTab === 'typhoon' && hasTyphoonChart
-          ? 'typhoon'
-          : state.bottomTrayTab === 'speed' && hasSpeedChart
-            ? 'speed'
-            : 'timeline';
+      : state.bottomTrayTab === 'trend' && hasTrendChart
+        ? 'trend'
+        : state.bottomTrayTab === 'exposure' && hasExposureChart
+          ? 'exposure'
+          : state.bottomTrayTab === 'typhoon' && hasTyphoonChart
+            ? 'typhoon'
+            : state.bottomTrayTab === 'speed' && hasSpeedChart
+              ? 'speed'
+              : 'timeline';
 
   const drawerOpen = state.activePanel !== null;
   const profile = state.routeProfile;
@@ -838,6 +849,18 @@ export default function VtsBottomTray({ state }: Props) {
               <span>台风强度 ({state.selectedTyphoon?.name})</span>
             </button>
           )}
+          {hasTrendChart && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'trend'}
+              className={activeTab === 'trend' ? 'vts-tray-tab active' : 'vts-tray-tab'}
+              onClick={() => vtsStore.setBottomTrayTab('trend')}
+            >
+              <Icon name="chartLine" />
+              <span>区域趋势 ({state.areaTrendBucket === 'hour' ? '逐时' : '逐天'})</span>
+            </button>
+          )}
           {hasProfile && (
             <button
               type="button"
@@ -894,6 +917,60 @@ export default function VtsBottomTray({ state }: Props) {
               <span className="warn-text">峰值 {state.selectedTyphoon.peak_wind_kt ?? '-'} kt</span>
               <span>最低气压 {state.selectedTyphoon.min_pres_hpa ?? '-'} hPa</span>
               <span>{state.typhoonTrack.length} 观测点</span>
+            </>
+          )}
+          {activeTab === 'trend' && state.areaTrendData && (
+            <>
+              <span className="ok-text">覆盖 {state.areaTrendData.summary.covered_buckets} 桶</span>
+              {state.areaTrendData.summary.zero_buckets > 0 && (
+                <span>零值 {state.areaTrendData.summary.zero_buckets}</span>
+              )}
+              {state.areaTrendData.summary.no_data_buckets > 0 && (
+                <span className="warn-text">无数据 {state.areaTrendData.summary.no_data_buckets}</span>
+              )}
+              <span>峰值 {state.areaTrendData.summary.peak_vessels} 艘</span>
+              <div className="vts-preset-pills">
+                <button
+                  type="button"
+                  className={state.areaTrendBucket === 'hour' ? 'vts-pill-mini active' : 'vts-pill-mini'}
+                  onClick={() => vtsStore.setAreaTrendBucket('hour')}
+                >
+                  逐时
+                </button>
+                <button
+                  type="button"
+                  className={state.areaTrendBucket === 'day' ? 'vts-pill-mini active' : 'vts-pill-mini'}
+                  onClick={() => vtsStore.setAreaTrendBucket('day')}
+                >
+                  逐天
+                </button>
+              </div>
+              <div className="vts-preset-pills">
+                {(
+                  [
+                    ['vessels', '船数'],
+                    ['hours', '船时'],
+                    ['speed', '均速'],
+                  ] as const
+                ).map(([mk, ml]) => (
+                  <button
+                    key={mk}
+                    type="button"
+                    className={trendMetric === mk ? 'vts-pill-mini active' : 'vts-pill-mini'}
+                    onClick={() => setTrendMetric(mk)}
+                  >
+                    {ml}
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                className="vts-pill-mini"
+                title="导出趋势数据 CSV (C20)"
+                onClick={() => exportTrendCsv(state.areaTrendData!)}
+              >
+                CSV
+              </button>
             </>
           )}
           {activeTab === 'timeline' && hasEncounterTimeline && encounterMeta && (
@@ -1616,6 +1693,187 @@ export default function VtsBottomTray({ state }: Props) {
               </div>
             )}
           </div>
+        </div>
+      )}
+
+      {/* ===== Tab 1.8: C12 区域交通时间趋势（逐时 / 逐天，明确区分 no_data 与真实零值） ===== */}
+      {activeTab === 'trend' && (
+        <div className="vts-profile-wrap">
+          {state.areaTrendLoading && !state.areaTrendData ? (
+            <div className="vts-tray-loading">正在统计研究区域交通时间趋势（UTC 分桶）…</div>
+          ) : state.areaTrendError ? (
+            <div className="vts-tray-loading">
+              <span>{state.areaTrendError}</span>{' '}
+              <button type="button" className="vts-chip-btn primary" onClick={() => void vtsStore.fetchAreaTrend()}>
+                重试
+              </button>
+            </div>
+          ) : !state.areaTrendData || state.areaTrendData.buckets.length === 0 ? (
+            <div className="vts-tray-loading">暂无趋势分桶数据</div>
+          ) : (
+            (() => {
+              const td = state.areaTrendData;
+              const buckets = td.buckets;
+              const tSvgH = 122;
+              const tPadL = 40;
+              const tPadR = 14;
+              const tPadT = 10;
+              const tPadB = 22;
+              const tPlotW = svgW - tPadL - tPadR;
+              const tPlotH = tSvgH - tPadT - tPadB;
+              const valOf = (b: (typeof buckets)[number]) =>
+                trendMetric === 'vessels'
+                  ? b.vessel_count
+                  : trendMetric === 'hours'
+                    ? b.activity_hours
+                    : b.mean_speed_kn;
+              const validVals = buckets
+                .filter((b) => b.data_status === 'ok')
+                .map((b) => valOf(b))
+                .filter((v): v is number => v != null && Number.isFinite(v));
+              const maxVal = Math.max(
+                trendMetric === 'speed' ? 18 : 1,
+                ...(validVals.length ? validVals : [1]),
+              );
+              const unit = trendMetric === 'vessels' ? '艘' : trendMetric === 'hours' ? 'h' : 'kn';
+              const barColor = trendMetric === 'vessels' ? '#0284c7' : trendMetric === 'hours' ? '#0f766e' : '#d97706';
+              const colW = tPlotW / Math.max(1, buckets.length);
+              const barW = Math.max(1.8, Math.min(28, colW * 0.76));
+              const hovBucket =
+                trendHoverIdx != null && trendHoverIdx >= 0 && trendHoverIdx < buckets.length
+                  ? buckets[trendHoverIdx]
+                  : null;
+
+              return (
+                <div className="vts-profile-chart-area">
+                  <svg
+                    className="vts-profile-svg"
+                    viewBox={`0 0 ${svgW} ${tSvgH}`}
+                    preserveAspectRatio="none"
+                    onMouseLeave={() => setTrendHoverIdx(null)}
+                  >
+                    <defs>
+                      <pattern
+                        id="vtsNoDataHatch"
+                        width="6"
+                        height="6"
+                        patternTransform="rotate(45 0 0)"
+                        patternUnits="userSpaceOnUse"
+                      >
+                        <rect width="6" height="6" fill="rgba(226, 232, 240, 0.55)" />
+                        <line x1="0" y1="0" x2="0" y2="6" stroke="rgba(148, 163, 184, 0.55)" strokeWidth="2" />
+                      </pattern>
+                    </defs>
+
+                    {[0, 0.5, 1].map((f) => {
+                      const y = tPadT + (1 - f) * tPlotH;
+                      const lblVal = f * maxVal;
+                      const lbl =
+                        trendMetric === 'vessels'
+                          ? `${Math.round(lblVal)}`
+                          : `${lblVal >= 100 ? Math.round(lblVal) : lblVal.toFixed(1)}`;
+                      return (
+                        <g key={f}>
+                          <line x1={tPadL} x2={svgW - tPadR} y1={y} y2={y} stroke="var(--vts-border)" strokeWidth="1" />
+                          <text x={tPadL - 5} y={y + 3} textAnchor="end" className="vts-svg-axis">
+                            {lbl}
+                          </text>
+                        </g>
+                      );
+                    })}
+
+                    {buckets.map((b, i) => {
+                      const cx = tPadL + (i + 0.5) * colW;
+                      const x0 = tPadL + i * colW;
+                      const isHov = trendHoverIdx === i;
+                      if (b.data_status === 'no_data') {
+                        return (
+                          <g
+                            key={b.bucket_time}
+                            onMouseEnter={() => setTrendHoverIdx(i)}
+                            style={{ cursor: 'not-allowed' }}
+                          >
+                            <rect
+                              x={x0}
+                              y={tPadT}
+                              width={Math.max(1, colW)}
+                              height={tPlotH}
+                              fill="url(#vtsNoDataHatch)"
+                              opacity={isHov ? 1 : 0.8}
+                            />
+                          </g>
+                        );
+                      }
+                      const rawV = valOf(b) ?? 0;
+                      const h = b.data_status === 'ok' ? Math.max(2, (rawV / maxVal) * tPlotH) : 2;
+                      const y = tPadT + tPlotH - h;
+                      return (
+                        <g
+                          key={b.bucket_time}
+                          onMouseEnter={() => setTrendHoverIdx(i)}
+                          onClick={() => {
+                            vtsStore.setAisPlaybackPlaying(false);
+                            vtsStore.setAisAtTime(b.bucket_time, {
+                              refreshSnapshot: true,
+                              refreshDetail: true,
+                              keepWindow: true,
+                            });
+                          }}
+                          style={{ cursor: 'pointer' }}
+                        >
+                          <rect x={x0} y={tPadT} width={Math.max(1, colW)} height={tPlotH} fill="transparent" />
+                          <rect
+                            x={cx - barW / 2}
+                            y={y}
+                            width={barW}
+                            height={h}
+                            rx={1.5}
+                            fill={b.data_status === 'zero' ? '#94a3b8' : barColor}
+                            opacity={isHov ? 1 : b.data_status === 'zero' ? 0.5 : 0.82}
+                          />
+                        </g>
+                      );
+                    })}
+
+                    <text x={tPadL} y={tSvgH - 5} textAnchor="start" className="vts-svg-axis">
+                      {buckets[0].bucket_time.slice(5, td.bucket === 'day' ? 10 : 16)} UTC
+                    </text>
+                    <text x={tPadL + tPlotW / 2} y={tSvgH - 5} textAnchor="middle" className="vts-svg-axis">
+                      {buckets[Math.floor(buckets.length / 2)].bucket_time.slice(5, td.bucket === 'day' ? 10 : 16)} UTC
+                    </text>
+                    <text x={svgW - tPadR} y={tSvgH - 5} textAnchor="end" className="vts-svg-axis">
+                      {buckets[buckets.length - 1].bucket_time.slice(5, td.bucket === 'day' ? 10 : 16)} UTC
+                    </text>
+                  </svg>
+
+                  {hovBucket ? (
+                    <div className="vts-profile-hover-readout vts-mono">
+                      <span>{hovBucket.bucket_time.slice(0, td.bucket === 'day' ? 10 : 16)} UTC</span>
+                      {hovBucket.data_status === 'no_data' ? (
+                        <span className="warn-text">无数据（超出 AIS 数据集覆盖范围，非零值）</span>
+                      ) : hovBucket.data_status === 'zero' ? (
+                        <span>真实零值：0 艘（在数据集覆盖期内）</span>
+                      ) : (
+                        <>
+                          <span className="ok-text">{hovBucket.vessel_count} 艘</span>
+                          <span>船时 {hovBucket.activity_hours?.toFixed(1) ?? '-'} h</span>
+                          <span>航程 {hovBucket.distance_nm?.toFixed(1) ?? '-'} nm</span>
+                          <span>均速 {fmtFixed(hovBucket.mean_speed_kn, 1, ' kn')}</span>
+                        </>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="vts-profile-hover-readout vts-mono">
+                      <span>单位：{unit}</span>
+                      <span>斜纹灰区 = 无数据 (no_data)</span>
+                      <span>底线灰柱 = 真实零值 (0)</span>
+                      <span>点击柱体跳转该时刻</span>
+                    </div>
+                  )}
+                </div>
+              );
+            })()
+          )}
         </div>
       )}
 

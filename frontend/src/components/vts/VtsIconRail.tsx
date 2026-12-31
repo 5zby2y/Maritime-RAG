@@ -31,9 +31,9 @@ export default function VtsIconRail({ state, sessionId }: Props) {
     {
       key: 'area',
       icon: 'rectSelect',
-      label: '区域',
-      title: '区域分析：矩形与多边形选船及海域统计',
-      dot: Boolean(state.analysisRect),
+      label: '空间',
+      title: '空间分析：自定义区域、密度网格、进出停留、时空对比与分析报告',
+      dot: Boolean(state.analysisRect || state.spatialGridVisible || state.deltaLayerVisible),
       group: 'ais',
     },
     {

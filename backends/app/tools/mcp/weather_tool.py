@@ -144,19 +144,6 @@ def build_weather_server(weather_repo: Any, ais_repo: Any | None = None) -> MCPS
             )
             return {**res, "closest_vessels": res.get("vessels") or []}
 
-        if in_port is not None:
-            return await asyncio.to_thread(
-                weather_repo.query_typhoon_impact,
-                storm,
-                year=year,
-                max_distance_nm=max_distance_nm,
-                start_time=start_time,
-                end_time=end_time,
-                ship_type=ship_type,
-                in_port=in_port,
-                limit=limit,
-            )
-
         res = await asyncio.to_thread(
             weather_repo.screen_typhoon_vessels_period,
             storm,
@@ -165,6 +152,7 @@ def build_weather_server(weather_repo: Any, ais_repo: Any | None = None) -> MCPS
             start_time=start_time,
             end_time=end_time,
             ship_types=[ship_type] if ship_type else None,
+            in_port=in_port,
             gap_minutes=gap_minutes,
             page=page,
             page_size=limit,

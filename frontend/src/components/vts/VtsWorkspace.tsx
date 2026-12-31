@@ -6,6 +6,7 @@ import VtsBottomTray from './VtsBottomTray';
 import VtsFloatingControls from './VtsFloatingControls';
 import VtsIconRail from './VtsIconRail';
 import VtsMapCanvas from './VtsMapCanvas';
+import VtsReportModal from './VtsReportModal';
 import VtsSideDrawer from './VtsSideDrawer';
 import './vts.css';
 
@@ -16,7 +17,10 @@ interface VtsWorkspaceProps {
 }
 
 const CLICK_MODE_HINTS: Record<
-  Exclude<ClickMode, 'inspect' | 'draw_nogo_poly' | 'measure' | 'draw_analysis_rect' | 'draw_analysis_poly'>,
+  Exclude<
+    ClickMode,
+    'inspect' | 'draw_nogo_poly' | 'measure' | 'draw_analysis_rect' | 'draw_analysis_circle' | 'draw_analysis_poly'
+  >,
   string
 > = {
   own_pos: '设置本船当前船位：请在海图可航水域点击定位',
@@ -154,6 +158,19 @@ export default function VtsWorkspace({ sessionId, copilotBusy = false, onAskNow 
           </div>
         )}
 
+        {state.clickMode === 'draw_analysis_circle' && (
+          <div className="vts-draw-banner" role="status">
+            <span>
+              <strong>圆形选船模式</strong> · 当前半径 <b>{state.analysisCircleRadiusNm || '30'} nm</b>（移动鼠标预览范围，点击圆心位置完成圈选）
+            </span>
+            <div className="vts-draw-banner-btns">
+              <button type="button" className="vts-chip-btn" onClick={() => vtsStore.cancelInteractionMode()}>
+                取消 (Esc)
+              </button>
+            </div>
+          </div>
+        )}
+
         {state.clickMode === 'draw_analysis_poly' && (
           <div className="vts-draw-banner" role="status">
             <span>
@@ -187,6 +204,7 @@ export default function VtsWorkspace({ sessionId, copilotBusy = false, onAskNow 
           state.clickMode !== 'draw_nogo_poly' &&
           state.clickMode !== 'measure' &&
           state.clickMode !== 'draw_analysis_rect' &&
+          state.clickMode !== 'draw_analysis_circle' &&
           state.clickMode !== 'draw_analysis_poly' && (
             <div className="vts-draw-banner" role="status">
               <span>{CLICK_MODE_HINTS[state.clickMode]}</span>
@@ -199,6 +217,7 @@ export default function VtsWorkspace({ sessionId, copilotBusy = false, onAskNow 
         {state.toast && <div className="vts-toast">{state.toast}</div>}
       </div>
 
+      <VtsReportModal state={state} onAskNow={onAskNow} />
       <ConfirmDialog confirmation={confirmAction} onClose={() => setConfirmAction(null)} />
     </section>
   );

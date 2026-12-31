@@ -270,6 +270,42 @@ def _build_polygon_sql(poly: Sequence[tuple[float, float]]) -> str:
     return f"(({' + '.join(terms)}) % 2 = 1)"
 
 
+def _normalize_circle(
+    circle: tuple[float, float, float] | Sequence[float] | None,
+) -> tuple[float, float, float, tuple[float, float, float, float]] | None:
+    """校验圆形选区 (center_lon, center_lat, radius_nm)，并返回其外包经纬度边界框。"""
+    if circle is None:
+        return None
+    if len(circle) != 3:
+        raise ValueError("圆形选区必须包含 [center_lon, center_lat, radius_nm]")
+    clon, clat, r_nm = float(circle[0]), float(circle[1]), float(circle[2])
+    if not (-180.0 <= clon <= 180.0 and -90.0 <= clat <= 90.0):
+        raise ValueError("圆心经纬度超出合法范围")
+    if not (0.5 <= r_nm <= 600.0):
+        raise ValueError("圆形半径必须在 0.5 到 600 海里之间")
+    d_lat = r_nm / 60.0
+    cos_lat = max(0.08, math.cos(math.radians(min(85.0, abs(clat)))))
+    d_lon = d_lat / cos_lat
+    bbox = (
+        max(-180.0, clon - d_lon),
+        max(-90.0, clat - d_lat),
+        min(180.0, clon + d_lon),
+        min(90.0, clat + d_lat),
+    )
+    return clon, clat, r_nm, bbox
+
+
+def _build_circle_sql(center_lon: float, center_lat: float, radius_nm: float) -> str:
+    """生成 DuckDB 精确大圆距离 (Haversine <= radius_nm) 判断 SQL。"""
+    return (
+        f"(3440.065 * 2.0 * asin(sqrt(least(1.0, "
+        f"pow(sin(radians(lat - {center_lat:.8f}) / 2.0), 2) "
+        f"+ cos(radians(lat)) * cos(radians({center_lat:.8f})) "
+        f"* pow(sin(radians(lon - {center_lon:.8f}) / 2.0), 2)"
+        f"))) <= {radius_nm:.6f})"
+    )
+
+
 def _filter_snapshot_vessel(
     vessel: dict[str, Any],
     *,
@@ -295,7 +331,7 @@ def _filter_snapshot_vessel(
         if mmsi_query not in str(vessel.get("mmsi", "")):
             return False
     if ship_types_lower is not None:
-        sc = str(vessel.get("ship_class") or "").strip().lower()
+        sc = str(vessel.get("ship_class") or "").strip().lower() or "unknown"
         if sc not in ship_types_lower:
             return False
     if statuses_set is not None:
@@ -957,6 +993,7 @@ class AISRepository:
         max_lon: float | None = None,
         max_lat: float | None = None,
         polygon: Sequence[Sequence[float]] | None = None,
+        circle: Sequence[float] | None = None,
         ship_types: Sequence[str] | None = None,
         statuses: Sequence[str] | None = None,
         min_speed: float | None = None,
@@ -993,10 +1030,13 @@ class AISRepository:
 
         norm_poly_pair = _normalize_polygon(polygon) if polygon else None
         norm_poly = norm_poly_pair[0] if norm_poly_pair else None
+        norm_circle = _normalize_circle(circle) if (circle is not None and norm_poly is None) else None
 
         bbox: tuple[float, float, float, float] | None = None
         if norm_poly_pair is not None:
             bbox = norm_poly_pair[1]
+        elif norm_circle is not None:
+            bbox = norm_circle[3]
         elif any(v is not None for v in (min_lon, min_lat, max_lon, max_lat)):
             if not all(v is not None for v in (min_lon, min_lat, max_lon, max_lat)):
                 raise ValueError("min_lon/min_lat/max_lon/max_lat 必须同时提供或同时省略")
@@ -1043,6 +1083,8 @@ class AISRepository:
                 in_view = lon is not None and lat is not None and bbox[0] <= lon <= bbox[2] and bbox[1] <= lat <= bbox[3]
                 if in_view and norm_poly is not None:
                     in_view = _point_in_polygon(float(lon), float(lat), norm_poly)
+                elif in_view and norm_circle is not None:
+                    in_view = _haversine_nm(norm_circle[0], norm_circle[1], float(lon), float(lat)) <= norm_circle[2]
             if in_view:
                 in_bbox_unfiltered += 1
                 if v.get("draught") is None:
@@ -1068,9 +1110,12 @@ class AISRepository:
                     matched.append(v)
 
         ship_type_counts: dict[str, int] = {}
+        status_counts: dict[str, int] = {}
         for v in matched:
-            sc = str(v.get("ship_class") or "Unknown")
+            sc = str(v.get("ship_class") or "").strip() or "Unknown"
             ship_type_counts[sc] = ship_type_counts.get(sc, 0) + 1
+            st = str(v.get("status") or "").strip() or "未知"
+            status_counts[st] = status_counts.get(st, 0) + 1
 
         if sort_by == "draught_desc":
             matched.sort(key=lambda r: (-(r.get("draught") if r.get("draught") is not None else -1.0), int(r["mmsi"])))
@@ -1122,6 +1167,7 @@ class AISRepository:
             "missing_draught_in_view": missing_draught_in_view,
             "missing_speed_in_view": missing_speed_in_view,
             "ship_type_counts": ship_type_counts,
+            "status_counts": status_counts,
             "clusters": clusters,
             "vessels": vessels_payload,
             "page": eff_page,
@@ -1418,6 +1464,7 @@ class AISRepository:
         max_lat: float | None = None,
         *,
         polygon: Sequence[Sequence[float]] | None = None,
+        circle: Sequence[float] | None = None,
         start_time: str | None = None,
         end_time: str | None = None,
         ship_types: Sequence[str] | None = None,
@@ -1432,14 +1479,21 @@ class AISRepository:
         page_size: int = 25,
         dataset: str = "ais_all",
     ) -> dict[str, Any]:
-        """查询固定矩形或多边形区域在 UTC 时段内曾出现过的去重船舶列表（位置均取区域内最后一条真实报位，绝不用均值）。"""
+        """查询固定矩形、圆形或多边形区域在 UTC 时段内曾出现过的去重船舶列表（位置取区域内最后一条真实报位，并附航行状态分布与口径说明）。"""
         norm_poly_pair = _normalize_polygon(polygon) if polygon else None
+        norm_circle = _normalize_circle(circle) if (circle is not None and norm_poly_pair is None) else None
         if norm_poly_pair is not None:
             norm_poly, (lo_lon, lo_lat, hi_lon, hi_lat) = norm_poly_pair
+            shape_name = "polygon"
+        elif norm_circle is not None:
+            norm_poly = None
+            lo_lon, lo_lat, hi_lon, hi_lat = norm_circle[3]
+            shape_name = "circle"
         else:
             norm_poly = None
+            shape_name = "rectangle"
             if any(v is None for v in (min_lon, max_lon, min_lat, max_lat)):
-                raise ValueError("必须提供合法的矩形经纬度边界或至少 3 个顶点的多边形")
+                raise ValueError("必须提供合法的矩形经纬度边界、圆形选区或至少 3 个顶点的多边形")
             lo_lon, hi_lon = float(min_lon), float(max_lon)  # type: ignore[arg-type]
             lo_lat, hi_lat = float(min_lat), float(max_lat)  # type: ignore[arg-type]
             if not (-180 <= lo_lon < hi_lon <= 180 and -90 <= lo_lat < hi_lat <= 90):
@@ -1465,10 +1519,17 @@ class AISRepository:
         conds = ["lon BETWEEN $min_lon AND $max_lon", "lat BETWEEN $min_lat AND $max_lat"]
         if norm_poly is not None:
             conds.append(_build_polygon_sql(norm_poly))
+        elif norm_circle is not None:
+            conds.append(_build_circle_sql(norm_circle[0], norm_circle[1], norm_circle[2]))
         if ship_types:
             cleaned_types = [s.strip().lower() for s in ship_types if s and s.strip()]
             if cleaned_types:
-                conds.append("list_contains($ship_types, lower(ship_class))")
+                if "unknown" in cleaned_types:
+                    conds.append(
+                        "(list_contains($ship_types, lower(coalesce(nullif(trim(CAST(ship_class AS VARCHAR)), ''), 'unknown'))))"
+                    )
+                else:
+                    conds.append("list_contains($ship_types, lower(ship_class))")
                 params["ship_types"] = cleaned_types
         if statuses:
             cleaned_statuses = [s.strip() for s in statuses if s and s.strip()]
@@ -1543,9 +1604,12 @@ class AISRepository:
         total_vessels = len(rows)
         total_points = sum(int(r.get("point_count") or 0) for r in rows)
         ship_type_counts: dict[str, int] = {}
+        status_counts: dict[str, int] = {}
         for r in rows:
-            sc = str(r.get("ship_class") or "Unknown")
+            sc = str(r.get("ship_class") or "").strip() or "Unknown"
             ship_type_counts[sc] = ship_type_counts.get(sc, 0) + 1
+            st = str(r.get("status") or "").strip() or "未知"
+            status_counts[st] = status_counts.get(st, 0) + 1
             r["report_time"] = r.get("last_seen")
 
         total_pages = max(1, math.ceil(total_vessels / page_size))
@@ -1557,14 +1621,21 @@ class AISRepository:
             "dataset": dataset,
             "timezone": "UTC",
             "mode": "period",
-            "shape": "polygon" if norm_poly is not None else "rectangle",
+            "shape": shape_name,
             "bbox": [lo_lon, lo_lat, hi_lon, hi_lat],
             "polygon": [[round(p[0], 5), round(p[1], 5)] for p in norm_poly] if norm_poly is not None else None,
+            "circle": (
+                {"lon": round(norm_circle[0], 5), "lat": round(norm_circle[1], 5), "radius_nm": round(norm_circle[2], 2)}
+                if norm_circle is not None
+                else None
+            ),
             "coverage_status": coverage_status,
             "time_window": {"start_time": start_time, "end_time": end_time},
             "total_vessels": total_vessels,
             "total_points": total_points,
             "ship_type_counts": ship_type_counts,
+            "status_counts": status_counts,
+            "methodology": "按 MMSI 在选定 UTC 时段及精确边界内去重统计；单船坐标与航行状态取该船在区域内的最后一条真实 AIS 报位（绝不使用平均经纬度）。",
             "page": eff_page,
             "page_size": page_size,
             "total_pages": total_pages,

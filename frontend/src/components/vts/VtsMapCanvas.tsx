@@ -18,6 +18,7 @@ import {
   buildWindQuadrantPolygon,
   clusterSpriteId,
   computeBearingDeg,
+  deltaValueToColor,
   emptyFC,
   findNearestTyphoonPointAtUtc,
   fmtFixed,
@@ -39,6 +40,8 @@ import {
   SHIP_CLASS_COLORS,
   SHIP_CLASS_LABELS,
   SHIP_TYPE_LABELS,
+  SPATIAL_METRIC_META,
+  spatialValueToColor,
   speedToColor,
   STRATEGY_COLORS,
   typhoonIntensityOf,
@@ -69,7 +72,7 @@ const INTERACTIVE_S101_LAYERS = [
 interface HoverTooltip {
   x: number;
   y: number;
-  kind: 'vessel' | 'cluster';
+  kind: 'vessel' | 'cluster' | 'grid' | 'delta';
   mmsi?: string;
   shipClass?: string;
   speed?: number | null;
@@ -80,6 +83,16 @@ interface HoverTooltip {
   ageSec?: number | null;
   count?: number;
   dominantClass?: string;
+  gridBbox?: string;
+  gridVessels?: number;
+  gridHours?: number;
+  gridDistNm?: number;
+  gridMeanSpeed?: number | null;
+  deltaValA?: number;
+  deltaValB?: number;
+  deltaDiff?: number;
+  deltaPct?: number | null;
+  deltaUnit?: string;
 }
 
 function shipIconName(shipClass: string | null | undefined, selected: boolean): string {
@@ -524,7 +537,7 @@ export default function VtsMapCanvas({ state, onChartMeta, onAskNow }: Props) {
   ]);
 
   // =========================================================================
-  // 3. 同步固定区域分析框（矩形 / 多边形）与草稿橡皮筋层（青蓝色，独立于红色禁航区）
+  // 3. 同步固定区域分析框（矩形 / 圆形 / 多边形）与草稿橡皮筋层（青蓝色，独立于红色禁航区）
   // =========================================================================
   useEffect(() => {
     const map = mapRef.current;
@@ -540,6 +553,17 @@ export default function VtsMapCanvas({ state, onChartMeta, onAskNow }: Props) {
             type: 'Feature',
             properties: { kind: 'fixed' },
             geometry: buildCustomPolygon(state.analysisRect.polygon),
+          });
+        } else if (state.analysisRect.shape === 'circle' && state.analysisRect.circle) {
+          feats.push({
+            type: 'Feature',
+            properties: { kind: 'fixed' },
+            geometry: buildCirclePolygon(
+              state.analysisRect.circle.lat,
+              state.analysisRect.circle.lon,
+              state.analysisRect.circle.radius_nm,
+              56,
+            ),
           });
         } else {
           const [loLon, loLat, hiLon, hiLat] = state.analysisRect.bbox;
@@ -558,6 +582,14 @@ export default function VtsMapCanvas({ state, onChartMeta, onAskNow }: Props) {
             [state.draftRectCorner[1], state.draftRectCorner[0]],
             [state.cursorLatLon[1], state.cursorLatLon[0]],
           ),
+        });
+      }
+      if (state.clickMode === 'draw_analysis_circle' && state.cursorLatLon) {
+        const previewR = Math.max(1, Math.min(500, parseFiniteNumber(state.analysisCircleRadiusNm, 30)));
+        feats.push({
+          type: 'Feature',
+          properties: { kind: 'draft' },
+          geometry: buildCirclePolygon(state.cursorLatLon[0], state.cursorLatLon[1], previewR, 48),
         });
       }
       rectSrc.setData({ type: 'FeatureCollection', features: feats });
@@ -605,7 +637,145 @@ export default function VtsMapCanvas({ state, onChartMeta, onAskNow }: Props) {
         polyDraftSrc.setData({ type: 'FeatureCollection', features: dFeats });
       }
     }
-  }, [state.analysisRect, state.clickMode, state.draftRectCorner, state.draftAnalysisPoly, state.cursorLatLon]);
+  }, [
+    state.analysisRect,
+    state.clickMode,
+    state.draftRectCorner,
+    state.draftAnalysisPoly,
+    state.analysisCircleRadiusNm,
+    state.cursorLatLon,
+  ]);
+
+  // =========================================================================
+  // 3a. 同步 Round 3A 固定地理网格空间统计图层（C01-C06 密度/船时/航程/均速 WebGL 热力格网）
+  // =========================================================================
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapReadyRef.current) return;
+    const gridSrc = map.getSource('vts-spatial-grid') as GeoJSONSource | undefined;
+    if (!gridSrc) return;
+
+    const data = state.spatialGridData;
+    if (!state.spatialGridVisible || !data || !data.cells.length) {
+      gridSrc.setData(emptyFC());
+      return;
+    }
+
+    const metric = state.spatialGridMetric;
+    const field = SPATIAL_METRIC_META[metric].field;
+    const maxRef = data.value_stats.p95 ?? data.value_stats.max ?? 1;
+    const selGx = state.selectedGridCell?.gx;
+    const selGy = state.selectedGridCell?.gy;
+
+    const features: GeoJSON.Feature[] = [];
+    for (const c of data.cells) {
+      const val = c[field];
+      const [loLon, loLat, hiLon, hiLat] = c.bbox;
+      const isSelected = selGx === c.gx && selGy === c.gy ? 1 : 0;
+      features.push({
+        type: 'Feature',
+        properties: {
+          gx: c.gx,
+          gy: c.gy,
+          selected: isSelected,
+          color: spatialValueToColor(val, maxRef, metric),
+          vessel_count: c.vessel_count,
+          activity_hours: c.activity_hours,
+          distance_nm: c.distance_nm,
+          mean_speed_kn: c.mean_speed_kn ?? -1,
+          bbox_text: `${loLat.toFixed(2)}°N~${hiLat.toFixed(2)}°N, ${loLon.toFixed(2)}°E~${hiLon.toFixed(2)}°E`,
+        },
+        geometry: buildRectPolygon([loLon, loLat], [hiLon, hiLat]),
+      });
+    }
+    gridSrc.setData({ type: 'FeatureCollection', features });
+  }, [state.spatialGridVisible, state.spatialGridData, state.spatialGridMetric, state.selectedGridCell]);
+
+  // =========================================================================
+  // 3a-2. 同步 Round 3B C16 密度增减发散热力图 & C18 航路质心偏移矢量层
+  // =========================================================================
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapReadyRef.current) return;
+    const deltaSrc = map.getSource('vts-spatial-delta-grid') as GeoJSONSource | undefined;
+    const shiftSrc = map.getSource('vts-corridor-shift') as GeoJSONSource | undefined;
+    if (!deltaSrc || !shiftSrc) return;
+
+    const activeDiff =
+      state.compareKind === 'typhoon'
+        ? state.typhoonCompareDiffView === 'after'
+          ? state.typhoonCompareData?.after_vs_before
+          : state.typhoonCompareData?.during_vs_before
+        : state.compareKind === 'periods'
+          ? state.periodCompareData
+          : null;
+
+    if (!state.deltaLayerVisible || !activeDiff || !activeDiff.delta_cells.length) {
+      deltaSrc.setData(emptyFC());
+      shiftSrc.setData(emptyFC());
+      return;
+    }
+
+    const maxAbsRef = activeDiff.delta_stats.p95_abs || activeDiff.delta_stats.max_abs || 1;
+    const unit = SPATIAL_METRIC_META[activeDiff.metric]?.unit || '';
+    const dFeats: GeoJSON.Feature[] = [];
+    for (const c of activeDiff.delta_cells) {
+      if (Math.abs(c.delta) <= 1e-6) continue;
+      const [loLon, loLat, hiLon, hiLat] = c.bbox;
+      dFeats.push({
+        type: 'Feature',
+        properties: {
+          color: deltaValueToColor(c.delta, maxAbsRef),
+          val_a: c.val_a,
+          val_b: c.val_b,
+          delta: c.delta,
+          pct_change: c.pct_change ?? -999999,
+          unit,
+          bbox_text: `${loLat.toFixed(2)}°N~${hiLat.toFixed(2)}°N, ${loLon.toFixed(2)}°E~${hiLon.toFixed(2)}°E`,
+        },
+        geometry: buildRectPolygon([loLon, loLat], [hiLon, hiLat]),
+      });
+    }
+    deltaSrc.setData({ type: 'FeatureCollection', features: dFeats });
+
+    const cent = activeDiff.corridor_shift?.centroid;
+    if (cent && cent.shift_nm > 0.05) {
+      shiftSrc.setData({
+        type: 'FeatureCollection',
+        features: [
+          {
+            type: 'Feature',
+            properties: { kind: 'shift_line' },
+            geometry: {
+              type: 'LineString',
+              coordinates: [
+                [cent.from_lon, cent.from_lat],
+                [cent.to_lon, cent.to_lat],
+              ],
+            },
+          },
+          {
+            type: 'Feature',
+            properties: { kind: 'shift_from' },
+            geometry: { type: 'Point', coordinates: [cent.from_lon, cent.from_lat] },
+          },
+          {
+            type: 'Feature',
+            properties: { kind: 'shift_to' },
+            geometry: { type: 'Point', coordinates: [cent.to_lon, cent.to_lat] },
+          },
+        ],
+      });
+    } else {
+      shiftSrc.setData(emptyFC());
+    }
+  }, [
+    state.deltaLayerVisible,
+    state.compareKind,
+    state.typhoonCompareDiffView,
+    state.typhoonCompareData,
+    state.periodCompareData,
+  ]);
 
   // =========================================================================
   // 3b. 同步 M12 各类数据有效覆盖范围外框与图上标签
@@ -1279,6 +1449,9 @@ export default function VtsMapCanvas({ state, onChartMeta, onAskNow }: Props) {
       registerMaritimeIcons(map);
 
       [
+        'vts-spatial-grid',
+        'vts-spatial-delta-grid',
+        'vts-corridor-shift',
         'vts-data-coverage',
         'vts-era5-vectors',
         'vts-nogo',
@@ -1319,6 +1492,79 @@ export default function VtsMapCanvas({ state, onChartMeta, onAskNow }: Props) {
           'icon-allow-overlap': true,
         },
         paint: { 'icon-opacity': 0.85 },
+      });
+
+      // Round 3A 固定地理网格空间统计层（位于船舶/轨迹下方，点击空位直接查看网格详情 C06）
+      map.addLayer({
+        id: 'vts-spatial-grid-fill',
+        type: 'fill',
+        source: 'vts-spatial-grid',
+        paint: {
+          'fill-color': ['get', 'color'],
+          'fill-opacity': 0.68,
+        },
+      });
+      map.addLayer({
+        id: 'vts-spatial-grid-line',
+        type: 'line',
+        source: 'vts-spatial-grid',
+        paint: {
+          'line-color': 'rgba(15, 23, 42, 0.16)',
+          'line-width': 0.65,
+        },
+      });
+      map.addLayer({
+        id: 'vts-spatial-grid-selected',
+        type: 'line',
+        source: 'vts-spatial-grid',
+        filter: ['==', ['get', 'selected'], 1],
+        paint: {
+          'line-color': '#0f172a',
+          'line-width': 2.6,
+        },
+      });
+
+      // Round 3B C16 密度变化发散热力图层 & C18 航路质心偏移矢量
+      map.addLayer({
+        id: 'vts-spatial-delta-fill',
+        type: 'fill',
+        source: 'vts-spatial-delta-grid',
+        paint: {
+          'fill-color': ['get', 'color'],
+          'fill-opacity': 0.72,
+        },
+      });
+      map.addLayer({
+        id: 'vts-spatial-delta-line',
+        type: 'line',
+        source: 'vts-spatial-delta-grid',
+        paint: {
+          'line-color': 'rgba(15, 23, 42, 0.14)',
+          'line-width': 0.6,
+        },
+      });
+      map.addLayer({
+        id: 'vts-corridor-shift-line',
+        type: 'line',
+        source: 'vts-corridor-shift',
+        filter: ['==', ['get', 'kind'], 'shift_line'],
+        paint: {
+          'line-color': '#6d28d9',
+          'line-width': 3.2,
+          'line-dasharray': [4, 2],
+        },
+      });
+      map.addLayer({
+        id: 'vts-corridor-shift-pts',
+        type: 'circle',
+        source: 'vts-corridor-shift',
+        filter: ['!=', ['get', 'kind'], 'shift_line'],
+        paint: {
+          'circle-radius': 6.5,
+          'circle-color': ['case', ['==', ['get', 'kind'], 'shift_from'], '#0284c7', '#dc2626'],
+          'circle-stroke-color': '#ffffff',
+          'circle-stroke-width': 2.2,
+        },
       });
 
       // M12 各类数据有效覆盖范围外框与图上标签（位于业务数据之下，不遮挡船舶点击）
@@ -2110,6 +2356,44 @@ export default function VtsMapCanvas({ state, onChartMeta, onAskNow }: Props) {
         }
 
         if (!hits.length) {
+          if (stateRef.current.deltaLayerVisible && map.getLayer('vts-spatial-delta-fill')) {
+            const dHits = map.queryRenderedFeatures(event.point, { layers: ['vts-spatial-delta-fill'] });
+            if (dHits.length > 0) {
+              const dp = dHits[0].properties || {};
+              map.getCanvas().style.cursor = 'pointer';
+              const rawPct = Number(dp.pct_change);
+              setHoverTip({
+                x: event.point.x,
+                y: event.point.y,
+                kind: 'delta',
+                gridBbox: String(dp.bbox_text || ''),
+                deltaValA: Number(dp.val_a || 0),
+                deltaValB: Number(dp.val_b || 0),
+                deltaDiff: Number(dp.delta || 0),
+                deltaPct: Number.isFinite(rawPct) && rawPct > -99999 ? rawPct : null,
+                deltaUnit: String(dp.unit || ''),
+              });
+              return;
+            }
+          }
+          if (stateRef.current.spatialGridVisible && map.getLayer('vts-spatial-grid-fill')) {
+            const gHits = map.queryRenderedFeatures(event.point, { layers: ['vts-spatial-grid-fill'] });
+            if (gHits.length > 0) {
+              const gp = gHits[0].properties || {};
+              map.getCanvas().style.cursor = 'pointer';
+              setHoverTip({
+                x: event.point.x,
+                y: event.point.y,
+                kind: 'grid',
+                gridBbox: String(gp.bbox_text || ''),
+                gridVessels: Number(gp.vessel_count || 0),
+                gridHours: Number(gp.activity_hours || 0),
+                gridDistNm: Number(gp.distance_nm || 0),
+                gridMeanSpeed: Number(gp.mean_speed_kn) >= 0 ? Number(gp.mean_speed_kn) : null,
+              });
+              return;
+            }
+          }
           map.getCanvas().style.cursor = hoveredTrackUtc ? 'pointer' : '';
           setHoverTip(null);
           return;
@@ -2196,6 +2480,10 @@ export default function VtsMapCanvas({ state, onChartMeta, onAskNow }: Props) {
         } else {
           vtsStore.setAnalysisRectBbox([cur.draftRectCorner[1], cur.draftRectCorner[0], lon, lat]);
         }
+        return;
+      }
+      if (cur.clickMode === 'draw_analysis_circle') {
+        vtsStore.setAnalysisCircle(lat, lon);
         return;
       }
       if (cur.clickMode === 'draw_analysis_poly') {
@@ -2348,6 +2636,20 @@ export default function VtsMapCanvas({ state, onChartMeta, onAskNow }: Props) {
         }
       }
 
+      // 5.5 命中 Round 3A 固定空间统计网格 -> 展示该网格统计指标与 100% 同口径去重船舶清单 (C06)
+      if (cur.spatialGridVisible && map.getLayer('vts-spatial-grid-fill')) {
+        const gridHits = map.queryRenderedFeatures(event.point, { layers: ['vts-spatial-grid-fill'] });
+        if (gridHits.length > 0) {
+          const gp = gridHits[0].properties || {};
+          const gx = Number(gp.gx);
+          const gy = Number(gp.gy);
+          if (Number.isInteger(gx) && Number.isInteger(gy)) {
+            void vtsStore.selectSpatialGridCell(gx, gy, 1, { openPanel: true });
+            return;
+          }
+        }
+      }
+
       // 6. 在吴淞口 S-100 区域点击海图时，执行 S-101/S-102 水深与要素探针；开启气象图层时点击开阔海域直接执行气象点查 (B04)
       const nearWusong = lat >= 31.2 && lat <= 31.55 && lon >= 121.35 && lon <= 121.9;
       if (!nearWusong && cur.mode !== 's100') {
@@ -2429,6 +2731,44 @@ export default function VtsMapCanvas({ state, onChartMeta, onAskNow }: Props) {
               </div>
               <div className="vts-hover-meta">
                 主力船型：{SHIP_CLASS_LABELS[hoverTip.dominantClass || ''] || hoverTip.dominantClass} · 点击放大查看单船
+              </div>
+            </>
+          ) : hoverTip.kind === 'delta' ? (
+            <>
+              <div className="vts-hover-head">
+                <strong>
+                  变化网格 · {(hoverTip.deltaDiff ?? 0) > 0 ? '+' : ''}
+                  {fmtFixed(hoverTip.deltaDiff, 1, ` ${hoverTip.deltaUnit || ''}`)}
+                </strong>
+                {hoverTip.deltaPct != null && (
+                  <span>
+                    {hoverTip.deltaPct > 0 ? '+' : ''}
+                    {hoverTip.deltaPct.toFixed(1)}%
+                  </span>
+                )}
+              </div>
+              <div className="vts-hover-meta vts-mono">
+                <span>基期 {fmtFixed(hoverTip.deltaValA, 1, hoverTip.deltaUnit)}</span>
+                <span>→ 对比期 {fmtFixed(hoverTip.deltaValB, 1, hoverTip.deltaUnit)}</span>
+              </div>
+              <div className="vts-hover-foot">
+                <span className="vts-mono">{hoverTip.gridBbox}</span>
+                <span>{(hoverTip.deltaDiff ?? 0) > 0 ? '活动增加' : '活动减少'}</span>
+              </div>
+            </>
+          ) : hoverTip.kind === 'grid' ? (
+            <>
+              <div className="vts-hover-head">
+                <strong>统计网格 · 去重 {hoverTip.gridVessels ?? 0} 艘</strong>
+              </div>
+              <div className="vts-hover-meta vts-mono">
+                <span>船时 {fmtFixed(hoverTip.gridHours, 1, ' h')}</span>
+                <span>航程 {fmtFixed(hoverTip.gridDistNm, 1, ' nm')}</span>
+                <span>均速 {fmtFixed(hoverTip.gridMeanSpeed, 1, ' kn')}</span>
+              </div>
+              <div className="vts-hover-foot">
+                <span className="vts-mono">{hoverTip.gridBbox}</span>
+                <span>点击查船舶</span>
               </div>
             </>
           ) : (

@@ -3403,3 +3403,403 @@
 .vts-profile-chart-area.xtall {
   height: 184px;
 }
+
+/* ===== Round 3A: 3-shape 区域绘制、C08 保存海域、C01-C06 固定统计网格样式 ===== */
+.vts-area-mode-grid.cols-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.vts-area-mode-grid.cols-3 .vts-area-mode-card {
+  padding: 7px 6px;
+  text-align: center;
+  align-items: center;
+}
+
+.vts-circle-radius-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.vts-circle-radius-row input[type='number'] {
+  width: 68px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--vts-border-strong);
+  background: var(--vts-surface-solid);
+  color: var(--vts-text);
+  font-size: 11.5px;
+  font-family: var(--font-mono, monospace);
+}
+
+.vts-saved-areas-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 6px;
+  max-height: 140px;
+  overflow-y: auto;
+}
+
+.vts-saved-area-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.vts-saved-area-load {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 7px;
+  border-radius: 7px;
+  background: var(--vts-surface-solid);
+  border: 1px solid var(--vts-border);
+  text-align: left;
+  font-size: 11.5px;
+  color: var(--vts-text);
+}
+
+.vts-saved-area-load:hover {
+  border-color: var(--vts-accent);
+  background: var(--vts-surface-hover);
+}
+
+.vts-saved-area-load strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vts-saved-area-load small {
+  margin-left: auto;
+  color: var(--vts-text-muted);
+  font-size: 10px;
+}
+
+.vts-shape-pill {
+  flex: none;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(2, 132, 199, 0.12);
+  color: #0369a1;
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.vts-icon-btn.xs {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  border: 1px solid var(--vts-border);
+  background: var(--vts-surface-solid);
+  color: var(--vts-text-muted);
+  font-size: 13px;
+  display: grid;
+  place-items: center;
+}
+
+.vts-icon-btn.xs:hover {
+  border-color: var(--vts-danger-text);
+  color: var(--vts-danger-text);
+}
+
+.vts-grid-metric-tabs {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 5px;
+  margin: 6px 0;
+}
+
+.vts-grid-metric-tabs .vts-chip-btn {
+  justify-content: center;
+  padding: 5px 4px;
+  font-size: 11px;
+}
+
+.vts-grid-legend-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  margin-top: 4px;
+}
+
+.vts-method-note {
+  margin-top: 5px;
+  padding: 5px 7px;
+  border-radius: 6px;
+  background: var(--vts-surface-subtle);
+  border-left: 2.5px solid var(--vts-accent);
+  font-size: 10.5px;
+  line-height: 1.45;
+  color: var(--vts-text-secondary);
+}
+
+.vts-grid-cell-kpis {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  margin: 6px 0;
+}
+
+.vts-grid-cell-kpis > div {
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: var(--vts-surface-subtle);
+  border: 1px solid var(--vts-border);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.vts-grid-cell-kpis small {
+  font-size: 10px;
+  color: var(--vts-text-muted);
+}
+
+.vts-grid-cell-kpis b {
+  font-size: 12px;
+  color: var(--vts-text);
+}
+
+.vts-grid-cell-kpis em {
+  font-style: normal;
+  font-size: 10px;
+  font-weight: 400;
+  color: var(--vts-text-muted);
+}
+
+/* ===== Round 3B: 四页签导航、时空对比、航路偏移条图与区域分析报告弹窗 ===== */
+.vts-segmented.cols-4 {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.vts-segmented.cols-4 button {
+  padding: 6px 3px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.vts-delta-pos {
+  color: #dc2626;
+}
+
+.vts-delta-neg {
+  color: #0284c7;
+}
+
+.vts-stage-time {
+  font-size: 9.5px;
+  color: var(--vts-text-muted);
+  font-weight: 400;
+}
+
+.vts-centroid-banner {
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: rgba(109, 40, 217, 0.08);
+  border: 1px solid rgba(109, 40, 217, 0.25);
+  color: var(--vts-text);
+  font-size: 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 4px;
+}
+
+.vts-centroid-banner small {
+  font-size: 10px;
+  color: var(--vts-text-muted);
+}
+
+.vts-corridor-bars {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 6px 0;
+}
+
+.vts-corridor-legend {
+  display: flex;
+  gap: 12px;
+  font-size: 10px;
+  color: var(--vts-text-muted);
+}
+
+.vts-corridor-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.vts-corridor-legend i {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  display: inline-block;
+}
+
+.vts-corridor-row {
+  display: grid;
+  grid-template-columns: 74px 1fr 42px;
+  align-items: center;
+  gap: 6px;
+  font-size: 10px;
+}
+
+.vts-corridor-band {
+  color: var(--vts-text-secondary);
+  white-space: nowrap;
+}
+
+.vts-corridor-tracks {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.vts-corridor-bar {
+  height: 5px;
+  border-radius: 2px;
+  min-width: 2px;
+}
+
+.vts-corridor-bar.a {
+  background: #0284c7;
+}
+
+.vts-corridor-bar.b {
+  background: #ea580c;
+}
+
+.vts-corridor-diff {
+  text-align: right;
+  font-weight: 600;
+}
+
+.vts-hotspot-mini-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-top: 3px;
+}
+
+.vts-hotspot-mini-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  background: var(--vts-surface-subtle);
+  border: 1px solid var(--vts-border);
+  font-size: 10px;
+  color: var(--vts-text-secondary);
+}
+
+.vts-hotspot-mini-btn:hover {
+  border-color: var(--vts-accent);
+  background: var(--vts-surface-hover);
+}
+
+/* C13 区域分析报告弹窗 */
+.vts-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background: rgba(15, 23, 42, 0.45);
+  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+}
+
+.vts-report-modal {
+  width: min(820px, 94vw);
+  max-height: 86vh;
+  background: var(--vts-surface-solid);
+  border: 1px solid var(--vts-border-strong);
+  border-radius: 14px;
+  box-shadow: 0 22px 54px rgba(15, 23, 42, 0.28);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.vts-report-head {
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--vts-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  background: var(--vts-surface-subtle);
+}
+
+.vts-report-head h2 {
+  margin: 0;
+  font-size: 15px;
+  color: var(--vts-text);
+}
+
+.vts-report-head p {
+  margin: 3px 0 0;
+  font-size: 11px;
+  color: var(--vts-text-muted);
+}
+
+.vts-report-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.vts-report-body {
+  padding: 14px 18px 18px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.vts-report-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.vts-report-kpi-grid > div {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--vts-surface-subtle);
+  border: 1px solid var(--vts-border);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.vts-report-kpi-grid small {
+  font-size: 10.5px;
+  color: var(--vts-text-muted);
+}
+
+.vts-report-kpi-grid b {
+  font-size: 13.5px;
+  color: var(--vts-text);
+}
+
+.vts-report-spark {
+  width: 100%;
+  height: 76px;
+  margin-top: 6px;
+  display: block;
+}

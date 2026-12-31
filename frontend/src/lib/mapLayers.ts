@@ -8,6 +8,7 @@ import type {
   LayerToggleKey,
   OwnShipState,
   SelectPlanResponse,
+  SpatialGridMetric,
   TargetShip,
   TargetShipType,
   TyphoonTrackPoint,
@@ -872,7 +873,7 @@ export function registerCoverageLabelSprites(map: MapLibreMap, items: DataCovera
 
 const BEAUFORT_KT = [1, 4, 7, 11, 17, 22, 28, 34, 41, 48, 56, 64] as const;
 
-export function windKtToBeaufort(kt: number): number {
+function windKtToBeaufort(kt: number): number {
   for (let i = 0; i < BEAUFORT_KT.length; i++) {
     if (kt < BEAUFORT_KT[i]) return i;
   }
@@ -989,6 +990,110 @@ export function getWeatherLegendStops(
     const [r, g, b] = sampleRamp(m, WAVE_STOPS_M);
     return { color: `rgb(${r},${g},${b})`, label: `${m}m` };
   });
+}
+
+const SPATIAL_HEAT_STOPS: ColorStop[] = [
+  [0.0, [224, 242, 254]],
+  [0.2, [56, 189, 248]],
+  [0.45, [13, 148, 136]],
+  [0.7, [245, 158, 11]],
+  [0.88, [234, 88, 12]],
+  [1.0, [185, 28, 28]],
+];
+
+const SPATIAL_SPEED_STOPS: ColorStop[] = [
+  [0.0, [148, 163, 184]],
+  [0.25, [56, 189, 248]],
+  [0.5, [16, 185, 129]],
+  [0.75, [245, 158, 11]],
+  [1.0, [220, 38, 38]],
+];
+
+export const SPATIAL_METRIC_META: Record<
+  SpatialGridMetric,
+  { label: string; short: string; unit: string; field: 'vessel_count' | 'activity_hours' | 'distance_nm' | 'mean_speed_kn' }
+> = {
+  density: { label: '船舶密度（去重船数）', short: '密度', unit: '艘', field: 'vessel_count' },
+  activity_hours: { label: '活动时长（船时）', short: '船时', unit: 'h', field: 'activity_hours' },
+  distance_nm: { label: '航行距离（海里）', short: '航程', unit: 'nm', field: 'distance_nm' },
+  mean_speed: { label: '时间加权平均航速', short: '均速', unit: 'kn', field: 'mean_speed_kn' },
+};
+
+export function spatialValueToColor(
+  val: number | null | undefined,
+  maxRef: number,
+  metric: SpatialGridMetric,
+): string {
+  if (val == null || !Number.isFinite(val) || val <= 0) return 'rgba(203,213,225,0.28)';
+  const ref = metric === 'mean_speed' ? Math.max(18, maxRef || 18) : Math.max(1e-6, maxRef || 1);
+  // 密度/船时/航程使用平方根柔和拉伸，兼顾繁忙航道与低密度外海细节
+  const linear = Math.max(0, Math.min(1, val / ref));
+  const norm = metric === 'mean_speed' ? linear : Math.sqrt(linear);
+  const [r, g, b] = sampleRamp(norm, metric === 'mean_speed' ? SPATIAL_SPEED_STOPS : SPATIAL_HEAT_STOPS);
+  return `rgb(${r},${g},${b})`;
+}
+
+export function getSpatialLegendStops(
+  metric: SpatialGridMetric,
+  maxRef: number,
+): Array<{ color: string; label: string }> {
+  const meta = SPATIAL_METRIC_META[metric];
+  const ref = metric === 'mean_speed' ? Math.max(18, maxRef || 18) : Math.max(1, maxRef || 1);
+  const fracs = [0.05, 0.25, 0.5, 0.75, 1.0];
+  return fracs.map((f) => {
+    const v = metric === 'mean_speed' ? ref * f : ref * f * f;
+    const lbl =
+      metric === 'density'
+        ? `${Math.max(1, Math.round(v))}${meta.unit}`
+        : `${v >= 100 ? Math.round(v) : v.toFixed(1)}${meta.unit}`;
+    return {
+      color: spatialValueToColor(v, ref, metric),
+      label: lbl,
+    };
+  });
+}
+
+// ===== Round 3B C16: 密度变化发散色带（蓝=减少 / 浅灰=不变 / 红橙=增加） =====
+const DELTA_NEG_STOPS: ColorStop[] = [
+  [0.0, [224, 242, 254]],
+  [0.4, [56, 189, 248]],
+  [0.75, [2, 132, 199]],
+  [1.0, [30, 58, 138]],
+];
+
+const DELTA_POS_STOPS: ColorStop[] = [
+  [0.0, [254, 243, 199]],
+  [0.4, [251, 146, 60]],
+  [0.75, [220, 38, 38]],
+  [1.0, [153, 27, 27]],
+];
+
+export function deltaValueToColor(delta: number, maxAbsRef: number): string {
+  if (!Number.isFinite(delta) || Math.abs(delta) <= 1e-6) return 'rgba(148, 163, 184, 0.14)';
+  const ref = Math.max(1e-6, maxAbsRef || 1);
+  const norm = Math.sqrt(Math.max(0, Math.min(1, Math.abs(delta) / ref)));
+  const [r, g, b] = sampleRamp(norm, delta > 0 ? DELTA_POS_STOPS : DELTA_NEG_STOPS);
+  return `rgb(${r},${g},${b})`;
+}
+
+export function getDeltaLegendStops(
+  metric: SpatialGridMetric,
+  maxAbsRef: number,
+): Array<{ color: string; label: string }> {
+  const unit = SPATIAL_METRIC_META[metric].unit;
+  const ref = Math.max(1, maxAbsRef || 1);
+  const fmt = (v: number) => {
+    const sign = v > 0 ? '+' : '';
+    const num = metric === 'density' ? `${Math.round(v)}` : `${Math.abs(v) >= 100 ? Math.round(v) : v.toFixed(1)}`;
+    return `${sign}${num}${unit}`;
+  };
+  return [
+    { color: deltaValueToColor(-ref, ref), label: fmt(-ref) },
+    { color: deltaValueToColor(-ref * 0.25, ref), label: fmt(-ref * 0.25) },
+    { color: 'rgb(226,232,240)', label: '0' },
+    { color: deltaValueToColor(ref * 0.25, ref), label: fmt(ref * 0.25) },
+    { color: deltaValueToColor(ref, ref), label: fmt(ref) },
+  ];
 }
 
 export const TYPHOON_INTENSITY_LEGEND: ReadonlyArray<{

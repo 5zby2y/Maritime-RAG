@@ -89,11 +89,22 @@ class _FakeWeatherRepo:
             "point_count": 1,
         }
 
-    def query_typhoon_impact(self, storm: str, **kwargs: Any) -> dict[str, Any]:
+    def screen_typhoon_vessels_period(self, storm: str, **kwargs: Any) -> dict[str, Any]:
         return {
+            "timezone": "UTC",
+            "mode": "period",
+            "status": "ok",
             "storm": {"sid": "2023201N13134", "name": "DOKSURI"},
-            "impact_summary": [{"ship_type": "Container", "vessel_count": 1}],
-            "closest_vessels": [{"mmsi": 413123456, "ship_class": "Container", "closest_distance_nm": 45.2, "lat": 24.45, "lon": 118.12}],
+            "filter_mode": kwargs.get("filter_mode", "r34"),
+            "max_distance_nm": kwargs.get("max_distance_nm", 200.0),
+            "ring_counts": {"inside_r64": 0, "inside_r50": 0, "inside_r34": 1, "within_radius": 1, "insufficient_radii": 0},
+            "total_matched": 1,
+            "returned_count": 1,
+            "page": 1,
+            "page_size": 20,
+            "total_pages": 1,
+            "vessels": [{"mmsi": "413123456", "ship_class": "Container", "closest_distance_nm": 45.2, "lat": 24.45, "lon": 118.12}],
+            "map_vessels": [{"mmsi": "413123456", "lat": 24.45, "lon": 118.12, "distance_nm": 45.2, "ring_status": "inside_r34"}],
         }
 
 
@@ -216,14 +227,18 @@ def test_chart_and_vts_controllers_and_bugfix(tmp_path: Path) -> None:
     track = client.get("/api/vts/ais/track/413123456")
     assert track.status_code == 200 and len(track.json()["points"]) == 2
 
-    # 台风接口（2023 DOKSURI 排在首位并标注 ais_linked）
+    # 台风接口（2023 DOKSURI 排在首位并标注 ais_linked，受影响船统一走 /vessels 筛查端点）
     ty_list = client.get("/api/vts/weather/typhoons")
     assert ty_list.status_code == 200
     assert ty_list.json()["typhoons"][0]["name"] == "DOKSURI"
     assert ty_list.json()["typhoons"][0]["ais_linked"] is True
-    ty_detail = client.get("/api/vts/weather/typhoons/DOKSURI", params={"include_impact": "true"})
+    ty_detail = client.get("/api/vts/weather/typhoons/DOKSURI")
     assert ty_detail.status_code == 200
-    assert ty_detail.json()["impact"]["closest_vessels"][0]["lat"] == 24.45
+    assert ty_detail.json()["ais_linked"] is True
+    assert ty_detail.json()["point_count"] == 1
+    ty_screen = client.get("/api/vts/weather/typhoons/DOKSURI/vessels", params={"mode": "period", "filter_mode": "r34"})
+    assert ty_screen.status_code == 200
+    assert ty_screen.json()["vessels"][0]["lat"] == 24.45
 
 
 def test_extract_map_action_and_ask_request_map_context() -> None:
@@ -234,7 +249,7 @@ def test_extract_map_action_and_ask_request_map_context() -> None:
     assert extract_map_action("chart__query_s102_depth", {"lat": 31.4, "lon": 121.5}, {"mode": "point", "chart_depth_m": 10.2})["action"] == "focus_point"  # type: ignore[index]
     assert extract_map_action("chart__query_s102_depth", {"lat": 31.4, "lon": 121.5}, {"mode": "area"}) is None
     assert extract_map_action("ais__get_vessel_track", {"mmsi": "413123456"}, {"mmsi": "413123456", "points": [{"lon": 118.1, "lat": 24.4}]})["action"] == "set_ais_track"  # type: ignore[index]
-    assert extract_map_action("ais__query_area_vessels", {}, {"vessels": [{"mmsi": 1, "avg_lon": 118.1, "avg_lat": 24.4}]})["action"] == "set_ais_vessels"  # type: ignore[index]
+    assert extract_map_action("ais__query_area_vessels", {}, {"vessels": [{"mmsi": 1, "lon": 118.1, "lat": 24.4}]})["action"] == "set_ais_vessels"  # type: ignore[index]
     assert extract_map_action("weather__get_typhoon_track", {}, {"storm": {"name": "DOKSURI"}, "track": [{"lon": 121.0, "lat": 20.0}]})["action"] == "set_typhoon"  # type: ignore[index]
     assert extract_map_action("weather__query_typhoon_impact", {}, {"storm": {"name": "DOKSURI"}, "closest_vessels": [{"mmsi": 1, "lat": 24.4, "lon": 118.1}]})["action"] == "set_typhoon_impact"  # type: ignore[index]
     assert extract_map_action("routing__get_plan_detail", {}, {"ok": False, "error": "boom"}) is None

@@ -2,9 +2,12 @@ import { useMemo, useState } from 'react';
 import {
   formatDms,
   formatUtcShort,
+  getDeltaLegendStops,
+  getSpatialLegendStops,
   getWeatherLegendStops,
   SHIP_CLASS_COLORS,
   SHIP_CLASS_LABELS,
+  SPATIAL_METRIC_META,
 } from '../../lib/mapLayers';
 import { vtsStore, type VtsState } from '../../lib/vtsStore';
 import type { MapContextChip } from '../../types/vts';
@@ -264,12 +267,13 @@ export default function VtsFloatingControls({ state, chartMeta, copilotBusy, onA
             className={
               state.activePanel === 'area' ||
               state.clickMode === 'draw_analysis_rect' ||
+              state.clickMode === 'draw_analysis_circle' ||
               state.clickMode === 'draw_analysis_poly'
                 ? 'vts-map-tool active'
                 : 'vts-map-tool'
             }
             aria-pressed={state.activePanel === 'area'}
-            title="区域选船（打开左窗选择矩形或多边形）"
+            title="区域与空间分析（矩形 / 圆形 / 多边形选船与密度网格）"
             onClick={() => vtsStore.openAreaPanel()}
           >
             <Icon name="rectSelect" />
@@ -347,6 +351,53 @@ export default function VtsFloatingControls({ state, chartMeta, copilotBusy, onA
               {state.weatherFieldData?.matched_time && (
                 <span className="vts-hud-meta vts-mono">{state.weatherFieldData.matched_time.slice(5, 16)} UTC</span>
               )}
+            </div>
+          ) : state.deltaLayerVisible &&
+            ((state.compareKind === 'typhoon' && state.typhoonCompareData?.status === 'ok') ||
+              (state.compareKind === 'periods' && state.periodCompareData)) ? (
+            (() => {
+              const activeDiff =
+                state.compareKind === 'typhoon'
+                  ? state.typhoonCompareDiffView === 'after'
+                    ? state.typhoonCompareData?.after_vs_before
+                    : state.typhoonCompareData?.during_vs_before
+                  : state.periodCompareData;
+              if (!activeDiff) return null;
+              return (
+                <div className="vts-depth-legend" aria-label="密度变化图例">
+                  <strong style={{ fontSize: '10.5px', color: 'var(--vts-text)' }}>
+                    Δ{SPATIAL_METRIC_META[activeDiff.metric].short}
+                  </strong>
+                  {getDeltaLegendStops(
+                    activeDiff.metric,
+                    activeDiff.delta_stats.p95_abs || activeDiff.delta_stats.max_abs || 1,
+                  ).map((stop) => (
+                    <span key={stop.label} className="vts-legend-item vts-mono">
+                      <i className="sw" style={{ background: stop.color }} />
+                      {stop.label}
+                    </span>
+                  ))}
+                  <span className="vts-hud-meta vts-mono">蓝减 / 红增</span>
+                </div>
+              );
+            })()
+          ) : state.spatialGridVisible && state.spatialGridData && state.spatialGridData.cells.length > 0 ? (
+            <div className="vts-depth-legend" aria-label="空间统计网格图例">
+              <strong style={{ fontSize: '10.5px', color: 'var(--vts-text)' }}>
+                {SPATIAL_METRIC_META[state.spatialGridMetric].short}({state.spatialGridCellDeg}°)
+              </strong>
+              {getSpatialLegendStops(
+                state.spatialGridMetric,
+                state.spatialGridData.value_stats.p95 ?? state.spatialGridData.value_stats.max ?? 10,
+              ).map((stop) => (
+                <span key={stop.label} className="vts-legend-item vts-mono">
+                  <i className="sw" style={{ background: stop.color }} />
+                  {stop.label}
+                </span>
+              ))}
+              <span className="vts-hud-meta vts-mono">
+                {state.spatialGridData.totals.total_cells} 格 · 点击网格查船
+              </span>
             </div>
           ) : state.mode === 's100' ? (
             <>

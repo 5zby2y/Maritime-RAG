@@ -3,6 +3,7 @@ import {
   fmtFixed,
   formatAgeLabel,
   formatUtcShort,
+  getSpatialLegendStops,
   interpolateTrackAtUtc,
   LAYER_GROUPS,
   MAX_PINNED_VESSELS,
@@ -10,12 +11,27 @@ import {
   polygonAreaNm2,
   SHIP_CLASS_COLORS,
   SHIP_CLASS_LABELS,
+  SPATIAL_METRIC_META,
   SPEED_COLOR_BANDS,
 } from '../../lib/mapLayers';
+import {
+  exportFlowDwellCsv,
+  exportSpatialGridCsv,
+  exportSpatialGridGeoJson,
+} from '../../lib/spatialExport';
 import { countActiveFilters, vtsStore, type VtsState } from '../../lib/vtsStore';
-import type { AisSortBy, BasemapStyle, LayerToggleKey, MapContextChip, TrackWindowPreset } from '../../types/vts';
+import type {
+  AisSortBy,
+  BasemapStyle,
+  LayerToggleKey,
+  MapContextChip,
+  SpatialGridMetric,
+  SpatialGridScope,
+  TrackWindowPreset,
+} from '../../types/vts';
 import Icon from '../Icon';
 import UtcDateTimePicker from './UtcDateTimePicker';
+import { SavedAnalysesTab, SpatialCompareTab } from './VtsSpatialComparePanel';
 
 interface PanelProps {
   state: VtsState;
@@ -917,322 +933,1047 @@ export function VesselsPanel({ state, onAskNow }: PanelProps) {
 }
 
 // =========================================================================
-// 2. 区域分析面板：矩形 / 多边形选船（时刻在场 vs 时段内曾出现）
+// 2. 区域与空间分析面板：C07-C09/C12 自定义区域（矩形/圆形/多边形 + 保存海域 + 趋势） & C01-C06 固定空间统计网格
 // =========================================================================
+const SPATIAL_METRICS: SpatialGridMetric[] = ['density', 'activity_hours', 'distance_nm', 'mean_speed'];
+const GRID_STEP_OPTIONS = [0.05, 0.1, 0.25, 0.5] as const;
+const CIRCLE_RADIUS_PRESETS = [15, 30, 60, 100] as const;
+
 export function AreaAnalysisPanel({ state, onAskNow }: PanelProps) {
+  const [areaNameInput, setAreaNameInput] = useState('');
   const rect = state.analysisRect;
+  const subTab = state.areaSubTab;
   const drawingRect = state.clickMode === 'draw_analysis_rect';
+  const drawingCircle = state.clickMode === 'draw_analysis_circle';
   const drawingPoly = state.clickMode === 'draw_analysis_poly';
+
+  const gridData = state.spatialGridData;
+  const activeMetricMeta = SPATIAL_METRIC_META[state.spatialGridMetric];
+  const shipClassesAll = Array.from(
+    new Set([...(state.aisMeta?.ship_types || ['Container', 'Tanker', 'Bulk', 'Gas_Carrier', 'General_Cargo']), 'Unknown']),
+  );
+
+  function toggleGridShipType(cls: string) {
+    const cur = state.aisFilters.shipTypes;
+    const next = cur.includes(cls) ? cur.filter((x) => x !== cls) : [...cur, cls];
+    vtsStore.setAisFilters({ shipTypes: next });
+  }
+
+  function shapeLabel(shape: 'rectangle' | 'circle' | 'polygon') {
+    if (shape === 'circle') return '圆形';
+    if (shape === 'polygon') return '多边形';
+    return '矩形';
+  }
 
   return (
     <section className="vts-section">
-      <div className="vts-section-head">
-        <span>选择绘制方式</span>
-        {rect && (
-          <button type="button" className="vts-mini-link danger" onClick={() => vtsStore.clearAnalysisRect()}>
-            清除选区
-          </button>
-        )}
-      </div>
-
-      <div className="vts-area-mode-grid">
+      {/* 顶层四页签切换：区域与进出 / 密度网格 / 时空对比 / 方案存档 */}
+      <div className="vts-segmented cols-4" role="tablist" aria-label="空间分析模式">
         <button
           type="button"
-          className={drawingRect ? 'vts-area-mode-card active' : 'vts-area-mode-card'}
-          onClick={() => (drawingRect ? vtsStore.cancelInteractionMode() : vtsStore.startAnalysisRectDraw())}
+          role="tab"
+          aria-selected={subTab === 'custom'}
+          className={subTab === 'custom' ? 'active' : ''}
+          onClick={() => vtsStore.setAreaSubTab('custom')}
         >
-          <strong>▭ 矩形选船</strong>
-          <small>{drawingRect ? '点击两对角点框选…' : '两点快速框选海域'}</small>
+          区域进出
         </button>
-
         <button
           type="button"
-          className={drawingPoly ? 'vts-area-mode-card active' : 'vts-area-mode-card'}
-          onClick={() => (drawingPoly ? vtsStore.cancelInteractionMode() : vtsStore.startAnalysisPolyDraw())}
+          role="tab"
+          aria-selected={subTab === 'grid'}
+          className={subTab === 'grid' ? 'active' : ''}
+          onClick={() => vtsStore.setAreaSubTab('grid')}
         >
-          <strong>⬠ 多边形选船</strong>
-          <small>
-            {drawingPoly
-              ? `已选 ${state.draftAnalysisPoly.length} 点，双击闭合`
-              : '逐点连线贴合任意海域'}
-          </small>
+          密度网格{state.spatialGridVisible ? '●' : ''}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={subTab === 'compare'}
+          className={subTab === 'compare' ? 'active' : ''}
+          onClick={() => vtsStore.setAreaSubTab('compare')}
+        >
+          时空对比{state.deltaLayerVisible ? '●' : ''}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={subTab === 'saved'}
+          className={subTab === 'saved' ? 'active' : ''}
+          onClick={() => vtsStore.setAreaSubTab('saved')}
+        >
+          存档({state.savedAnalyses.length})
         </button>
       </div>
 
-      {drawingPoly && (
-        <div className="vts-banner info">
-          <span>多边形已选 {state.draftAnalysisPoly.length} 个顶点</span>
-          <div className="vts-banner-btns">
-            <button
-              type="button"
-              className="vts-chip-btn"
-              disabled={state.draftAnalysisPoly.length === 0}
-              onClick={() => vtsStore.undoAnalysisPolyVertex()}
-            >
-              撤销
-            </button>
-            <button
-              type="button"
-              className="vts-chip-btn primary"
-              disabled={state.draftAnalysisPoly.length < 3}
-              onClick={() => vtsStore.finishAnalysisPolyDraw()}
-            >
-              闭合查询
-            </button>
-          </div>
-        </div>
-      )}
-
-      {!rect ? (
-        <div className="vts-empty-state">
-          <p>请选择上方「矩形选船」或「多边形选船」</p>
-          <small>
-            分析区域固定于地理坐标（平移/缩放地图不改变选区），且与航线规划中的红色临时禁航区完全独立；后端按精确点在区域内算法严格区分「当前时刻在场」与「时段内曾出现」。
-          </small>
-        </div>
-      ) : (
+      {/* ============================ 子页签 1：自定义研究区域 (C07-C09, C12) ============================ */}
+      {subTab === 'custom' && (
         <>
-          <div className="vts-subcard">
-            <div className="vts-section-head">
-              <span>
-                {rect.shape === 'polygon' && rect.polygon
-                  ? `多边形选区 · ${rect.polygon.length} 顶点 · ${polygonAreaNm2(rect.polygon).toFixed(1)} nm²`
-                  : '矩形选区（不随平移变动）'}
-              </span>
-              <button
-                type="button"
-                className="vts-mini-link"
-                onClick={() => vtsStore.flyToBounds(rect.bbox)}
-              >
-                居中查看
+          <div className="vts-section-head">
+            <span>选择绘制方式（矩形 / 圆形 / 多边形）</span>
+            {rect && (
+              <button type="button" className="vts-mini-link danger" onClick={() => vtsStore.clearAnalysisRect()}>
+                清除选区
               </button>
-            </div>
-            <div className="vts-muted-line vts-mono">
-              {rect.bbox[1].toFixed(3)}°N ~ {rect.bbox[3].toFixed(3)}°N · {rect.bbox[0].toFixed(3)}°E ~ {rect.bbox[2].toFixed(3)}°E
-            </div>
-            <div className="vts-action-bar">
-              <button
-                type="button"
-                className="vts-chip-btn primary"
-                disabled={(rect.tab === 'moment' ? rect.momentVessels : rect.periodVessels).length === 0}
-                onClick={() =>
-                  vtsStore.pinBatchVessels(rect.tab === 'moment' ? rect.momentVessels : rect.periodVessels)
-                }
-              >
-                固定前 3 艘对比
-              </button>
-              <button
-                type="button"
-                className="vts-chip-btn"
-                onClick={() =>
-                  onAskNow(
-                    `请分析${rect.shape === 'polygon' ? '多边形' : '矩形'}框选海域（外包范围 ${rect.bbox[1].toFixed(2)}°N~${rect.bbox[3].toFixed(2)}°N, ${rect.bbox[0].toFixed(2)}°E~${rect.bbox[2].toFixed(2)}°E）在 ${state.aisAtTime} UTC 时刻在场 ${rect.momentTotal} 艘、时段内曾出现 ${rect.periodTotal} 艘船舶的交通密度与监管建议。`,
-                    {
-                      type: 'ais_area',
-                      label: `${rect.shape === 'polygon' ? '多边形' : '矩形'}选区 · 在场${rect.momentTotal}/时段${rect.periodTotal}`,
-                      payload: {
-                        shape: rect.shape,
-                        bbox: rect.bbox,
-                        polygon: rect.polygon?.map(([lat, lon]) => [lon, lat]),
-                        at_time: state.aisAtTime,
-                        moment_total: rect.momentTotal,
-                        period_total: rect.periodTotal,
-                        time_window: { start: state.aisWindowStart, end: state.aisWindowEnd },
-                      },
-                    },
-                  )
-                }
-              >
-                <Icon name="sparkle" />
-                <span>AI 分析该区</span>
-              </button>
-            </div>
+            )}
           </div>
 
-          {rect.coverageStatus === 'outside_coverage' && (
-            <div className="vts-banner warn">
-              <strong>该框选区域位于历史 AIS 数据覆盖范围之外</strong>
+          <div className="vts-area-mode-grid cols-3">
+            <button
+              type="button"
+              className={drawingRect ? 'vts-area-mode-card active' : 'vts-area-mode-card'}
+              onClick={() => (drawingRect ? vtsStore.cancelInteractionMode() : vtsStore.startAnalysisRectDraw())}
+            >
+              <strong>▭ 矩形</strong>
+              <small>{drawingRect ? '点两对角点…' : '两点框选'}</small>
+            </button>
+
+            <button
+              type="button"
+              className={drawingCircle ? 'vts-area-mode-card active' : 'vts-area-mode-card'}
+              onClick={() => (drawingCircle ? vtsStore.cancelInteractionMode() : vtsStore.startAnalysisCircleDraw())}
+            >
+              <strong>◯ 圆形</strong>
+              <small>{drawingCircle ? '点圆心定位…' : `半径 ${state.analysisCircleRadiusNm}nm`}</small>
+            </button>
+
+            <button
+              type="button"
+              className={drawingPoly ? 'vts-area-mode-card active' : 'vts-area-mode-card'}
+              onClick={() => (drawingPoly ? vtsStore.cancelInteractionMode() : vtsStore.startAnalysisPolyDraw())}
+            >
+              <strong>⬠ 多边形</strong>
+              <small>{drawingPoly ? `已选 ${state.draftAnalysisPoly.length} 点` : '逐点闭合'}</small>
+            </button>
+          </div>
+
+          {(drawingCircle || rect?.shape === 'circle') && (
+            <div className="vts-subcard compact">
+              <div className="vts-section-head">
+                <span>圆形半径设置 (海里 nm)</span>
+                <span className="vts-muted-line">Haversine 精确测距</span>
+              </div>
+              <div className="vts-circle-radius-row">
+                <input
+                  type="number"
+                  min={1}
+                  max={500}
+                  step={1}
+                  value={state.analysisCircleRadiusNm}
+                  onChange={(e) => vtsStore.setAnalysisCircleRadiusNm(e.target.value)}
+                  aria-label="圆形选区半径海里"
+                />
+                <div className="vts-preset-pills">
+                  {CIRCLE_RADIUS_PRESETS.map((r) => (
+                    <button
+                      key={r}
+                      type="button"
+                      className={Number(state.analysisCircleRadiusNm) === r ? 'vts-pill-mini active' : 'vts-pill-mini'}
+                      onClick={() => {
+                        vtsStore.setAnalysisCircleRadiusNm(String(r));
+                        if (rect?.shape === 'circle' && rect.circle) {
+                          vtsStore.setAnalysisCircle(rect.circle.lat, rect.circle.lon, r);
+                        }
+                      }}
+                    >
+                      {r}nm
+                    </button>
+                  ))}
+                </div>
+              </div>
             </div>
           )}
 
-          {rect.error && <div className="vts-banner error">{rect.error}</div>}
+          {drawingPoly && (
+            <div className="vts-banner info">
+              <span>多边形已选 {state.draftAnalysisPoly.length} 个顶点</span>
+              <div className="vts-banner-btns">
+                <button
+                  type="button"
+                  className="vts-chip-btn"
+                  disabled={state.draftAnalysisPoly.length === 0}
+                  onClick={() => vtsStore.undoAnalysisPolyVertex()}
+                >
+                  撤销
+                </button>
+                <button
+                  type="button"
+                  className="vts-chip-btn primary"
+                  disabled={state.draftAnalysisPoly.length < 3}
+                  onClick={() => vtsStore.finishAnalysisPolyDraw()}
+                >
+                  闭合查询
+                </button>
+              </div>
+            </div>
+          )}
 
-          {/* 严格区分：时刻在场 vs 时段内曾出现 */}
-          <div className="vts-segmented" role="tablist" aria-label="区域统计口径切换">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={rect.tab === 'moment'}
-              className={rect.tab === 'moment' ? 'active' : ''}
-              onClick={() => vtsStore.setAnalysisRectTab('moment')}
-            >
-              当前时刻在场 ({rect.momentTotal})
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={rect.tab === 'period'}
-              className={rect.tab === 'period' ? 'active' : ''}
-              onClick={() => vtsStore.setAnalysisRectTab('period')}
-            >
-              时段内曾出现 ({rect.periodTotal})
-            </button>
-          </div>
-
-          <div className="vts-muted-line vts-mono">
-            {rect.tab === 'moment'
-              ? `时刻口径：${state.aisAtTime.slice(0, 16)} UTC（前 ${state.aisMaxAgeMin}m 有效报位）`
-              : `时段去重口径：${state.aisWindowStart.slice(5, 16)} ~ ${state.aisWindowEnd.slice(5, 16)} UTC`}
-          </div>
-
-          {/* 船型构成芯片 */}
-          {Object.keys(rect.tab === 'moment' ? rect.momentShipTypeCounts : rect.periodShipTypeCounts).length > 0 && (
-            <div className="vts-filter-chips">
-              {Object.entries(rect.tab === 'moment' ? rect.momentShipTypeCounts : rect.periodShipTypeCounts).map(
-                ([cls, cnt]) => (
-                  <span key={cls} className="vts-stat-chip">
-                    <i style={{ background: shipColor(cls) }} />
-                    {shipLabel(cls)} <b className="vts-mono">{cnt}</b>
-                  </span>
-                ),
+          {/* C08: 已保存研究海域管理 */}
+          <div className="vts-subcard compact">
+            <div className="vts-section-head">
+              <span>已保存研究海域 ({state.savedStudyAreas.length})</span>
+              {!rect && state.savedStudyAreas.length === 0 && (
+                <span className="vts-muted-line">绘制后可命名保存</span>
               )}
             </div>
-          )}
-
-          {rect.loading ? (
-            <div className="vts-empty-state">
-              <p>正在统计框选海域船舶…</p>
-            </div>
-          ) : rect.tab === 'moment' ? (
-            rect.momentVessels.length === 0 ? (
-              <div className="vts-empty-state">
-                <p>当前时刻该矩形区域内无在场船舶</p>
-                <small>可切换至「时段内曾出现」查看该时段经过此海域的船舶。</small>
-              </div>
-            ) : (
-              <>
-                <div className="vts-vessel-list">
-                  {rect.momentVessels.map((v) => {
-                    const mmsiStr = String(v.mmsi);
-                    return (
-                      <button
-                        key={mmsiStr}
-                        type="button"
-                        className="vts-vessel-row-v2"
-                        onClick={() =>
-                          void vtsStore.selectVessel(mmsiStr, {
-                            flyIfPresent: true,
-                            openPanel: true,
-                            returnContext: { panel: 'area', page: rect.momentPage, areaTab: 'moment' },
-                          })
-                        }
-                      >
-                        <div className="vts-vr-top">
-                          <span className="vts-vr-title">
-                            <i className="vts-swatch-dot" style={{ background: shipColor(v.ship_class) }} />
-                            <strong className="vts-mono">{mmsiStr}</strong>
-                          </span>
-                          <span className="vts-vr-speed vts-mono">{fmtFixed(v.speed, 1, ' kn')}</span>
-                        </div>
-                        <div className="vts-vr-sub">
-                          <span>{shipLabel(v.ship_class)}</span>
-                          <span>{v.status || '未知'}</span>
-                          <span className="vts-mono">{formatAgeLabel(v.age_sec)}</span>
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
-                <div className="vts-pager">
-                  <span className="vts-mono">
-                    {rect.momentPage} / {rect.momentTotalPages} 页
-                  </span>
-                  <div className="vts-pager-controls">
+            {rect && (
+              <form
+                className="vts-inline-form"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  vtsStore.saveCurrentStudyArea(areaNameInput);
+                  setAreaNameInput('');
+                }}
+              >
+                <input
+                  type="text"
+                  maxLength={32}
+                  placeholder="命名当前海域（如 台湾海峡中段）…"
+                  value={areaNameInput}
+                  onChange={(e) => setAreaNameInput(e.target.value)}
+                />
+                <button type="submit" className="vts-chip-btn primary">
+                  保存
+                </button>
+              </form>
+            )}
+            {state.savedStudyAreas.length > 0 && (
+              <div className="vts-saved-areas-list">
+                {state.savedStudyAreas.map((a) => (
+                  <div key={a.id} className="vts-saved-area-row">
                     <button
                       type="button"
-                      className="vts-chip-btn"
-                      disabled={rect.momentPage <= 1}
-                      onClick={() => vtsStore.setAnalysisRectPage(rect.momentPage - 1)}
+                      className="vts-saved-area-load"
+                      onClick={() => vtsStore.loadSavedStudyArea(a.id)}
                     >
-                      上一页
+                      <span className="vts-shape-pill">{shapeLabel(a.shape)}</span>
+                      <strong>{a.name}</strong>
+                      {a.circle && <small className="vts-mono">R={a.circle.radius_nm}nm</small>}
                     </button>
                     <button
                       type="button"
-                      className="vts-chip-btn"
-                      disabled={rect.momentPage >= rect.momentTotalPages}
-                      onClick={() => vtsStore.setAnalysisRectPage(rect.momentPage + 1)}
+                      className="vts-icon-btn xs"
+                      title="删除已保存海域"
+                      onClick={() => vtsStore.deleteSavedStudyArea(a.id)}
                     >
-                      下一页
+                      ×
                     </button>
                   </div>
-                </div>
-              </>
-            )
-          ) : rect.periodVessels.length === 0 ? (
+                ))}
+              </div>
+            )}
+          </div>
+
+          {!rect ? (
             <div className="vts-empty-state">
-              <p>所选 UTC 时段内该矩形区域无船舶记录</p>
+              <p>请选择上方「矩形 / 圆形 / 多边形」绘制研究海域</p>
+              <small>
+                研究区域固定于地理坐标（平移/缩放不改变选区），与航线禁航区完全独立；也可直接查看全海域的交通时间趋势或切换至「空间密度网格」。
+              </small>
+              <div className="vts-empty-actions">
+                <button
+                  type="button"
+                  className="vts-chip-btn primary"
+                  onClick={() => void vtsStore.fetchAreaTrend({ openTray: true })}
+                >
+                  查看全海域时间趋势 (C12)
+                </button>
+              </div>
             </div>
           ) : (
             <>
-              <div className="vts-vessel-list">
-                {rect.periodVessels.map((v) => {
-                  const mmsiStr = String(v.mmsi);
-                  return (
-                    <button
-                      key={mmsiStr}
-                      type="button"
-                      className="vts-vessel-row-v2"
-                      onClick={() =>
-                        void vtsStore.selectVessel(mmsiStr, {
-                          flyIfPresent: false,
-                          openPanel: true,
-                          loadTrack: true,
-                          returnContext: { panel: 'area', page: rect.periodPage, areaTab: 'period' },
-                        })
-                      }
-                    >
-                      <div className="vts-vr-top">
-                        <span className="vts-vr-title">
-                          <i className="vts-swatch-dot" style={{ background: shipColor(v.ship_class) }} />
-                          <strong className="vts-mono">{mmsiStr}</strong>
-                        </span>
-                        <span className="vts-vr-speed vts-mono">{v.point_count} 点</span>
-                      </div>
-                      <div className="vts-vr-sub">
-                        <span>{shipLabel(v.ship_class)}</span>
-                        <span className="vts-mono">末见 {formatUtcShort(v.last_seen)}</span>
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-              <div className="vts-pager">
-                <span className="vts-mono">
-                  {rect.periodPage} / {rect.periodTotalPages} 页
-                </span>
-                <div className="vts-pager-controls">
+              <div className="vts-subcard">
+                <div className="vts-section-head">
+                  <span>
+                    {rect.shape === 'polygon' && rect.polygon
+                      ? `多边形选区 · ${rect.polygon.length} 顶点 · ${polygonAreaNm2(rect.polygon).toFixed(1)} nm²`
+                      : rect.shape === 'circle' && rect.circle
+                        ? `圆形选区 · 半径 ${rect.circle.radius_nm} nm (≈ ${(Math.PI * rect.circle.radius_nm * rect.circle.radius_nm).toFixed(0)} nm²)`
+                        : '矩形选区（不随平移变动）'}
+                  </span>
                   <button
                     type="button"
-                    className="vts-chip-btn"
-                    disabled={rect.periodPage <= 1}
-                    onClick={() => vtsStore.setAnalysisRectPage(rect.periodPage - 1)}
+                    className="vts-mini-link"
+                    onClick={() => vtsStore.flyToBounds(rect.bbox)}
                   >
-                    上一页
+                    居中查看
+                  </button>
+                </div>
+                <div className="vts-muted-line vts-mono">
+                  {rect.shape === 'circle' && rect.circle
+                    ? `圆心 ${rect.circle.lat.toFixed(3)}°N, ${rect.circle.lon.toFixed(3)}°E · R=${rect.circle.radius_nm} nm`
+                    : `${rect.bbox[1].toFixed(3)}°N ~ ${rect.bbox[3].toFixed(3)}°N · ${rect.bbox[0].toFixed(3)}°E ~ ${rect.bbox[2].toFixed(3)}°E`}
+                </div>
+                <div className="vts-action-bar">
+                  <button
+                    type="button"
+                    className="vts-chip-btn primary"
+                    onClick={() => void vtsStore.generateAreaReport()}
+                  >
+                    <Icon name="file" />
+                    <span>生成报告 (C13)</span>
                   </button>
                   <button
                     type="button"
                     className="vts-chip-btn"
-                    disabled={rect.periodPage >= rect.periodTotalPages}
-                    onClick={() => vtsStore.setAnalysisRectPage(rect.periodPage + 1)}
+                    onClick={() => void vtsStore.fetchAreaTrend({ openTray: true })}
                   >
-                    下一页
+                    <Icon name="chartLine" />
+                    <span>时间趋势 (C12)</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="vts-chip-btn"
+                    onClick={() => {
+                      vtsStore.setAreaSubTab('grid');
+                      void vtsStore.fetchSpatialGrid({ scope: 'area' });
+                    }}
+                  >
+                    区内密度网格
+                  </button>
+                  <button
+                    type="button"
+                    className="vts-chip-btn"
+                    disabled={(rect.tab === 'moment' ? rect.momentVessels : rect.periodVessels).length === 0}
+                    onClick={() =>
+                      vtsStore.pinBatchVessels(rect.tab === 'moment' ? rect.momentVessels : rect.periodVessels)
+                    }
+                  >
+                    固定前 3 艘
+                  </button>
+                  <button
+                    type="button"
+                    className="vts-chip-btn"
+                    onClick={() =>
+                      onAskNow(
+                        `请分析${shapeLabel(rect.shape)}研究海域（范围 ${rect.bbox[1].toFixed(2)}°N~${rect.bbox[3].toFixed(2)}°N, ${rect.bbox[0].toFixed(2)}°E~${rect.bbox[2].toFixed(2)}°E）在 ${state.aisAtTime} UTC 时刻在场 ${rect.momentTotal} 艘、时段内曾出现 ${rect.periodTotal} 艘船舶的交通密度与监管建议。`,
+                        {
+                          type: 'ais_area',
+                          label: `${shapeLabel(rect.shape)}选区 · 在场${rect.momentTotal}/时段${rect.periodTotal}`,
+                          payload: {
+                            shape: rect.shape,
+                            bbox: rect.bbox,
+                            circle: rect.circle,
+                            polygon: rect.polygon?.map(([lat, lon]) => [lon, lat]),
+                            at_time: state.aisAtTime,
+                            moment_total: rect.momentTotal,
+                            period_total: rect.periodTotal,
+                            time_window: { start: state.aisWindowStart, end: state.aisWindowEnd },
+                          },
+                        },
+                      )
+                    }
+                  >
+                    <Icon name="sparkle" />
+                    <span>AI 分析</span>
                   </button>
                 </div>
               </div>
+
+              {rect.coverageStatus === 'outside_coverage' && (
+                <div className="vts-banner warn">
+                  <strong>该研究区域位于历史 AIS 数据覆盖范围之外</strong>
+                </div>
+              )}
+
+              {rect.error && <div className="vts-banner error">{rect.error}</div>}
+
+              {/* 严格区分：时刻在场 vs 时段内曾出现 */}
+              <div className="vts-segmented" role="tablist" aria-label="区域统计口径切换">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={rect.tab === 'moment'}
+                  className={rect.tab === 'moment' ? 'active' : ''}
+                  onClick={() => vtsStore.setAnalysisRectTab('moment')}
+                >
+                  当前时刻在场 ({rect.momentTotal})
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={rect.tab === 'period'}
+                  className={rect.tab === 'period' ? 'active' : ''}
+                  onClick={() => vtsStore.setAnalysisRectTab('period')}
+                >
+                  时段内曾出现 ({rect.periodTotal})
+                </button>
+              </div>
+
+              <div className="vts-muted-line vts-mono">
+                {rect.tab === 'moment'
+                  ? `时刻口径：${state.aisAtTime.slice(0, 16)} UTC（前 ${state.aisMaxAgeMin}m 有效报位）`
+                  : `时段去重口径：${state.aisWindowStart.slice(5, 16)} ~ ${state.aisWindowEnd.slice(5, 16)} UTC`}
+              </div>
+
+              {/* C09: 船型构成芯片 */}
+              {Object.keys(rect.tab === 'moment' ? rect.momentShipTypeCounts : rect.periodShipTypeCounts).length > 0 && (
+                <div className="vts-filter-group">
+                  <small>船型分布 (C09)</small>
+                  <div className="vts-filter-chips">
+                    {Object.entries(rect.tab === 'moment' ? rect.momentShipTypeCounts : rect.periodShipTypeCounts).map(
+                      ([cls, cnt]) => (
+                        <span key={cls} className="vts-stat-chip">
+                          <i style={{ background: shipColor(cls) }} />
+                          {shipLabel(cls)} <b className="vts-mono">{cnt}</b>
+                        </span>
+                      ),
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* C09: 航行状态构成芯片 */}
+              {Object.keys(rect.tab === 'moment' ? rect.momentStatusCounts : rect.periodStatusCounts).length > 0 && (
+                <div className="vts-filter-group">
+                  <small>航行状态分布 (C09)</small>
+                  <div className="vts-filter-chips">
+                    {Object.entries(rect.tab === 'moment' ? rect.momentStatusCounts : rect.periodStatusCounts)
+                      .slice(0, 8)
+                      .map(([st, cnt]) => (
+                        <span key={st} className="vts-stat-chip">
+                          {st} <b className="vts-mono">{cnt}</b>
+                        </span>
+                      ))}
+                  </div>
+                </div>
+              )}
+
+              {rect.tab === 'period' && rect.methodology && (
+                <div className="vts-method-note">{rect.methodology}</div>
+              )}
+
+              {/* Round 3B C10-C11: 区域进出统计与停留时长分析 */}
+              <div className="vts-subcard compact">
+                <div className="vts-section-head">
+                  <strong>进出通过与停留分析 (C10–C11)</strong>
+                  <button
+                    type="button"
+                    className="vts-chip-btn primary"
+                    disabled={state.areaFlowDwellLoading}
+                    onClick={() => void vtsStore.fetchAreaFlowDwell({ page: 1 })}
+                  >
+                    {state.areaFlowDwellLoading ? '计算中…' : state.areaFlowDwell ? '刷新' : '计算进出/停留'}
+                  </button>
+                </div>
+
+                <div className="vts-grid-2">
+                  <label className="vts-input-group">
+                    <span>停留航速阈值 (kn)</span>
+                    <select
+                      value={state.areaDwellSpeedKn}
+                      onChange={(e) => void vtsStore.fetchAreaFlowDwell({ dwellSpeedKn: Number(e.target.value), page: 1 })}
+                    >
+                      <option value={0.5}>≤ 0.5 kn (严格停泊)</option>
+                      <option value={1.0}>≤ 1.0 kn (标准停留)</option>
+                      <option value={2.0}>≤ 2.0 kn (低速徘徊)</option>
+                    </select>
+                  </label>
+                  <label className="vts-input-group">
+                    <span>最短停留判定</span>
+                    <select
+                      value={state.areaMinDwellMinutes}
+                      onChange={(e) =>
+                        void vtsStore.fetchAreaFlowDwell({ minDwellMinutes: Number(e.target.value), page: 1 })
+                      }
+                    >
+                      <option value={15}>≥ 15 分钟</option>
+                      <option value={30}>≥ 30 分钟</option>
+                      <option value={60}>≥ 60 分钟</option>
+                      <option value={180}>≥ 3 小时</option>
+                    </select>
+                  </label>
+                </div>
+
+                {state.areaFlowDwellError && <div className="vts-banner error">{state.areaFlowDwellError}</div>}
+
+                {state.areaFlowDwell && (
+                  <>
+                    <div className="vts-ais-kpi-strip" style={{ marginTop: 6 }}>
+                      <div>
+                        <small>进入 / 离开</small>
+                        <b className="vts-mono">
+                          {state.areaFlowDwell.flow_summary.total_entries} / {state.areaFlowDwell.flow_summary.total_exits}
+                        </b>
+                      </div>
+                      <div>
+                        <small>完整通过</small>
+                        <b className="vts-mono">{state.areaFlowDwell.flow_summary.total_transits} 次</b>
+                      </div>
+                      <div>
+                        <small>停留船 / 时长</small>
+                        <b className="vts-mono">
+                          {state.areaFlowDwell.dwell_summary.dwelling_vessel_count}艘 ·{' '}
+                          {state.areaFlowDwell.dwell_summary.total_dwell_hours.toFixed(1)}h
+                        </b>
+                      </div>
+                    </div>
+
+                    <div className="vts-muted-line vts-mono" style={{ marginTop: 4 }}>
+                      初在区内 {state.areaFlowDwell.flow_summary.started_inside_vessels} 艘 · 末仍在区内{' '}
+                      {state.areaFlowDwell.flow_summary.ended_inside_vessels} 艘 · 均停留{' '}
+                      {state.areaFlowDwell.dwell_summary.mean_dwell_hours.toFixed(2)}h / 最长{' '}
+                      {state.areaFlowDwell.dwell_summary.max_dwell_hours.toFixed(2)}h
+                    </div>
+
+                    <div className="vts-action-bar" style={{ marginTop: 4 }}>
+                      <button
+                        type="button"
+                        className="vts-chip-btn"
+                        onClick={() => exportFlowDwellCsv(state.areaFlowDwell!)}
+                      >
+                        <Icon name="download" />
+                        <span>导出进出停留 CSV</span>
+                      </button>
+                      <select
+                        className="vts-compact-select"
+                        aria-label="停留船舶排序"
+                        value={state.areaFlowSortBy}
+                        onChange={(e) =>
+                          void vtsStore.fetchAreaFlowDwell({
+                            sortBy: e.target.value as 'dwell_desc' | 'inside_desc' | 'entries_desc',
+                            page: 1,
+                          })
+                        }
+                      >
+                        <option value="dwell_desc">按停留时长降序</option>
+                        <option value="inside_desc">按区内总时长降序</option>
+                        <option value="entries_desc">按进入次数降序</option>
+                      </select>
+                    </div>
+
+                    {state.areaFlowDwell.vessels.length > 0 && (
+                      <div className="vts-vessel-list" style={{ marginTop: 5 }}>
+                        {state.areaFlowDwell.vessels.slice(0, 6).map((v) => (
+                          <button
+                            key={v.mmsi}
+                            type="button"
+                            className="vts-vessel-row-v2"
+                            onClick={() =>
+                              void vtsStore.selectVessel(v.mmsi, { openPanel: true, loadTrack: true })
+                            }
+                          >
+                            <div className="vts-vr-top">
+                              <span className="vts-vr-title">
+                                <i className="vts-swatch-dot" style={{ background: shipColor(v.ship_class) }} />
+                                <strong className="vts-mono">{v.mmsi}</strong>
+                                {v.is_dwelling && <span className="vts-mini-pin-tag">停留</span>}
+                              </span>
+                              <span className="vts-vr-speed vts-mono">停留 {v.dwell_hours.toFixed(2)} h</span>
+                            </div>
+                            <div className="vts-vr-sub vts-mono">
+                              <span>区内 {v.inside_hours.toFixed(2)}h</span>
+                              <span>
+                                进{v.entries}/出{v.exits}/过{v.transits}
+                              </span>
+                              <span>{v.latest_status}</span>
+                            </div>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    <div className="vts-method-note">{state.areaFlowDwell.methodology}</div>
+                  </>
+                )}
+              </div>
+
+              {rect.loading ? (
+                <div className="vts-empty-state">
+                  <p>正在统计研究海域船舶…</p>
+                </div>
+              ) : rect.tab === 'moment' ? (
+                rect.momentVessels.length === 0 ? (
+                  <div className="vts-empty-state">
+                    <p>当前时刻该{shapeLabel(rect.shape)}区域内无在场船舶</p>
+                    <small>可切换至「时段内曾出现」查看该时段经过此海域的船舶。</small>
+                  </div>
+                ) : (
+                  <>
+                    <div className="vts-vessel-list">
+                      {rect.momentVessels.map((v) => {
+                        const mmsiStr = String(v.mmsi);
+                        return (
+                          <button
+                            key={mmsiStr}
+                            type="button"
+                            className="vts-vessel-row-v2"
+                            onClick={() =>
+                              void vtsStore.selectVessel(mmsiStr, {
+                                flyIfPresent: true,
+                                openPanel: true,
+                                returnContext: { panel: 'area', page: rect.momentPage, areaTab: 'moment' },
+                              })
+                            }
+                          >
+                            <div className="vts-vr-top">
+                              <span className="vts-vr-title">
+                                <i className="vts-swatch-dot" style={{ background: shipColor(v.ship_class) }} />
+                                <strong className="vts-mono">{mmsiStr}</strong>
+                              </span>
+                              <span className="vts-vr-speed vts-mono">{fmtFixed(v.speed, 1, ' kn')}</span>
+                            </div>
+                            <div className="vts-vr-sub">
+                              <span>{shipLabel(v.ship_class)}</span>
+                              <span>{v.status || '未知'}</span>
+                              <span className="vts-mono">{formatAgeLabel(v.age_sec)}</span>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <div className="vts-pager">
+                      <span className="vts-mono">
+                        {rect.momentPage} / {rect.momentTotalPages} 页
+                      </span>
+                      <div className="vts-pager-controls">
+                        <button
+                          type="button"
+                          className="vts-chip-btn"
+                          disabled={rect.momentPage <= 1}
+                          onClick={() => vtsStore.setAnalysisRectPage(rect.momentPage - 1)}
+                        >
+                          上一页
+                        </button>
+                        <button
+                          type="button"
+                          className="vts-chip-btn"
+                          disabled={rect.momentPage >= rect.momentTotalPages}
+                          onClick={() => vtsStore.setAnalysisRectPage(rect.momentPage + 1)}
+                        >
+                          下一页
+                        </button>
+                      </div>
+                    </div>
+                  </>
+                )
+              ) : rect.periodVessels.length === 0 ? (
+                <div className="vts-empty-state">
+                  <p>所选 UTC 时段内该{shapeLabel(rect.shape)}区域无船舶记录</p>
+                </div>
+              ) : (
+                <>
+                  <div className="vts-vessel-list">
+                    {rect.periodVessels.map((v) => {
+                      const mmsiStr = String(v.mmsi);
+                      return (
+                        <button
+                          key={mmsiStr}
+                          type="button"
+                          className="vts-vessel-row-v2"
+                          onClick={() =>
+                            void vtsStore.selectVessel(mmsiStr, {
+                              flyIfPresent: false,
+                              openPanel: true,
+                              loadTrack: true,
+                              returnContext: { panel: 'area', page: rect.periodPage, areaTab: 'period' },
+                            })
+                          }
+                        >
+                          <div className="vts-vr-top">
+                            <span className="vts-vr-title">
+                              <i className="vts-swatch-dot" style={{ background: shipColor(v.ship_class) }} />
+                              <strong className="vts-mono">{mmsiStr}</strong>
+                            </span>
+                            <span className="vts-vr-speed vts-mono">{v.point_count} 点</span>
+                          </div>
+                          <div className="vts-vr-sub">
+                            <span>{shipLabel(v.ship_class)}</span>
+                            <span className="vts-mono">末见 {formatUtcShort(v.last_seen)}</span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div className="vts-pager">
+                    <span className="vts-mono">
+                      {rect.periodPage} / {rect.periodTotalPages} 页
+                    </span>
+                    <div className="vts-pager-controls">
+                      <button
+                        type="button"
+                        className="vts-chip-btn"
+                        disabled={rect.periodPage <= 1}
+                        onClick={() => vtsStore.setAnalysisRectPage(rect.periodPage - 1)}
+                      >
+                        上一页
+                      </button>
+                      <button
+                        type="button"
+                        className="vts-chip-btn"
+                        disabled={rect.periodPage >= rect.periodTotalPages}
+                        onClick={() => vtsStore.setAnalysisRectPage(rect.periodPage + 1)}
+                      >
+                        下一页
+                      </button>
+                    </div>
+                  </div>
+                </>
+              )}
             </>
           )}
         </>
       )}
+
+      {/* ============================ 子页签 2：固定空间统计网格 (C01-C06) ============================ */}
+      {subTab === 'grid' && (
+        <>
+          <div className="vts-subcard compact">
+            <div className="vts-section-head">
+              <label className="vts-inline-check">
+                <input
+                  type="checkbox"
+                  checked={state.spatialGridVisible}
+                  onChange={(e) => vtsStore.setSpatialGridVisible(e.target.checked)}
+                />
+                <strong>叠加固定空间统计网格 (GFW)</strong>
+              </label>
+              <button
+                type="button"
+                className="vts-chip-btn primary"
+                disabled={state.spatialGridLoading}
+                onClick={() => void vtsStore.fetchSpatialGrid()}
+              >
+                {state.spatialGridLoading ? '计算中…' : '计算/刷新'}
+              </button>
+            </div>
+            <div className="vts-muted-line vts-mono">
+              UTC 窗：{state.aisWindowStart.slice(5, 16)} ~ {state.aisWindowEnd.slice(5, 16)} · 断线 ≤ {state.aisGapMinutes}m
+            </div>
+
+            {/* C01-C04 指标切换 */}
+            <div className="vts-grid-metric-tabs">
+              {SPATIAL_METRICS.map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  className={state.spatialGridMetric === m ? 'vts-chip-btn primary' : 'vts-chip-btn'}
+                  onClick={() => vtsStore.setSpatialGridMetric(m)}
+                >
+                  {SPATIAL_METRIC_META[m].short}
+                </button>
+              ))}
+            </div>
+
+            {/* 网格步长与统计范围 */}
+            <div className="vts-grid-2">
+              <label className="vts-input-group">
+                <span>固定网格步长</span>
+                <select
+                  value={state.spatialGridCellDeg}
+                  onChange={(e) => vtsStore.setSpatialGridCellDeg(Number(e.target.value))}
+                >
+                  {GRID_STEP_OPTIONS.map((deg) => (
+                    <option key={deg} value={deg}>
+                      {deg}° (约 {(deg * 60).toFixed(0)} nm)
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="vts-input-group">
+                <span>统计海域范围</span>
+                <select
+                  value={state.spatialGridScope}
+                  onChange={(e) => vtsStore.setSpatialGridScope(e.target.value as SpatialGridScope)}
+                >
+                  <option value="all">全 AIS 覆盖海域</option>
+                  <option value="viewport">当前地图视野</option>
+                  <option value="area" disabled={!rect}>
+                    当前研究区{rect ? ` (${shapeLabel(rect.shape)})` : ' (未绘制)'}
+                  </option>
+                </select>
+              </label>
+            </div>
+
+            {/* C05 船型空间分布筛选（含未知船型） */}
+            <div className="vts-filter-group">
+              <div className="vts-section-head">
+                <small>船型筛选 (C05 · 同步全局口径)</small>
+                {state.aisFilters.shipTypes.length > 0 && (
+                  <button
+                    type="button"
+                    className="vts-mini-link danger"
+                    onClick={() => vtsStore.setAisFilters({ shipTypes: [] })}
+                  >
+                    全部船型
+                  </button>
+                )}
+              </div>
+              <div className="vts-filter-chips">
+                {shipClassesAll.map((cls) => {
+                  const active = state.aisFilters.shipTypes.includes(cls);
+                  return (
+                    <button
+                      key={cls}
+                      type="button"
+                      className={active ? 'vts-filter-chip active' : 'vts-filter-chip'}
+                      onClick={() => toggleGridShipType(cls)}
+                    >
+                      <i style={{ background: shipColor(cls) }} />
+                      <span>{shipLabel(cls)}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+
+          {state.spatialGridError && <div className="vts-banner error">{state.spatialGridError}</div>}
+
+          {!gridData && !state.spatialGridLoading && (
+            <div className="vts-empty-state">
+              <p>开启上方开关或点击「计算/刷新」生成固定网格空间热力图</p>
+              <small>
+                支持去重船数 (C01)、跨格守恒船时 (C02)、跨格分段航程 (C03)、时间加权平均航速 (C04) 及点击网格下钻船舶清单 (C06)。
+              </small>
+            </div>
+          )}
+
+          {gridData && (
+            <>
+              <div className="vts-ais-kpi-strip">
+                <div>
+                  <small>去重总船数</small>
+                  <b className="vts-mono">{gridData.totals.total_vessels.toLocaleString()}</b>
+                </div>
+                <div>
+                  <small>累计活动船时</small>
+                  <b className="vts-mono">{gridData.totals.total_activity_hours.toFixed(1)} h</b>
+                </div>
+                <div>
+                  <small>累计分段航程</small>
+                  <b className="vts-mono">{gridData.totals.total_distance_nm.toFixed(0)} nm</b>
+                </div>
+              </div>
+
+              <div className="vts-action-bar">
+                <button
+                  type="button"
+                  className="vts-chip-btn"
+                  onClick={() => exportSpatialGridGeoJson(gridData)}
+                >
+                  <Icon name="download" />
+                  <span>导出网格 GeoJSON (C20)</span>
+                </button>
+                <button
+                  type="button"
+                  className="vts-chip-btn"
+                  onClick={() => exportSpatialGridCsv(gridData)}
+                >
+                  导出 CSV
+                </button>
+              </div>
+
+              {/* 网格图例与透明口径说明 */}
+              <div className="vts-subcard compact">
+                <div className="vts-section-head">
+                  <span>{activeMetricMeta.label}色标 ({gridData.totals.total_cells} 有效网格)</span>
+                  <span className="vts-muted-line vts-mono">
+                    P95: {gridData.value_stats.p95 ?? '-'} {activeMetricMeta.unit}
+                  </span>
+                </div>
+                <div className="vts-grid-legend-strip">
+                  {getSpatialLegendStops(
+                    state.spatialGridMetric,
+                    gridData.value_stats.p95 ?? gridData.value_stats.max ?? 10,
+                  ).map((s) => (
+                    <span key={s.label} className="vts-legend-item vts-mono">
+                      <i className="sw" style={{ background: s.color }} />
+                      {s.label}
+                    </span>
+                  ))}
+                </div>
+                <div className="vts-method-note">
+                  {gridData.methodology[state.spatialGridMetric] || gridData.methodology.grid}
+                  {gridData.totals.excluded_gap_count > 0 && (
+                    <> · 已排除 {gridData.totals.excluded_gap_count} 段长缺报（共 {gridData.totals.excluded_gap_hours.toFixed(1)} h）</>
+                  )}
+                </div>
+              </div>
+
+              {/* C06: 点击网格后的明细卡片（与 C01 100% 同口径） */}
+              {state.selectedGridCell ? (
+                <div className="vts-subcard">
+                  <div className="vts-section-head">
+                    <strong>
+                      网格详情 ({state.selectedGridCell.gx}, {state.selectedGridCell.gy})
+                    </strong>
+                    <button
+                      type="button"
+                      className="vts-mini-link"
+                      onClick={() => vtsStore.clearSelectedGridCell()}
+                    >
+                      返回热点列表
+                    </button>
+                  </div>
+
+                  {state.gridCellLoading ? (
+                    <div className="vts-muted-line">正在加载网格船舶明细…</div>
+                  ) : state.gridCellError ? (
+                    <div className="vts-banner error">{state.gridCellError}</div>
+                  ) : state.gridCellDetail ? (
+                    <>
+                      <div className="vts-muted-line vts-mono">
+                        {state.gridCellDetail.cell.bbox[1].toFixed(2)}°N~{state.gridCellDetail.cell.bbox[3].toFixed(2)}°N ·{' '}
+                        {state.gridCellDetail.cell.bbox[0].toFixed(2)}°E~{state.gridCellDetail.cell.bbox[2].toFixed(2)}°E
+                      </div>
+                      <div className="vts-grid-cell-kpis vts-mono">
+                        <div>
+                          <small>去重船数</small>
+                          <b>{state.gridCellDetail.cell.vessel_count} 艘</b>
+                        </div>
+                        <div>
+                          <small>活动船时</small>
+                          <b>{state.gridCellDetail.cell.activity_hours.toFixed(2)} h</b>
+                        </div>
+                        <div>
+                          <small>分段航程</small>
+                          <b>{state.gridCellDetail.cell.distance_nm.toFixed(1)} nm</b>
+                        </div>
+                        <div>
+                          <small>时间加权均速</small>
+                          <b>
+                            {fmtFixed(state.gridCellDetail.cell.mean_speed_kn, 1, ' kn')}
+                            <em> ({state.gridCellDetail.cell.speed_sample_count}段)</em>
+                          </b>
+                        </div>
+                      </div>
+
+                      {Object.keys(state.gridCellDetail.cell.ship_type_counts || {}).length > 0 && (
+                        <div className="vts-filter-chips">
+                          {Object.entries(state.gridCellDetail.cell.ship_type_counts).map(([cls, cnt]) => (
+                            <span key={cls} className="vts-stat-chip">
+                              <i style={{ background: shipColor(cls) }} />
+                              {shipLabel(cls)} <b className="vts-mono">{cnt}</b>
+                            </span>
+                          ))}
+                        </div>
+                      )}
+
+                      <div className="vts-vessel-list">
+                        {state.gridCellDetail.vessels.map((v) => (
+                          <button
+                            key={v.mmsi}
+                            type="button"
+                            className="vts-vessel-row-v2"
+                            onClick={() =>
+                              void vtsStore.selectVessel(v.mmsi, {
+                                flyIfPresent: false,
+                                openPanel: true,
+                                loadTrack: true,
+                                returnContext: { panel: 'area', page: 1 },
+                              })
+                            }
+                          >
+                            <div className="vts-vr-top">
+                              <span className="vts-vr-title">
+                                <i className="vts-swatch-dot" style={{ background: shipColor(v.ship_class) }} />
+                                <strong className="vts-mono">{v.mmsi}</strong>
+                              </span>
+                              <span className="vts-vr-speed vts-mono">{v.activity_hours.toFixed(2)} h</span>
+                            </div>
+                            <div className="vts-vr-sub vts-mono">
+                              <span>{shipLabel(v.ship_class)}</span>
+                              <span>{v.distance_nm.toFixed(1)} nm</span>
+                              <span>{fmtFixed(v.mean_speed_kn, 1, ' kn')}</span>
+                            </div>
+                          </button>
+                        ))}
+                      </div>
+
+                      {state.gridCellDetail.total_pages > 1 && (
+                        <div className="vts-pager">
+                          <span className="vts-mono">
+                            {state.gridCellDetail.page} / {state.gridCellDetail.total_pages} 页 · 共 {state.gridCellDetail.total_vessels} 艘
+                          </span>
+                          <div className="vts-pager-controls">
+                            <button
+                              type="button"
+                              className="vts-chip-btn"
+                              disabled={state.gridCellDetail.page <= 1}
+                              onClick={() =>
+                                void vtsStore.selectSpatialGridCell(
+                                  state.selectedGridCell!.gx,
+                                  state.selectedGridCell!.gy,
+                                  state.gridCellDetail!.page - 1,
+                                )
+                              }
+                            >
+                              上一页
+                            </button>
+                            <button
+                              type="button"
+                              className="vts-chip-btn"
+                              disabled={state.gridCellDetail.page >= state.gridCellDetail.total_pages}
+                              onClick={() =>
+                                void vtsStore.selectSpatialGridCell(
+                                  state.selectedGridCell!.gx,
+                                  state.selectedGridCell!.gy,
+                                  state.gridCellDetail!.page + 1,
+                                )
+                              }
+                            >
+                              下一页
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </>
+                  ) : null}
+                </div>
+              ) : (
+                <>
+                  <div className="vts-section-head">
+                    <span>热点网格 Top 10（按{activeMetricMeta.short}排序 · 点击地图网格亦可查船）</span>
+                  </div>
+                  <div className="vts-vessel-list">
+                    {gridData.cells.slice(0, 10).map((c) => (
+                      <button
+                        key={c.cell_id}
+                        type="button"
+                        className="vts-vessel-row-v2"
+                        onClick={() =>
+                          void vtsStore.selectSpatialGridCell(c.gx, c.gy, 1, { openPanel: true, flyToCell: true })
+                        }
+                      >
+                        <div className="vts-vr-top">
+                          <span className="vts-vr-title vts-mono">
+                            <i className="vts-swatch-dot" style={{ background: shipColor(c.dominant_ship_class) }} />
+                            <strong>
+                              {c.center_lat.toFixed(2)}°N, {c.center_lon.toFixed(2)}°E
+                            </strong>
+                          </span>
+                          <span className="vts-vr-speed vts-mono">
+                            {state.spatialGridMetric === 'density'
+                              ? `${c.vessel_count} 艘`
+                              : state.spatialGridMetric === 'activity_hours'
+                                ? `${c.activity_hours.toFixed(1)} h`
+                                : state.spatialGridMetric === 'distance_nm'
+                                  ? `${c.distance_nm.toFixed(1)} nm`
+                                  : fmtFixed(c.mean_speed_kn, 1, ' kn')}
+                          </span>
+                        </div>
+                        <div className="vts-vr-sub vts-mono">
+                          <span>{c.vessel_count} 艘</span>
+                          <span>{c.activity_hours.toFixed(1)} h</span>
+                          <span>{c.distance_nm.toFixed(1)} nm</span>
+                          <span>{fmtFixed(c.mean_speed_kn, 1, ' kn')}</span>
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                </>
+              )}
+            </>
+          )}
+        </>
+      )}
+
+      {/* ============================ 子页签 3：时空对比分析 (C14-C18) ============================ */}
+      {subTab === 'compare' && <SpatialCompareTab state={state} onAskNow={onAskNow} />}
+
+      {/* ============================ 子页签 4：分析方案保存与复现 (C19) ============================ */}
+      {subTab === 'saved' && <SavedAnalysesTab state={state} />}
     </section>
   );
 }
