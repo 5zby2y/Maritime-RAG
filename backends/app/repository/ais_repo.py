@@ -1278,12 +1278,15 @@ class AISRepository:
         end_time: str | None = None,
         limit: int = 500,
         gap_minutes: float = 30.0,
+        downsample: bool = True,
     ) -> dict[str, Any]:
-        """查询单船 UTC 时间窗轨迹：自动识别真实断线区间（>gap_minutes）、按段保真抽样并计算航程与航速统计。"""
+        """查询单船 UTC 时间窗轨迹：自动识别真实断线区间（>gap_minutes）、按段保真抽样并计算航程与航速统计。
+        传 downsample=False 时返回原始完整有序报文（上限 20 万行），供沿途气象与暴露指标全量精确计算。"""
         mmsi_int = int(mmsi)
         if mmsi_int <= 0:
             raise ValueError("mmsi 必须为正整数")
-        limit = _check_limit(limit, MAX_TRACK_V2_POINTS)
+        if downsample:
+            limit = _check_limit(limit, MAX_TRACK_V2_POINTS)
         if gap_minutes < 1.0:
             raise ValueError("gap_minutes 必须 >= 1")
 
@@ -1314,11 +1317,12 @@ class AISRepository:
                     "points": [],
                 }
 
+            max_rows = 200_000 if not downsample else MAX_EXPORT_ROWS
             rows = exec_duckdb(
                 conn,
                 f"SELECT {_TRACK_SELECT} FROM {table} WHERE {where} "
                 f"ORDER BY updatetime ASC, lon ASC, lat ASC LIMIT $max_rows",
-                {**params, "max_rows": MAX_EXPORT_ROWS},
+                {**params, "max_rows": max_rows},
             )
 
         # 在全量有序轨迹点上先做真实断线识别与航程/航速统计，避免抽样制造假断线或漏掉真断线
@@ -1365,10 +1369,10 @@ class AISRepository:
             prev_dt = cur_dt
             prev_row = row
 
-        # 按段分配配额抽样（保证每段首尾完整，绝不跨断线拼接）
+        # 按段分配配额抽样（保证每段首尾完整，绝不跨断线拼接）；downsample=False 时原样返回全量有序点
         raw_count = len(rows)
         out_points: list[dict[str, Any]] = []
-        if raw_count <= limit:
+        if (not downsample) or raw_count <= limit:
             for seg_idx, seg in enumerate(raw_segments):
                 for pt in seg:
                     out_points.append({**pt, "segment_id": seg_idx})

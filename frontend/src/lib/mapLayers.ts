@@ -245,13 +245,13 @@ export function findNearestTyphoonPointAtUtc(
       bestIdx = i;
     }
   }
-  const edgePadMs = 3 * 3600 * 1000;
+  // 严格限定在台风真实观测起止 [firstMs, lastMs] 内（不向外推算 3 小时），且距最近观测帧 ≤ 6 小时
   const maxDeltaMs = 6 * 3600 * 1000;
   if (
     bestIdx < 0 ||
     !Number.isFinite(firstMs) ||
-    targetMs < firstMs - edgePadMs ||
-    targetMs > lastMs + edgePadMs ||
+    targetMs < firstMs ||
+    targetMs > lastMs ||
     bestDiff > maxDeltaMs
   ) {
     return null;

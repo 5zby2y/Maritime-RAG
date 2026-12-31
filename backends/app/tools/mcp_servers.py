@@ -94,7 +94,7 @@ def mount_mcp_servers(
     if ais_repo is not None:
         servers["ais"] = build_ais_server(ais_repo)
     if weather_repo is not None:
-        servers["weather"] = build_weather_server(weather_repo)
+        servers["weather"] = build_weather_server(weather_repo, ais_repo=ais_repo)
     if chart_repo is not None:
         servers["chart"] = build_chart_server(chart_repo)
     if routing_service is not None:

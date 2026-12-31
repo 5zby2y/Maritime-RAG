@@ -478,7 +478,7 @@ async def screen_typhoon_vessels(
     statuses: str | None = None,
     min_speed: Annotated[float | None, Query(ge=0.0, le=80.0)] = None,
     max_speed: Annotated[float | None, Query(ge=0.0, le=80.0)] = None,
-    gap_minutes: Annotated[int, Query(ge=5, le=360)] = 60,
+    gap_minutes: Annotated[int, Query(ge=5, le=360)] = 30,
     page: Annotated[int, Query(ge=1, le=500)] = 1,
     page_size: Annotated[int, Query(ge=1, le=200)] = 20,
 ) -> dict[str, Any]:

@@ -83,14 +83,49 @@ def build_ais_server(ais_repo: Any) -> MCPServer:
         min_lat: Lat,
         max_lat: Lat,
         dataset: Dataset = "ais_all",
+        at_time: Annotated[
+            str | None,
+            Field(description="可选：指定单一 UTC 时刻做当前时刻在场快照查船（与海图前端同口径）；不传则按时间窗口做时段去重统计。"),
+        ] = None,
+        max_age_min: Annotated[int, Field(ge=1, le=240, description="仅 at_time 时刻快照生效：最大允许报位回溯分钟数。")] = 15,
         start_time: StartTime = None,
         end_time: EndTime = None,
         ship_type: ShipType = None,
+        min_speed: Annotated[float | None, Field(ge=0.0, le=80.0, description="可选：最低航速过滤（节，缺速船不通过）。")] = None,
+        max_speed: Annotated[float | None, Field(ge=0.0, le=80.0, description="可选：最高航速过滤（节）。")] = None,
         limit: RowLimit = 50,
     ) -> dict[str, Any]:
-        """查询经纬度矩形海域（须满足 min < max）与时间窗口内的完整区域统计、船型分布与代表船舶明细。
-        适用于区域交通密度与过境船筛查；单船完整轨迹请用 get_vessel_track。"""
+        """查询经纬度矩形海域（须满足 min < max）的船舶态势。
+        传 at_time 时复用前端同口径单时刻快照查询（严格取最新单条报文）；不传 at_time 时按时间窗口统计区域船舶及最新真实位置。"""
         _validate_bbox(min_lon, max_lon, min_lat, max_lat)
+        if at_time:
+            snap = await asyncio.to_thread(
+                ais_repo.query_vessel_snapshot,
+                at_time=at_time,
+                max_age_min=max_age_min,
+                min_lon=min_lon,
+                min_lat=min_lat,
+                max_lon=max_lon,
+                max_lat=max_lat,
+                ship_types=[ship_type] if ship_type else None,
+                min_speed=min_speed,
+                max_speed=max_speed,
+                zoom=12.0,
+                page=1,
+                page_size=limit,
+                dataset=dataset,
+            )
+            return {
+                "dataset": dataset,
+                "mode": "moment",
+                "at_time": snap.get("at_time"),
+                "bbox": [min_lon, min_lat, max_lon, max_lat],
+                "coverage_status": snap.get("coverage_status"),
+                "total_vessels": snap.get("total_in_view", 0),
+                "ship_type_counts": snap.get("ship_type_counts") or {},
+                "returned_vessels": len(snap.get("list_items") or []),
+                "vessels": snap.get("list_items") or [],
+            }
         validate_time_window(start_time, end_time)
         return await asyncio.to_thread(
             ais_repo.query_area_vessels,

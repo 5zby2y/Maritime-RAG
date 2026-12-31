@@ -424,3 +424,200 @@ def test_along_track_weather_exposure_gaps_and_multi_vessel_compare(tmp_path: Pa
     assert cmp_body["vessels"][0]["mmsi"] == "413900001"
     assert cmp_body["vessels"][0]["min_typhoon_dist_nm"] == 0.0
 
+
+def test_audit_36aac9c_full_track_sampling_invariance_and_exact_extrema(tmp_path: Path) -> None:
+    """36aac9c 复核 P0 回归：
+    1) 连续 96 小时每分钟一条（5761 点），绘制 180/240/500 点均须报有效 96.0h、未知 0.0h；
+    2) 361 点等速向东在 06:01 穿过台风中心，绘制 180/240 点及多船对比均须报最近 0.0nm 且 06:01 强制保留在图中。
+    """
+    from datetime import datetime, timedelta
+    from backends.app.repository.ais_repo import AISRepository
+
+    weather_dir = _create_synthetic_weather_dir(tmp_path)
+    ty_parquet = weather_dir / "typhoon" / "typhoons_test.parquet"
+    conn = duckdb.connect(":memory:")
+    conn.execute(
+        """
+        CREATE TABLE ty_tmp (
+            sid VARCHAR, name VARCHAR, basin VARCHAR, obs_time TIMESTAMP,
+            lat DOUBLE, lon DOUBLE, max_wind_kt DOUBLE, min_pres_hpa DOUBLE,
+            storm_speed_kt DOUBLE, storm_dir_deg DOUBLE,
+            r34_ne DOUBLE, r34_se DOUBLE, r34_sw DOUBLE, r34_nw DOUBLE,
+            r50_ne DOUBLE, r50_se DOUBLE, r50_sw DOUBLE, r50_nw DOUBLE,
+            r64_ne DOUBLE, r64_se DOUBLE, r64_sw DOUBLE, r64_nw DOUBLE
+        )
+        """
+    )
+    conn.executemany(
+        "INSERT INTO ty_tmp VALUES (?, ?, ?, CAST(? AS TIMESTAMP), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            ("2023999N24119", "TESTSTORM", "WP", "2023-07-24 00:00:00", 24.0, 119.5, 90.0, 950.0, 10.0, 90.0, 120.0, 120.0, 120.0, 120.0, 60.0, 60.0, 60.0, 60.0, 30.0, 30.0, 30.0, 30.0),
+            ("2023999N24119", "TESTSTORM", "WP", "2023-07-27 06:00:00", 24.0, 119.5, 90.0, 950.0, 10.0, 90.0, 120.0, 120.0, 120.0, 120.0, 60.0, 60.0, 60.0, 60.0, 30.0, 30.0, 30.0, 30.0),
+            ("2023999N24119", "TESTSTORM", "WP", "2023-07-27 12:00:00", 24.0, 119.5, 90.0, 950.0, 10.0, 90.0, 120.0, 120.0, 120.0, 120.0, 60.0, 60.0, 60.0, 60.0, 30.0, 30.0, 30.0, 30.0),
+            ("2023999N24119", "TESTSTORM", "WP", "2023-07-28 00:00:00", 24.0, 119.5, 90.0, 950.0, 10.0, 90.0, 120.0, 120.0, 120.0, 120.0, 60.0, 60.0, 60.0, 60.0, 30.0, 30.0, 30.0, 30.0),
+        ],
+    )
+    conn.execute(f"COPY ty_tmp TO '{ty_parquet.as_posix()}' (FORMAT PARQUET)")
+
+    ais_dir = tmp_path / "ais_96h" / "2023" / "07"
+    ais_dir.mkdir(parents=True, exist_ok=True)
+    ais_parquet = ais_dir / "ais_2023_07.parquet"
+
+    rows: list[tuple[object, ...]] = []
+    # Ship 1: 连续 96 小时每分钟一条（5761 点），零缺口
+    t0 = datetime(2023, 7, 24, 0, 0, 0)
+    for m in range(96 * 60 + 1):
+        ts = (t0 + timedelta(minutes=m)).isoformat(sep=" ")
+        rows.append((413700001, ts, 119.60, 24.10, 12.0, 90.0, "机动船在航", 8.0, "XIAMEN", "Container", "Open_Sea", "Open_Sea"))
+
+    # Ship 2: 361 点等速向东（06:00 -> 12:00 每分钟 1 点），06:01 精准穿过台风中心 (24.0N, 119.5E)
+    t_cross = datetime(2023, 7, 27, 6, 0, 0)
+    for m in range(361):
+        ts = (t_cross + timedelta(minutes=m)).isoformat(sep=" ")
+        lon = 119.50 + (m - 1) * 0.005  # m=1 (06:01:00) 恰好 lon=119.50, lat=24.00 -> dist=0.0nm
+        rows.append((413700002, ts, lon, 24.00, 15.0, 90.0, "机动船在航", 8.5, "XIAMEN", "Tanker", "Open_Sea", "Open_Sea"))
+
+    conn.execute(
+        """
+        CREATE TABLE ais_tmp (
+            mmsi BIGINT, updatetime TIMESTAMP, lon DOUBLE, lat DOUBLE,
+            speed DOUBLE, course DOUBLE, status VARCHAR, draught DOUBLE,
+            destination VARCHAR, ship_class VARCHAR, matched_port VARCHAR, port_event VARCHAR
+        )
+        """
+    )
+    conn.executemany(
+        "INSERT INTO ais_tmp VALUES (?, CAST(? AS TIMESTAMP), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        rows,
+    )
+    conn.execute(f"COPY ais_tmp TO '{ais_parquet.as_posix()}' (FORMAT PARQUET)")
+    conn.close()
+
+    ais_repo = AISRepository(tmp_path / "ais_96h")
+    weather_repo = WeatherRepository(weather_dir, ais_data_dir=tmp_path / "ais_96h")
+
+    # 用例 1: 96h × 1min，无论 max_points=180 / 240 / 500，有效时长必须全部严格等于 96.0h，未知 0.0h
+    for mp in (180, 240, 500):
+        res = weather_repo.analyze_vessel_along_track_weather(
+            "413700001",
+            start_time="2023-07-24 00:00:00",
+            end_time="2023-07-28 00:00:00",
+            gap_minutes=30,
+            max_points=mp,
+            ais_repo=ais_repo,
+        )
+        assert res["raw_point_count"] == 5761
+        assert res["sampled_point_count"] <= mp
+        assert res["exposure"]["observed_hours"] == 96.0
+        assert res["exposure"]["unknown_gap_hours"] == 0.0
+        assert res["exposure"]["gap_count"] == 0
+
+    # 用例 2: 361 点 06:01 穿过中心，无论 180/240 点还是多船对比，最近距离必为 0.0nm 且 06:01 保留在 series 中
+    for mp in (180, 240):
+        res2 = weather_repo.analyze_vessel_along_track_weather(
+            "413700002",
+            start_time="2023-07-27 06:00:00",
+            end_time="2023-07-27 12:00:00",
+            storm="TESTSTORM",
+            gap_minutes=30,
+            max_points=mp,
+            ais_repo=ais_repo,
+        )
+        assert res2["exposure"]["min_typhoon_dist_nm"] == 0.0
+        assert res2["exposure"]["min_typhoon_dist_time"] == "2023-07-27 06:01:00"
+        assert any(p["time_utc"] == "2023-07-27 06:01:00" and p["typhoon_dist_nm"] == 0.0 for p in res2["series"])
+
+    cmp_res = weather_repo.compare_vessels_exposure(
+        ["413700001", "413700002"],
+        start_time="2023-07-27 06:00:00",
+        end_time="2023-07-27 12:00:00",
+        storm="TESTSTORM",
+        gap_minutes=30,
+        ais_repo=ais_repo,
+    )
+    by_m = {v["mmsi"]: v for v in cmp_res["vessels"]}
+    assert by_m["413700002"]["min_typhoon_dist_nm"] == 0.0
+    assert by_m["413700002"]["min_typhoon_dist_time"] == "2023-07-27 06:01:00"
+
+
+def test_audit_36aac9c_gap_parity_zero_overlap_and_strict_bounds(tmp_path: Path) -> None:
+    """36aac9c 复核 P0/P1 回归：
+    3) 统一 gap_minutes 下，期间筛查、单船暴露与多船对比的 R34 暴露完全一致；
+    4) 10 分钟从已知 R34 圈内进入半径未知象限 -> r34_unknown_hours=0.17, r34_exposure_hours=0.0（零重叠）；
+    5) 台风仅 06:00 & 12:00 两帧 -> 04:00 与 14:00 均返回 outside_lifecycle（不外延 3 小时）。
+    """
+    from backends.app.repository.ais_repo import AISRepository
+
+    weather_dir, ais_dir = _create_round2b_synthetic_fixture(tmp_path)
+    # 覆写 AIS：构造精确的 10 分钟已知->未知半径切换船 + 40 分钟间隔船 + 04:00/14:00 边界外船
+    ais_parquet = ais_dir / "2023" / "07" / "ais_2023_07.parquet"
+    conn = duckdb.connect(":memory:")
+    conn.execute(
+        """
+        CREATE TABLE ais_tmp (
+            mmsi BIGINT, updatetime TIMESTAMP, lon DOUBLE, lat DOUBLE,
+            speed DOUBLE, course DOUBLE, status VARCHAR, draught DOUBLE,
+            destination VARCHAR, ship_class VARCHAR, matched_port VARCHAR, port_event VARCHAR
+        )
+        """
+    )
+    conn.executemany(
+        "INSERT INTO ais_tmp VALUES (?, CAST(? AS TIMESTAMP), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            # Ship A (413600001): 06:00 在 NE 象限已知 R34 圈内 (dist~25nm <= 100nm)，06:10 进入 SE 象限 (r34_se=0 未知!)
+            (413600001, "2023-07-27 06:00:00", 119.80, 24.30, 12.0, 160.0, "机动船在航", 8.0, "XIAMEN", "Container", "Open_Sea", "Open_Sea"),
+            (413600001, "2023-07-27 06:10:00", 119.80, 23.70, 12.0, 160.0, "机动船在航", 8.0, "XIAMEN", "Container", "Open_Sea", "Open_Sea"),
+            # Ship B (413600002): 06:00 -> 06:20 (20m) -> 07:00 (40m 间隔) 全在 NE 圈内
+            (413600002, "2023-07-27 06:00:00", 119.80, 24.30, 11.0, 90.0, "机动船在航", 7.0, "XIAMEN", "Bulk", "Open_Sea", "Open_Sea"),
+            (413600002, "2023-07-27 06:20:00", 119.82, 24.32, 11.0, 90.0, "机动船在航", 7.0, "XIAMEN", "Bulk", "Open_Sea", "Open_Sea"),
+            (413600002, "2023-07-27 07:00:00", 119.85, 24.35, 11.0, 90.0, "机动船在航", 7.0, "XIAMEN", "Bulk", "Open_Sea", "Open_Sea"),
+            # Ship C (413600003): 仅在台风观测边界外 04:00 和 14:00 出现
+            (413600003, "2023-07-27 04:00:00", 119.60, 24.10, 10.0, 90.0, "机动船在航", 6.0, "XIAMEN", "Tanker", "Open_Sea", "Open_Sea"),
+            (413600003, "2023-07-27 14:00:00", 119.60, 24.10, 10.0, 90.0, "机动船在航", 6.0, "XIAMEN", "Tanker", "Open_Sea", "Open_Sea"),
+        ],
+    )
+    conn.execute(f"COPY ais_tmp TO '{ais_parquet.as_posix()}' (FORMAT PARQUET)")
+    conn.close()
+
+    ais_repo = AISRepository(ais_dir)
+    weather_repo = WeatherRepository(weather_dir, ais_data_dir=ais_dir)
+
+    # 3) 统一 gap_minutes（分别测 30m 与 60m），期间筛查 / 单船 / 多船三处 R34 暴露完全一致！
+    for gm, expected_r34 in ((30, 0.33), (60, 1.0)):
+        p_res = weather_repo.screen_typhoon_vessels_period(
+            "DOKSURI", filter_mode="r34", start_time="2023-07-27 06:00:00", end_time="2023-07-27 12:00:00", gap_minutes=gm, ais_repo=ais_repo
+        )
+        p_b = {v["mmsi"]: v for v in p_res["vessels"]}["413600002"]
+        s_b = weather_repo.analyze_vessel_along_track_weather(
+            "413600002", start_time="2023-07-27 06:00:00", end_time="2023-07-27 12:00:00", storm="DOKSURI", gap_minutes=gm, ais_repo=ais_repo
+        )["exposure"]
+        c_b = weather_repo.compare_vessels_exposure(
+            ["413600002"], start_time="2023-07-27 06:00:00", end_time="2023-07-27 12:00:00", storm="DOKSURI", gap_minutes=gm, ais_repo=ais_repo
+        )["vessels"][0]
+        assert p_b["r34_exposure_hours"] == expected_r34
+        assert s_b["r34_exposure_hours"] == expected_r34
+        assert c_b["r34_exposure_hours"] == expected_r34
+
+    # 4) 10 分钟已知圈内 -> 半径未知象限：零重叠（r34_unknown_hours=0.17, r34_exposure_hours=0.0）
+    p_all = weather_repo.screen_typhoon_vessels_period(
+        "DOKSURI", filter_mode="r34", start_time="2023-07-27 06:00:00", end_time="2023-07-27 12:00:00", gap_minutes=30, ais_repo=ais_repo
+    )
+    p_a = {v["mmsi"]: v for v in p_all["vessels"]}["413600001"]
+    s_a = weather_repo.analyze_vessel_along_track_weather(
+        "413600001", start_time="2023-07-27 06:00:00", end_time="2023-07-27 12:00:00", storm="DOKSURI", gap_minutes=30, ais_repo=ais_repo
+    )["exposure"]
+    assert p_a["r34_unknown_hours"] == 0.17 and p_a["r34_exposure_hours"] == 0.0 and p_a["r34_known_hours"] == 0.0
+    assert s_a["r34_unknown_hours"] == 0.17 and s_a["r34_exposure_hours"] == 0.0 and s_a["r34_known_hours"] == 0.0
+
+    # 5) 严格观测边界 [06:00, 12:00]：04:00 和 14:00 均返回 outside_lifecycle，且期间筛查不包含 Ship C
+    m_04 = weather_repo.screen_typhoon_vessels_moment("DOKSURI", "2023-07-27 04:00:00", filter_mode="r34", ais_repo=ais_repo)
+    m_14 = weather_repo.screen_typhoon_vessels_moment("DOKSURI", "2023-07-27 14:00:00", filter_mode="r34", ais_repo=ais_repo)
+    assert m_04["status"] == "outside_lifecycle" and m_04["total_matched"] == 0
+    assert m_14["status"] == "outside_lifecycle" and m_14["total_matched"] == 0
+
+    p_wide = weather_repo.screen_typhoon_vessels_period(
+        "DOKSURI", filter_mode="radius", max_distance_nm=200, start_time="2023-07-27 03:00:00", end_time="2023-07-27 16:00:00", gap_minutes=30, ais_repo=ais_repo
+    )
+    assert "413600003" not in {v["mmsi"] for v in p_wide["vessels"]}
+
+

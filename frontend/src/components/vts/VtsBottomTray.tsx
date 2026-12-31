@@ -1256,8 +1256,11 @@ export default function VtsBottomTray({ state }: Props) {
                   </span>
                 )}
                 <span className="vts-exp-qual">
-                  观测 {exposureGeom.exp.exposure.observed_hours}h · 缺报 {exposureGeom.exp.exposure.unknown_gap_hours}h · 气象缺测{' '}
-                  {Math.round(exposureGeom.exp.exposure.weather_missing_ratio * 100)}%
+                  观测 {exposureGeom.exp.exposure.observed_hours}h · 缺报 {exposureGeom.exp.exposure.unknown_gap_hours}h
+                  {(exposureGeom.exp.exposure.r34_unknown_hours ?? 0) > 0
+                    ? ` · 缺圈 ${exposureGeom.exp.exposure.r34_unknown_hours}h`
+                    : ''}
+                  {' · '}断线阈值 {exposureGeom.exp.gap_minutes}m · 全量 {exposureGeom.exp.raw_point_count ?? exposureGeom.exp.exposure.point_count} 点
                 </span>
               </div>
 
@@ -1846,6 +1849,7 @@ export default function VtsBottomTray({ state }: Props) {
                       const ms = winStartMs + frac * winSpanMs;
                       vtsStore.setAisAtTime(formatUtcString(Math.round(ms / 1000) * 1000), {
                         refreshSnapshot: true,
+                        refreshDetail: true,
                         keepWindow: true,
                         unclamped: true,
                       });

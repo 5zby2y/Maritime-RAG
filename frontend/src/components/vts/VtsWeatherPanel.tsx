@@ -443,6 +443,23 @@ export default function VtsWeatherPanel({ state, onAskNow }: Props) {
                 ))}
               </div>
 
+              {/* 公共缺报断线阈值（期间筛查 / 单船沿途气象 / 多船对比 / 轨迹严格共用同一参数） */}
+              <div className="vts-unit-row">
+                <span>缺报断线阈值</span>
+                <div className="vts-preset-pills">
+                  {([15, 30, 60, 120] as const).map((gm) => (
+                    <button
+                      key={gm}
+                      type="button"
+                      className={state.aisGapMinutes === gm ? 'vts-chip-btn primary' : 'vts-chip-btn'}
+                      onClick={() => vtsStore.setAisGapMinutes(gm)}
+                    >
+                      {gm}m
+                    </button>
+                  ))}
+                </div>
+              </div>
+
               {state.typhoonFilterMode === 'radius' && (
                 <div className="vts-search-inline">
                   <input

@@ -723,8 +723,14 @@ export interface TyphoonScreenVessel {
   min_r34_ratio_quadrant?: string | null;
   observed_hours?: number;
   unknown_gap_hours?: number;
+  r34_known_hours?: number;
+  r34_unknown_hours?: number;
   r34_exposure_hours?: number;
+  r50_known_hours?: number;
+  r50_unknown_hours?: number;
   r50_exposure_hours?: number;
+  r64_known_hours?: number;
+  r64_unknown_hours?: number;
   r64_exposure_hours?: number;
   insufficient_radii_hours?: number;
 }
@@ -829,8 +835,14 @@ export interface VesselExposureSummary {
   min_r34_ratio_storm_obs_time: string | null;
   min_r34_ratio_storm_lat: number | null;
   min_r34_ratio_storm_lon: number | null;
+  r34_known_hours?: number;
+  r34_unknown_hours?: number;
   r34_exposure_hours: number;
+  r50_known_hours?: number;
+  r50_unknown_hours?: number;
   r50_exposure_hours: number;
+  r64_known_hours?: number;
+  r64_unknown_hours?: number;
   r64_exposure_hours: number;
   insufficient_radii_hours: number;
 }
@@ -842,6 +854,8 @@ export interface VesselExposureResponse {
   start_time?: string | null;
   end_time?: string | null;
   gap_minutes: number;
+  raw_point_count?: number;
+  sampled_point_count?: number;
   gaps: AisTrackGap[];
   total_distance_nm?: number | null;
   speed_stats?: { min: number | null; max: number | null; avg: number | null };

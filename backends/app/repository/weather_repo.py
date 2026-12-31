@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import math
 import re
 import threading
@@ -119,10 +120,10 @@ def _match_typhoon_frame(
     track: list[dict[str, Any]],
     target_dt: datetime,
     *,
-    edge_pad_hours: float = 3.0,
+    edge_pad_hours: float = 0.0,
     max_delta_hours: float = 6.0,
 ) -> dict[str, Any] | None:
-    """严格在台风生命周期内匹配最近观测帧（并列取更早观测帧）；超出生命周期返回 None。"""
+    """严格在台风观测起止生命周期 [first_obs, last_obs] 内匹配最近观测帧（并列取更早帧）；边界外不外延，返回 None。"""
     parsed: list[tuple[datetime, dict[str, Any]]] = []
     for pt in track:
         obs_str = str(pt.get("obs_time") or "").strip()
@@ -203,6 +204,151 @@ def _bilinear_angle_deg(lats: np.ndarray, lons: np.ndarray, deg_grid: np.ndarray
     if s_val is None or c_val is None or (abs(s_val) < 1e-9 and abs(c_val) < 1e-9):
         return None
     return round((math.degrees(math.atan2(s_val, c_val)) + 360.0) % 360.0, 1)
+
+
+def _bilinear_sample_vec(
+    lats: np.ndarray,
+    lons: np.ndarray,
+    grid: np.ndarray,
+    lat_arr: np.ndarray,
+    lon_arr: np.ndarray,
+) -> np.ndarray:
+    """向量化 2D 双线性插值（与 _bilinear_sample 数学口径一致，自动跳过陆地 NaN，适合数万轨迹点毫秒级批量计算）。"""
+    n = lat_arr.size
+    out = np.full(n, np.nan, dtype=np.float64)
+    n_lat, n_lon = grid.shape
+    if n == 0 or n_lat == 0 or n_lon == 0:
+        return out
+
+    in_box = (
+        (lat_arr <= float(lats[0]) + 0.5)
+        & (lat_arr >= float(lats[-1]) - 0.5)
+        & (lon_arr >= float(lons[0]) - 0.5)
+        & (lon_arr <= float(lons[-1]) + 0.5)
+    )
+    if not np.any(in_box):
+        return out
+
+    la = lat_arr[in_box]
+    lo = lon_arr[in_box]
+    neg_lats = -lats.astype(np.float64)
+    lons_f = lons.astype(np.float64)
+    lats_f = lats.astype(np.float64)
+
+    r_hi = np.searchsorted(neg_lats, -la)
+    r0 = np.clip(r_hi - 1, 0, n_lat - 1)
+    r1 = np.clip(r_hi, 0, n_lat - 1)
+    c_hi = np.searchsorted(lons_f, lo)
+    c0 = np.clip(c_hi - 1, 0, n_lon - 1)
+    c1 = np.clip(c_hi, 0, n_lon - 1)
+
+    y0, y1 = lats_f[r0], lats_f[r1]
+    x0, x1 = lons_f[c0], lons_f[c1]
+    dy = y1 - y0
+    dx = x1 - x0
+    ty = np.where(np.abs(dy) < 1e-9, 0.0, np.clip((la - y0) / np.where(np.abs(dy) < 1e-9, 1.0, dy), 0.0, 1.0))
+    tx = np.where(np.abs(dx) < 1e-9, 0.0, np.clip((lo - x0) / np.where(np.abs(dx) < 1e-9, 1.0, dx), 0.0, 1.0))
+
+    v00 = grid[r0, c0].astype(np.float64)
+    v01 = grid[r0, c1].astype(np.float64)
+    v10 = grid[r1, c0].astype(np.float64)
+    v11 = grid[r1, c1].astype(np.float64)
+
+    w00 = (1.0 - ty) * (1.0 - tx)
+    w01 = (1.0 - ty) * tx
+    w10 = ty * (1.0 - tx)
+    w11 = ty * tx
+
+    w_sum = np.zeros_like(la)
+    v_sum = np.zeros_like(la)
+    for vv, ww in ((v00, w00), (v01, w01), (v10, w10), (v11, w11)):
+        ok = np.isfinite(vv) & (ww > 0.0)
+        v_sum = np.where(ok, v_sum + np.where(ok, vv * ww, 0.0), v_sum)
+        w_sum = np.where(ok, w_sum + np.where(ok, ww, 0.0), w_sum)
+
+    res = np.where(w_sum > 1e-9, v_sum / np.where(w_sum > 1e-9, w_sum, 1.0), np.nan)
+    # 极端贴格点但权重为 0 时退回最近格点
+    fallback_mask = w_sum <= 1e-9
+    if np.any(fallback_mask):
+        nr = np.where(np.abs(la - y0) <= np.abs(la - y1), r0, r1)
+        nc = np.where(np.abs(lo - x0) <= np.abs(lo - x1), c0, c1)
+        near_v = grid[nr, nc].astype(np.float64)
+        res = np.where(fallback_mask & np.isfinite(near_v), near_v, res)
+
+    out[in_box] = res
+    return out
+
+
+def _bilinear_angle_deg_vec(
+    lats: np.ndarray,
+    lons: np.ndarray,
+    deg_grid: np.ndarray,
+    lat_arr: np.ndarray,
+    lon_arr: np.ndarray,
+) -> np.ndarray:
+    """向量化圆周角度双线性插值（sin/cos 分量平均，杜绝 355°/5° 均值变成 180°）。"""
+    rad = np.deg2rad(deg_grid.astype(np.float64))
+    sv = _bilinear_sample_vec(lats, lons, np.sin(rad), lat_arr, lon_arr)
+    cv = _bilinear_sample_vec(lats, lons, np.cos(rad), lat_arr, lon_arr)
+    ok = np.isfinite(sv) & np.isfinite(cv) & ((np.abs(sv) >= 1e-9) | (np.abs(cv) >= 1e-9))
+    out = np.full(lat_arr.size, np.nan, dtype=np.float64)
+    if np.any(ok):
+        out[ok] = np.round((np.degrees(np.arctan2(sv[ok], cv[ok])) + 360.0) % 360.0, 1)
+    return out
+
+
+def _downsample_series_preserving_extrema(
+    series: list[dict[str, Any]],
+    max_points: int,
+    mandatory_indices: set[int],
+) -> list[dict[str, Any]]:
+    """按连续段均匀抽样绘图序列，同时强制保留所有段首尾及极值关键点（max_wind/max_swh/min_dist/min_ratio）。"""
+    n = len(series)
+    if n <= max_points:
+        return series
+
+    # 收集每段的起止索引范围
+    seg_ranges: list[tuple[int, int]] = []
+    start_i = 0
+    for i in range(1, n):
+        if series[i].get("segment_id") != series[i - 1].get("segment_id"):
+            seg_ranges.append((start_i, i - 1))
+            start_i = i
+    seg_ranges.append((start_i, n - 1))
+
+    kept: set[int] = {idx for idx in mandatory_indices if 0 <= idx < n}
+    for s0, s1 in seg_ranges:
+        kept.add(s0)
+        kept.add(s1)
+
+    if len(kept) < max_points:
+        budget = max_points - len(kept)
+        for s0, s1 in seg_ranges:
+            seg_len = s1 - s0 + 1
+            if seg_len <= 2:
+                continue
+            quota = max(0, round(budget * (seg_len / n)))
+            if quota <= 0:
+                continue
+            step = (seg_len - 1) / float(quota + 1)
+            for k in range(1, quota + 1):
+                idx = s0 + round(k * step)
+                if s0 <= idx <= s1:
+                    kept.add(idx)
+
+    ordered = sorted(kept)
+    if len(ordered) > max_points:
+        # 优先保留 mandatory_indices 与首尾点，裁剪其余均匀点
+        core = {idx for idx in mandatory_indices if 0 <= idx < n} | {0, n - 1}
+        extras = [i for i in ordered if i not in core]
+        need_extra = max(0, max_points - len(core))
+        if need_extra == 0:
+            ordered = sorted(core)
+        elif len(extras) > need_extra:
+            step = (len(extras) - 1) / float(max(1, need_extra - 1)) if need_extra > 1 else 1.0
+            picked = {extras[round(k * step)] for k in range(need_extra)}
+            ordered = sorted(core | picked)
+    return [series[i] for i in ordered]
 
 
 def _wind_from_uv(u10: float, v10: float) -> tuple[float, float, float, int]:
@@ -1493,12 +1639,12 @@ class WeatherRepository:
         statuses: list[str] | None = None,
         min_speed: float | None = None,
         max_speed: float | None = None,
-        gap_minutes: int = 60,
+        gap_minutes: int = 30,
         page: int = 1,
         page_size: int = 20,
         ais_repo: Any | None = None,
     ) -> dict[str, Any]:
-        """B21/B22/B23/B24: 时段内曾进入风圈/范围的去重船舶筛查（分别记录最近距离帧与最小风圈比帧 + 缺报不累计的风圈暴露时长 + 全量计数与分页）。"""
+        """B21/B22/B23/B24: 时段内曾进入风圈/范围的去重船舶筛查（严格限制在观测起止内、分风圈无重叠暴露与未知时长、全量计数与分页）。"""
         mode_clean = (filter_mode or "r34").strip().lower()
         if mode_clean not in ("r34", "r50", "r64", "radius"):
             raise ValueError("filter_mode 必须是 r34、r50、r64 或 radius")
@@ -1519,8 +1665,9 @@ class WeatherRepository:
         storm_meta = track_pack["storm"]
         s_t0 = datetime.fromisoformat(str(storm_meta["start_time"]))
         s_t1 = datetime.fromisoformat(str(storm_meta["end_time"]))
-        win_start = max(s_t0 - timedelta(hours=3), t_start) if t_start else s_t0
-        win_end = min(s_t1 + timedelta(hours=3), t_end) if t_end else s_t1
+        # 严格限制在台风真实观测起止 [s_t0, s_t1] 之内，默认不向边界外推算
+        win_start = max(s_t0, t_start) if t_start else s_t0
+        win_end = min(s_t1, t_end) if t_end else s_t1
 
         empty_counts = {"inside_r64": 0, "inside_r50": 0, "inside_r34": 0, "within_radius": 0, "insufficient_radii": 0}
         if win_start > win_end:
@@ -1844,7 +1991,9 @@ class WeatherRepository:
                             (r34_q IS NOT NULL AND dist_nm <= r34_q) AS in_r34,
                             (r50_q IS NOT NULL AND dist_nm <= r50_q) AS in_r50,
                             (r64_q IS NOT NULL AND dist_nm <= r64_q) AS in_r64,
-                            (r34_q IS NOT NULL) AS radii_known,
+                            (r34_q IS NOT NULL) AS r34_known,
+                            (r50_q IS NOT NULL) AS r50_known,
+                            (r64_q IS NOT NULL) AS r64_known,
                             CASE
                                 WHEN r64_q IS NOT NULL AND dist_nm <= r64_q THEN 'inside_r64'
                                 WHEN r50_q IS NOT NULL AND dist_nm <= r50_q THEN 'inside_r50'
@@ -1860,7 +2009,9 @@ class WeatherRepository:
                             lag(in_r34) OVER (PARTITION BY mmsi ORDER BY updatetime ASC) AS prev_in_r34,
                             lag(in_r50) OVER (PARTITION BY mmsi ORDER BY updatetime ASC) AS prev_in_r50,
                             lag(in_r64) OVER (PARTITION BY mmsi ORDER BY updatetime ASC) AS prev_in_r64,
-                            lag(radii_known) OVER (PARTITION BY mmsi ORDER BY updatetime ASC) AS prev_radii_known
+                            lag(r34_known) OVER (PARTITION BY mmsi ORDER BY updatetime ASC) AS prev_r34_known,
+                            lag(r50_known) OVER (PARTITION BY mmsi ORDER BY updatetime ASC) AS prev_r50_known,
+                            lag(r64_known) OVER (PARTITION BY mmsi ORDER BY updatetime ASC) AS prev_r64_known
                         FROM flags
                     ),
                     per_ship AS (
@@ -1874,24 +2025,28 @@ class WeatherRepository:
                             bool_or(passes_filter AND in_r50) AS ever_in_r50,
                             bool_or(passes_filter AND in_r64) AS ever_in_r64,
                             bool_or(passes_filter AND dist_nm <= $max_dist) AS ever_within_radius,
-                            bool_or(passes_filter AND NOT radii_known AND dist_nm <= greatest($max_dist, 300.0)) AS ever_insufficient_radii,
+                            bool_or(passes_filter AND NOT r34_known AND dist_nm <= greatest($max_dist, 300.0)) AS ever_insufficient_radii,
                             round(sum(CASE WHEN dt_sec > 0 AND dt_sec <= $gap_sec THEN dt_sec ELSE 0 END) / 3600.0, 2) AS observed_hours,
                             round(sum(CASE WHEN dt_sec > $gap_sec THEN dt_sec ELSE 0 END) / 3600.0, 2) AS unknown_gap_hours,
+                            round(sum(CASE WHEN dt_sec > 0 AND dt_sec <= $gap_sec AND r34_known AND prev_r34_known THEN dt_sec ELSE 0 END) / 3600.0, 2) AS r34_known_hours,
+                            round(sum(CASE WHEN dt_sec > 0 AND dt_sec <= $gap_sec AND (NOT r34_known OR NOT prev_r34_known) THEN dt_sec ELSE 0 END) / 3600.0, 2) AS r34_unknown_hours,
                             round(sum(CASE
-                                WHEN dt_sec > 0 AND dt_sec <= $gap_sec AND in_r34 AND prev_in_r34 THEN dt_sec
-                                WHEN dt_sec > 0 AND dt_sec <= $gap_sec AND (in_r34 OR prev_in_r34) THEN 0.5 * dt_sec
+                                WHEN dt_sec > 0 AND dt_sec <= $gap_sec AND r34_known AND prev_r34_known AND in_r34 AND prev_in_r34 THEN dt_sec
+                                WHEN dt_sec > 0 AND dt_sec <= $gap_sec AND r34_known AND prev_r34_known AND (in_r34 OR prev_in_r34) THEN 0.5 * dt_sec
                                 ELSE 0 END) / 3600.0, 2) AS r34_exposure_hours,
+                            round(sum(CASE WHEN dt_sec > 0 AND dt_sec <= $gap_sec AND r50_known AND prev_r50_known THEN dt_sec ELSE 0 END) / 3600.0, 2) AS r50_known_hours,
+                            round(sum(CASE WHEN dt_sec > 0 AND dt_sec <= $gap_sec AND (NOT r50_known OR NOT prev_r50_known) THEN dt_sec ELSE 0 END) / 3600.0, 2) AS r50_unknown_hours,
                             round(sum(CASE
-                                WHEN dt_sec > 0 AND dt_sec <= $gap_sec AND in_r50 AND prev_in_r50 THEN dt_sec
-                                WHEN dt_sec > 0 AND dt_sec <= $gap_sec AND (in_r50 OR prev_in_r50) THEN 0.5 * dt_sec
+                                WHEN dt_sec > 0 AND dt_sec <= $gap_sec AND r50_known AND prev_r50_known AND in_r50 AND prev_in_r50 THEN dt_sec
+                                WHEN dt_sec > 0 AND dt_sec <= $gap_sec AND r50_known AND prev_r50_known AND (in_r50 OR prev_in_r50) THEN 0.5 * dt_sec
                                 ELSE 0 END) / 3600.0, 2) AS r50_exposure_hours,
+                            round(sum(CASE WHEN dt_sec > 0 AND dt_sec <= $gap_sec AND r64_known AND prev_r64_known THEN dt_sec ELSE 0 END) / 3600.0, 2) AS r64_known_hours,
+                            round(sum(CASE WHEN dt_sec > 0 AND dt_sec <= $gap_sec AND (NOT r64_known OR NOT prev_r64_known) THEN dt_sec ELSE 0 END) / 3600.0, 2) AS r64_unknown_hours,
                             round(sum(CASE
-                                WHEN dt_sec > 0 AND dt_sec <= $gap_sec AND in_r64 AND prev_in_r64 THEN dt_sec
-                                WHEN dt_sec > 0 AND dt_sec <= $gap_sec AND (in_r64 OR prev_in_r64) THEN 0.5 * dt_sec
+                                WHEN dt_sec > 0 AND dt_sec <= $gap_sec AND r64_known AND prev_r64_known AND in_r64 AND prev_in_r64 THEN dt_sec
+                                WHEN dt_sec > 0 AND dt_sec <= $gap_sec AND r64_known AND prev_r64_known AND (in_r64 OR prev_in_r64) THEN 0.5 * dt_sec
                                 ELSE 0 END) / 3600.0, 2) AS r64_exposure_hours,
-                            round(sum(CASE
-                                WHEN dt_sec > 0 AND dt_sec <= $gap_sec AND (NOT radii_known OR NOT prev_radii_known) THEN dt_sec
-                                ELSE 0 END) / 3600.0, 2) AS insufficient_radii_hours
+                            round(sum(CASE WHEN dt_sec > 0 AND dt_sec <= $gap_sec AND (NOT r34_known OR NOT prev_r34_known) THEN dt_sec ELSE 0 END) / 3600.0, 2) AS insufficient_radii_hours
                         FROM stepped
                         GROUP BY mmsi
                     ),
@@ -2058,7 +2213,7 @@ class WeatherRepository:
         swh_threshold_m: float = 4.0,
         ais_repo: Any | None = None,
     ) -> dict[str, Any]:
-        """B13-B19: 单船沿途 ERA5 风速/有效波高/涌浪时空匹配 + 台风中心距离与风圈比序列 + 缺报不累计的暴露统计。"""
+        """B13-B19: 在完整原始有效 AIS 报文序列上精确计算沿途风浪、极值与分风圈无重叠暴露时长，最后才抽样绘图并强制保留关键极值点。"""
         if not 5 <= gap_minutes <= 360:
             raise ValueError("gap_minutes 必须在 5 到 360 分钟之间")
         max_points = max(20, min(500, int(max_points)))
@@ -2066,26 +2221,32 @@ class WeatherRepository:
         from .ais_repo import AISRepository
 
         repo_ais = ais_repo if ais_repo is not None else AISRepository(self._ais_data_dir)
+        # 严格先取原始完整有序报文（downsample=False），避免抽样把连续航程误判为缺报或漏掉过中心极值点
         track = repo_ais.get_vessel_track_v2(
             int(mmsi),
             start_time=start_time,
             end_time=end_time,
             gap_minutes=gap_minutes,
-            limit=max_points,
+            downsample=False,
         )
         pts = track.get("points") or []
 
         storm_meta: dict[str, Any] | None = None
         storm_track: list[dict[str, Any]] = []
+        storm_ts_list: list[float] = []
         if storm and storm.strip():
             sp = self.get_typhoon_track(storm.strip())
             storm_meta = sp["storm"]
-            storm_track = sp["track"]
+            for sp_pt in sp["track"]:
+                obs_dt = parse_utc_timestamp(str(sp_pt.get("obs_time") or ""), "obs_time")
+                if obs_dt is not None:
+                    storm_track.append(sp_pt)
+                    storm_ts_list.append(obs_dt.timestamp())
 
-        # 收集轨迹涉及的全部整点 UTC，同月 NetCDF 仅打开一次批量提取并缓存
-        parsed_pts: list[tuple[dict[str, Any], datetime, str]] = []
+        # 解析全量原始点时间戳，并按整点 UTC 分组以向量化批量计算 ERA5
+        raw_records: list[tuple[dict[str, Any], float, str]] = []
+        hour_indices: dict[str, list[int]] = {}
         unique_hours: list[datetime] = []
-        seen_hr: set[str] = set()
         for pt in pts:
             ts_str = str(pt.get("updatetime") or "")
             pt_dt = parse_utc_timestamp(ts_str, "updatetime")
@@ -2093,77 +2254,163 @@ class WeatherRepository:
                 continue
             rounded_dt = (pt_dt + timedelta(minutes=30)).replace(minute=0, second=0, microsecond=0)
             hr_key = rounded_dt.isoformat(sep=" ")
-            parsed_pts.append((pt, pt_dt, hr_key))
-            if hr_key not in seen_hr:
-                seen_hr.add(hr_key)
+            idx = len(raw_records)
+            raw_records.append((pt, pt_dt.timestamp(), hr_key))
+            if hr_key not in hour_indices:
+                hour_indices[hr_key] = []
                 unique_hours.append(rounded_dt)
+            hour_indices[hr_key].append(idx)
 
+        n_pts = len(raw_records)
         oper_by_hour = self._load_era5_hours_batch("oper", unique_hours) if unique_hours else {}
         wave_by_hour = self._load_era5_hours_batch("wave", unique_hours) if unique_hours else {}
-        series: list[dict[str, Any]] = []
 
-        for pt, pt_dt, hr_key in parsed_pts:
-            ts_str = str(pt.get("updatetime") or "")
-            lat = float(pt["lat"])
-            lon = float(pt["lon"])
+        # 向量化批量计算全量原始轨迹点的 ERA5 气象要素（数千点仅需数毫秒）
+        lat_all = np.array([float(r[0]["lat"]) for r in raw_records], dtype=np.float64) if n_pts else np.empty(0)
+        lon_all = np.array([float(r[0]["lon"]) for r in raw_records], dtype=np.float64) if n_pts else np.empty(0)
+        u10_all = np.full(n_pts, np.nan, dtype=np.float64)
+        v10_all = np.full(n_pts, np.nan, dtype=np.float64)
+        msl_all = np.full(n_pts, np.nan, dtype=np.float64)
+        swh_all = np.full(n_pts, np.nan, dtype=np.float64)
+        shts_all = np.full(n_pts, np.nan, dtype=np.float64)
+        mdts_all = np.full(n_pts, np.nan, dtype=np.float64)
+        era5_time_all: list[str | None] = [None] * n_pts
+        w_qual_all: list[str] = ["outside_era5_time"] * n_pts
+
+        for hr_key, idxs in hour_indices.items():
             oper = oper_by_hour.get(hr_key)
             wave = wave_by_hour.get(hr_key)
+            if oper is None and wave is None:
+                continue
+            ref = oper or wave
+            assert ref is not None
+            m_ts = ref["matched_time"]
+            idx_arr = np.array(idxs, dtype=np.int64)
+            sub_lat = lat_all[idx_arr]
+            sub_lon = lon_all[idx_arr]
+            r_lats, r_lons = ref["lats"], ref["lons"]
+            in_box = (
+                (sub_lat >= float(r_lats[-1]) - 0.5)
+                & (sub_lat <= float(r_lats[0]) + 0.5)
+                & (sub_lon >= float(r_lons[0]) - 0.5)
+                & (sub_lon <= float(r_lons[-1]) + 0.5)
+            )
+            for k, orig_i in enumerate(idxs):
+                era5_time_all[orig_i] = m_ts
+                w_qual_all[orig_i] = "missing" if bool(in_box[k]) else "outside_era5_bbox"
 
-            wind_kt: float | None = None
+            if oper is not None:
+                o_lats, o_lons, o_arrs = oper["lats"], oper["lons"], oper["arrays"]
+                if "u10" in o_arrs:
+                    u10_all[idx_arr] = _bilinear_sample_vec(o_lats, o_lons, o_arrs["u10"], sub_lat, sub_lon)
+                if "v10" in o_arrs:
+                    v10_all[idx_arr] = _bilinear_sample_vec(o_lats, o_lons, o_arrs["v10"], sub_lat, sub_lon)
+                if "msl" in o_arrs:
+                    msl_all[idx_arr] = _bilinear_sample_vec(o_lats, o_lons, o_arrs["msl"], sub_lat, sub_lon)
+            if wave is not None:
+                w_lats, w_lons, w_arrs = wave["lats"], wave["lons"], wave["arrays"]
+                if "swh" in w_arrs:
+                    swh_all[idx_arr] = _bilinear_sample_vec(w_lats, w_lons, w_arrs["swh"], sub_lat, sub_lon)
+                if "shts" in w_arrs:
+                    shts_all[idx_arr] = _bilinear_sample_vec(w_lats, w_lons, w_arrs["shts"], sub_lat, sub_lon)
+                if "mdts" in w_arrs:
+                    mdts_all[idx_arr] = _bilinear_angle_deg_vec(w_lats, w_lons, w_arrs["mdts"], sub_lat, sub_lon)
+
+        # 严格在完整原始序列上逐点评估气象、台风距离与各风圈可用性（零重叠口径）
+        gap_sec_limit = float(gap_minutes * 60)
+        obs_sec = 0.0
+        unknown_gap_sec = 0.0
+        wind_known_sec = 0.0
+        wind_unknown_sec = 0.0
+        wind_exceed_sec = 0.0
+        swh_known_sec = 0.0
+        swh_unknown_sec = 0.0
+        swh_exceed_sec = 0.0
+        r34_known_sec = 0.0
+        r34_unknown_sec = 0.0
+        r34_sec = 0.0
+        r50_known_sec = 0.0
+        r50_unknown_sec = 0.0
+        r50_sec = 0.0
+        r64_known_sec = 0.0
+        r64_unknown_sec = 0.0
+        r64_sec = 0.0
+
+        def _accum_ring(
+            dt_s: float,
+            known_a: bool,
+            in_a: bool,
+            known_b: bool,
+            in_b: bool,
+        ) -> tuple[float, float, float]:
+            """优先判定两端点该档半径是否均可用；任一端未知则全部计入 unknown，绝不计入暴露。"""
+            if not (known_a and known_b):
+                return 0.0, dt_s, 0.0
+            if in_a and in_b:
+                return dt_s, 0.0, dt_s
+            if in_a or in_b:
+                return dt_s, 0.0, 0.5 * dt_s
+            return dt_s, 0.0, 0.0
+
+        full_series: list[dict[str, Any]] = []
+        wind_sum = 0.0
+        wind_cnt = 0
+        swh_sum = 0.0
+        swh_cnt = 0
+        max_swell_m: float | None = None
+        min_pressure_hpa: float | None = None
+
+        max_wind_idx: int | None = None
+        max_wind_val = -1.0
+        max_swh_idx: int | None = None
+        max_swh_val = -1.0
+        min_dist_idx: int | None = None
+        min_dist_val = float("inf")
+        min_ratio_idx: int | None = None
+        min_ratio_val = float("inf")
+
+        storm_first_ts = storm_ts_list[0] if storm_ts_list else 0.0
+        storm_last_ts = storm_ts_list[-1] if storm_ts_list else -1.0
+        storm_max_delta_sec = 6.0 * 3600.0
+
+        prev_ts: float | None = None
+        prev_flags: tuple[bool, bool, bool, bool, bool, bool, bool, bool, bool, bool] | None = None
+
+        for i, (pt, pt_ts, _hr_key) in enumerate(raw_records):
+            ts_str = str(pt.get("updatetime") or "")
+            lat = float(lat_all[i])
+            lon = float(lon_all[i])
+
+            u10 = float(u10_all[i])
+            v10 = float(v10_all[i])
+            msl = float(msl_all[i])
+            swh_v = float(swh_all[i])
+            shts_v = float(shts_all[i])
+            mdts_v = float(mdts_all[i])
+
             wind_ms: float | None = None
+            wind_kt: float | None = None
             wind_dir: float | None = None
             beaufort: int | None = None
-            pressure_hpa: float | None = None
-            swh_m: float | None = None
-            swell_h: float | None = None
-            swell_dir: float | None = None
-            era5_time: str | None = None
+            if math.isfinite(u10) and math.isfinite(v10):
+                wind_ms, wind_kt, wind_dir, beaufort = _wind_from_uv(u10, v10)
+            pressure_hpa = round(msl / 100.0, 1) if math.isfinite(msl) else None
+            swh_m = round(swh_v, 2) if math.isfinite(swh_v) else None
+            swell_h = round(shts_v, 2) if math.isfinite(shts_v) else None
+            swell_dir = round(mdts_v, 1) if math.isfinite(mdts_v) else None
 
-            if oper is None and wave is None:
-                w_quality = "outside_era5_time"
-            else:
-                ref = oper or wave
-                assert ref is not None
-                era5_time = ref["matched_time"]
-                r_lats, r_lons = ref["lats"], ref["lons"]
-                in_bbox = (
-                    float(r_lats[-1]) - 0.5 <= lat <= float(r_lats[0]) + 0.5
-                    and float(r_lons[0]) - 0.5 <= lon <= float(r_lons[-1]) + 0.5
-                )
-                if not in_bbox:
-                    w_quality = "outside_era5_bbox"
+            w_quality = w_qual_all[i]
+            if w_quality not in ("outside_era5_time", "outside_era5_bbox"):
+                if wind_kt is not None and swh_m is not None:
+                    w_quality = "ok"
+                elif wind_kt is not None:
+                    w_quality = "wind_only_land_mask"
                 else:
-                    if oper is not None:
-                        o_lats, o_lons, o_arrs = oper["lats"], oper["lons"], oper["arrays"]
-                        u10 = _bilinear_sample(o_lats, o_lons, o_arrs["u10"], lat, lon) if "u10" in o_arrs else None
-                        v10 = _bilinear_sample(o_lats, o_lons, o_arrs["v10"], lat, lon) if "v10" in o_arrs else None
-                        if u10 is not None and v10 is not None:
-                            wind_ms, wind_kt, wind_dir, beaufort = _wind_from_uv(u10, v10)
-                        if "msl" in o_arrs:
-                            msl_pa = _bilinear_sample(o_lats, o_lons, o_arrs["msl"], lat, lon)
-                            if msl_pa is not None:
-                                pressure_hpa = round(msl_pa / 100.0, 1)
-                    if wave is not None:
-                        w_lats, w_lons, w_arrs = wave["lats"], wave["lons"], wave["arrays"]
-                        swh_v = _bilinear_sample(w_lats, w_lons, w_arrs["swh"], lat, lon) if "swh" in w_arrs else None
-                        shts_v = _bilinear_sample(w_lats, w_lons, w_arrs["shts"], lat, lon) if "shts" in w_arrs else None
-                        mdts_v = _bilinear_angle_deg(w_lats, w_lons, w_arrs["mdts"], lat, lon) if "mdts" in w_arrs else None
-                        if swh_v is not None:
-                            swh_m = round(swh_v, 2)
-                        if shts_v is not None:
-                            swell_h = round(shts_v, 2)
-                        if mdts_v is not None:
-                            swell_dir = mdts_v
-                    if wind_kt is not None and swh_m is not None:
-                        w_quality = "ok"
-                    elif wind_kt is not None:
-                        w_quality = "wind_only_land_mask"
-                    else:
-                        w_quality = "missing"
+                    w_quality = "missing"
 
             row: dict[str, Any] = {
                 "time_utc": ts_str,
-                "era5_time": era5_time,
+                "era5_time": era5_time_all[i],
                 "lat": lat,
                 "lon": lon,
                 "speed": pt.get("speed"),
@@ -2189,8 +2436,29 @@ class WeatherRepository:
                 "ring_status": None,
             }
 
+            r34_known = False
+            in_r34 = False
+            r50_known = False
+            in_r50 = False
+            r64_known = False
+            in_r64 = False
+
             if storm_track:
-                sf = _match_typhoon_frame(storm_track, pt_dt)
+                # 严格限定在 [storm_first_ts, storm_last_ts] 内（edge_pad_hours=0），二分定位最近观测帧（并列取更早）
+                sf: dict[str, Any] | None = None
+                if storm_first_ts <= pt_ts <= storm_last_ts:
+                    pos = bisect.bisect_left(storm_ts_list, pt_ts)
+                    best_k = -1
+                    best_diff = float("inf")
+                    for cand in (pos - 1, pos):
+                        if 0 <= cand < len(storm_ts_list):
+                            d = abs(storm_ts_list[cand] - pt_ts)
+                            if d < best_diff - 1e-6:
+                                best_diff = d
+                                best_k = cand
+                    if best_k >= 0 and best_diff <= storm_max_delta_sec:
+                        sf = storm_track[best_k]
+
                 if sf is None:
                     row["ring_status"] = "outside_lifecycle"
                 else:
@@ -2198,8 +2466,9 @@ class WeatherRepository:
                     dist_nm = _haversine_nm(t_lat, t_lon, lat, lon)
                     brg = _bearing_deg(t_lat, t_lon, lat, lon)
                     ev = _eval_wind_ring(dist_nm, brg, sf)
+                    dist_rounded = round(dist_nm, 2)
                     row.update(
-                        typhoon_dist_nm=round(dist_nm, 2),
+                        typhoon_dist_nm=dist_rounded,
                         typhoon_obs_time=sf["obs_time"],
                         typhoon_lat=t_lat,
                         typhoon_lon=t_lon,
@@ -2209,81 +2478,90 @@ class WeatherRepository:
                         r34_ratio=ev["r34_ratio"],
                         ring_status=ev["ring_status"],
                     )
+                    r34_known = ev["r34_nm"] is not None
+                    in_r34 = bool(ev["in_r34"])
+                    r50_known = ev["r50_nm"] is not None
+                    in_r50 = bool(ev["in_r50"])
+                    r64_known = ev["r64_nm"] is not None
+                    in_r64 = bool(ev["in_r64"])
 
-            series.append(row)
+                    if dist_nm < min_dist_val - 1e-9:
+                        min_dist_val = dist_nm
+                        min_dist_idx = i
+                    if ev["r34_ratio"] is not None and ev["r34_ratio"] < min_ratio_val - 1e-9:
+                        min_ratio_val = ev["r34_ratio"]
+                        min_ratio_idx = i
 
-        # B19: 严格按有效相邻间隔累计暴露时长，缺报区间计入 unknown_gap_hours 绝不计入暴露
-        gap_sec_limit = float(gap_minutes * 60)
-        obs_sec = 0.0
-        unknown_gap_sec = 0.0
-        wind_exceed_sec = 0.0
-        swh_exceed_sec = 0.0
-        r34_sec = 0.0
-        r50_sec = 0.0
-        r64_sec = 0.0
-        insuff_radii_sec = 0.0
+            if wind_kt is not None:
+                wind_sum += wind_kt
+                wind_cnt += 1
+                if wind_kt > max_wind_val:
+                    max_wind_val = wind_kt
+                    max_wind_idx = i
+            if swh_m is not None:
+                swh_sum += swh_m
+                swh_cnt += 1
+                if swh_m > max_swh_val:
+                    max_swh_val = swh_m
+                    max_swh_idx = i
+            if swell_h is not None and (max_swell_m is None or swell_h > max_swell_m):
+                max_swell_m = swell_h
+            if pressure_hpa is not None and (min_pressure_hpa is None or pressure_hpa < min_pressure_hpa):
+                min_pressure_hpa = pressure_hpa
 
-        def _accum_pair(dt_s: float, flag_a: bool, flag_b: bool) -> float:
-            if flag_a and flag_b:
-                return dt_s
-            if flag_a or flag_b:
-                return 0.5 * dt_s
-            return 0.0
+            cur_flags = (
+                wind_kt is not None,
+                wind_kt is not None and wind_kt >= wind_threshold_kt,
+                swh_m is not None,
+                swh_m is not None and swh_m >= swh_threshold_m,
+                r34_known,
+                in_r34,
+                r50_known,
+                in_r50,
+                r64_known,
+                in_r64,
+            )
 
-        prev_dt: datetime | None = None
-        prev_row: dict[str, Any] | None = None
-        for r in series:
-            cur_dt = parse_utc_timestamp(r["time_utc"], "time_utc")
-            if cur_dt is not None and prev_dt is not None and prev_row is not None:
-                dt_s = (cur_dt - prev_dt).total_seconds()
-                if dt_s > 0:
+            if prev_ts is not None and prev_flags is not None:
+                dt_s = pt_ts - prev_ts
+                if dt_s > 0.0:
                     if dt_s <= gap_sec_limit:
                         obs_sec += dt_s
-                        wind_exceed_sec += _accum_pair(
-                            dt_s,
-                            prev_row["wind_speed_kt"] is not None and prev_row["wind_speed_kt"] >= wind_threshold_kt,
-                            r["wind_speed_kt"] is not None and r["wind_speed_kt"] >= wind_threshold_kt,
-                        )
-                        swh_exceed_sec += _accum_pair(
-                            dt_s,
-                            prev_row["swh_m"] is not None and prev_row["swh_m"] >= swh_threshold_m,
-                            r["swh_m"] is not None and r["swh_m"] >= swh_threshold_m,
-                        )
-                        r34_sec += _accum_pair(
-                            dt_s,
-                            prev_row["ring_status"] in ("inside_r34", "inside_r50", "inside_r64"),
-                            r["ring_status"] in ("inside_r34", "inside_r50", "inside_r64"),
-                        )
-                        r50_sec += _accum_pair(
-                            dt_s,
-                            prev_row["ring_status"] in ("inside_r50", "inside_r64"),
-                            r["ring_status"] in ("inside_r50", "inside_r64"),
-                        )
-                        r64_sec += _accum_pair(
-                            dt_s,
-                            prev_row["ring_status"] == "inside_r64",
-                            r["ring_status"] == "inside_r64",
-                        )
-                        if prev_row["ring_status"] == "insufficient_radii" or r["ring_status"] == "insufficient_radii":
-                            insuff_radii_sec += dt_s
+                        wk, wu, we = _accum_ring(dt_s, prev_flags[0], prev_flags[1], cur_flags[0], cur_flags[1])
+                        wind_known_sec += wk
+                        wind_unknown_sec += wu
+                        wind_exceed_sec += we
+
+                        sk, su, se = _accum_ring(dt_s, prev_flags[2], prev_flags[3], cur_flags[2], cur_flags[3])
+                        swh_known_sec += sk
+                        swh_unknown_sec += su
+                        swh_exceed_sec += se
+
+                        k34, u34, e34 = _accum_ring(dt_s, prev_flags[4], prev_flags[5], cur_flags[4], cur_flags[5])
+                        r34_known_sec += k34
+                        r34_unknown_sec += u34
+                        r34_sec += e34
+
+                        k50, u50, e50 = _accum_ring(dt_s, prev_flags[6], prev_flags[7], cur_flags[6], cur_flags[7])
+                        r50_known_sec += k50
+                        r50_unknown_sec += u50
+                        r50_sec += e50
+
+                        k64, u64, e64 = _accum_ring(dt_s, prev_flags[8], prev_flags[9], cur_flags[8], cur_flags[9])
+                        r64_known_sec += k64
+                        r64_unknown_sec += u64
+                        r64_sec += e64
                     else:
                         unknown_gap_sec += dt_s
-            prev_dt = cur_dt
-            prev_row = r
 
-        n_pts = len(series)
-        wind_pts = [r for r in series if r["wind_speed_kt"] is not None]
-        swh_pts = [r for r in series if r["swh_m"] is not None]
-        swell_pts = [r for r in series if r["swell_height_m"] is not None]
-        pres_pts = [r for r in series if r["pressure_hpa"] is not None]
-        dist_pts = [r for r in series if r["typhoon_dist_nm"] is not None]
-        ratio_pts = [r for r in series if r["r34_ratio"] is not None]
+            prev_ts = pt_ts
+            prev_flags = cur_flags
+            full_series.append(row)
 
-        max_wind_row = max(wind_pts, key=lambda r: (r["wind_speed_kt"], -series.index(r))) if wind_pts else None
-        max_swh_row = max(swh_pts, key=lambda r: (r["swh_m"], -series.index(r))) if swh_pts else None
-        # 并列时取更早观测帧（与 B23 规则严格一致）
-        min_dist_row = min(dist_pts, key=lambda r: (r["typhoon_dist_nm"], r["time_utc"])) if dist_pts else None
-        min_ratio_row = min(ratio_pts, key=lambda r: (r["r34_ratio"], r["time_utc"])) if ratio_pts else None
+        max_wind_row = full_series[max_wind_idx] if max_wind_idx is not None else None
+        max_swh_row = full_series[max_swh_idx] if max_swh_idx is not None else None
+        min_dist_row = full_series[min_dist_idx] if min_dist_idx is not None else None
+        min_ratio_row = full_series[min_ratio_idx] if min_ratio_idx is not None else None
 
         exposure = {
             "point_count": n_pts,
@@ -2292,19 +2570,23 @@ class WeatherRepository:
             "gap_count": int(track.get("gap_count") or 0),
             "wind_threshold_kt": wind_threshold_kt,
             "swh_threshold_m": swh_threshold_m,
-            "weather_valid_points": len(wind_pts),
-            "weather_missing_ratio": round(1.0 - (len(wind_pts) / n_pts), 3) if n_pts else 1.0,
-            "wave_missing_ratio": round(1.0 - (len(swh_pts) / n_pts), 3) if n_pts else 1.0,
+            "weather_valid_points": wind_cnt,
+            "weather_missing_ratio": round(1.0 - (wind_cnt / n_pts), 3) if n_pts else 1.0,
+            "wave_missing_ratio": round(1.0 - (swh_cnt / n_pts), 3) if n_pts else 1.0,
             "max_wind_kt": max_wind_row["wind_speed_kt"] if max_wind_row else None,
             "max_wind_time": max_wind_row["time_utc"] if max_wind_row else None,
-            "mean_wind_kt": round(sum(r["wind_speed_kt"] for r in wind_pts) / len(wind_pts), 2) if wind_pts else None,
+            "mean_wind_kt": round(wind_sum / wind_cnt, 2) if wind_cnt else None,
+            "wind_known_hours": round(wind_known_sec / 3600.0, 2),
+            "wind_unknown_hours": round(wind_unknown_sec / 3600.0, 2),
             "wind_exceed_hours": round(wind_exceed_sec / 3600.0, 2),
             "max_swh_m": max_swh_row["swh_m"] if max_swh_row else None,
             "max_swh_time": max_swh_row["time_utc"] if max_swh_row else None,
-            "mean_swh_m": round(sum(r["swh_m"] for r in swh_pts) / len(swh_pts), 2) if swh_pts else None,
+            "mean_swh_m": round(swh_sum / swh_cnt, 2) if swh_cnt else None,
+            "swh_known_hours": round(swh_known_sec / 3600.0, 2),
+            "swh_unknown_hours": round(swh_unknown_sec / 3600.0, 2),
             "swh_exceed_hours": round(swh_exceed_sec / 3600.0, 2),
-            "max_swell_m": max((r["swell_height_m"] for r in swell_pts), default=None),
-            "min_pressure_hpa": min((r["pressure_hpa"] for r in pres_pts), default=None),
+            "max_swell_m": max_swell_m,
+            "min_pressure_hpa": min_pressure_hpa,
             "min_typhoon_dist_nm": min_dist_row["typhoon_dist_nm"] if min_dist_row else None,
             "min_typhoon_dist_time": min_dist_row["time_utc"] if min_dist_row else None,
             "min_typhoon_dist_lat": min_dist_row["lat"] if min_dist_row else None,
@@ -2320,11 +2602,25 @@ class WeatherRepository:
             "min_r34_ratio_storm_obs_time": min_ratio_row["typhoon_obs_time"] if min_ratio_row else None,
             "min_r34_ratio_storm_lat": min_ratio_row["typhoon_lat"] if min_ratio_row else None,
             "min_r34_ratio_storm_lon": min_ratio_row["typhoon_lon"] if min_ratio_row else None,
+            "r34_known_hours": round(r34_known_sec / 3600.0, 2),
+            "r34_unknown_hours": round(r34_unknown_sec / 3600.0, 2),
             "r34_exposure_hours": round(r34_sec / 3600.0, 2),
+            "r50_known_hours": round(r50_known_sec / 3600.0, 2),
+            "r50_unknown_hours": round(r50_unknown_sec / 3600.0, 2),
             "r50_exposure_hours": round(r50_sec / 3600.0, 2),
+            "r64_known_hours": round(r64_known_sec / 3600.0, 2),
+            "r64_unknown_hours": round(r64_unknown_sec / 3600.0, 2),
             "r64_exposure_hours": round(r64_sec / 3600.0, 2),
-            "insufficient_radii_hours": round(insuff_radii_sec / 3600.0, 2),
+            "insufficient_radii_hours": round(r34_unknown_sec / 3600.0, 2),
         }
+
+        # 最后抽样绘图序列，同时强制保留所有极值点与段首尾，保证图中能点选到真实极值帧
+        mandatory = {
+            idx
+            for idx in (max_wind_idx, max_swh_idx, min_dist_idx, min_ratio_idx)
+            if idx is not None
+        }
+        chart_series = _downsample_series_preserving_extrema(full_series, max_points, mandatory)
 
         raw_sum = track.get("summary")
         sum_dict = raw_sum[0] if isinstance(raw_sum, list) and raw_sum and isinstance(raw_sum[0], dict) else (raw_sum if isinstance(raw_sum, dict) else {})
@@ -2335,12 +2631,14 @@ class WeatherRepository:
             "start_time": track.get("start_time"),
             "end_time": track.get("end_time"),
             "gap_minutes": gap_minutes,
+            "raw_point_count": n_pts,
+            "sampled_point_count": len(chart_series),
             "gaps": track.get("gaps") or [],
             "total_distance_nm": track.get("total_distance_nm"),
             "speed_stats": track.get("speed_stats"),
             "storm": storm_meta,
             "exposure": exposure,
-            "series": series,
+            "series": chart_series,
         }
 
     def compare_vessels_exposure(
@@ -2375,7 +2673,7 @@ class WeatherRepository:
                 end_time=end_time,
                 storm=storm,
                 gap_minutes=gap_minutes,
-                max_points=180,
+                max_points=60,
                 wind_threshold_kt=wind_threshold_kt,
                 swh_threshold_m=swh_threshold_m,
                 ais_repo=ais_repo,

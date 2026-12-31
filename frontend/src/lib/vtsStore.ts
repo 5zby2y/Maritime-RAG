@@ -74,6 +74,7 @@ interface PersistedAisSession {
   viewport?: SavedViewport;
   atTime?: string;
   maxAgeMin?: number;
+  gapMinutes?: number;
   filters?: Partial<AisFilters>;
   pinnedMmsis?: string[];
   vesselGroups?: VesselGroup[];
@@ -123,6 +124,7 @@ export interface VtsState {
   aisTrackSpeedColor: boolean;
   aisAtTime: string;
   aisMaxAgeMin: number;
+  aisGapMinutes: number;
   aisWindowPreset: TrackWindowPreset;
   aisWindowStart: string;
   aisWindowEnd: string;
@@ -504,6 +506,7 @@ function createVtsStore() {
     aisTrackSpeedColor: true,
     aisAtTime: persisted.atTime || '',
     aisMaxAgeMin: persisted.maxAgeMin && persisted.maxAgeMin >= 5 && persisted.maxAgeMin <= 120 ? persisted.maxAgeMin : 15,
+    aisGapMinutes: persisted.gapMinutes && persisted.gapMinutes >= 5 && persisted.gapMinutes <= 360 ? persisted.gapMinutes : 30,
     aisWindowPreset: '24h',
     aisWindowStart: '',
     aisWindowEnd: '',
@@ -632,6 +635,7 @@ function createVtsStore() {
         viewport: state.savedVesselViewport || undefined,
         atTime: state.aisAtTime || undefined,
         maxAgeMin: state.aisMaxAgeMin,
+        gapMinutes: state.aisGapMinutes,
         filters: state.aisFilters,
         pinnedMmsis: state.pinnedVessels.map((v) => v.mmsi),
         vesselGroups: state.vesselGroups,
@@ -991,7 +995,7 @@ function createVtsStore() {
 
     patch({ selectedVesselTrackLoading: true, selectedVesselError: '' });
 
-    const qs = new URLSearchParams({ limit: '600', gap_minutes: '30' });
+    const qs = new URLSearchParams({ limit: '600', gap_minutes: String(state.aisGapMinutes) });
     if (startTime) qs.set('start_time', startTime);
     if (endTime) qs.set('end_time', endTime);
 
@@ -1077,7 +1081,7 @@ function createVtsStore() {
   // =========================================================================
 
   async function fetchPinnedShipData(mmsi: string) {
-    const qsTrack = new URLSearchParams({ limit: '500', gap_minutes: '30' });
+    const qsTrack = new URLSearchParams({ limit: '500', gap_minutes: String(state.aisGapMinutes) });
     if (state.aisWindowStart) qsTrack.set('start_time', state.aisWindowStart);
     if (state.aisWindowEnd) qsTrack.set('end_time', state.aisWindowEnd);
     const qsDetail = new URLSearchParams({ max_age_min: String(state.aisMaxAgeMin) });
@@ -1655,6 +1659,7 @@ function createVtsStore() {
       void selectVessel(state.selectedVesselMmsi, { keepReturnContext: true, openPanel: false });
     }
     if (windowShifted) {
+      invalidateVesselCompare();
       if (state.selectedVesselMmsi) void loadSelectedVesselTrack(state.selectedVesselMmsi, { openTray: false });
       if (state.pinnedVessels.length > 0) void refreshPinnedTracks();
       if (state.analysisRect) void fetchAnalysisRectPeriod(1);
@@ -1670,6 +1675,7 @@ function createVtsStore() {
     const anchor = state.aisAtTime || state.aisMeta?.time_range?.max_time || '';
     if (!anchor) return;
     const { start, end } = computeWindowAround(anchor, preset);
+    invalidateVesselCompare();
     patch({
       aisWindowPreset: preset,
       aisWindowStart: start,
@@ -1699,6 +1705,7 @@ function createVtsStore() {
     const curMs = parseUtcMs(state.aisAtTime);
     const nextAt = curMs != null && curMs >= sMs && curMs <= eMs ? state.aisAtTime : end;
     const nextAtMs = parseUtcMs(nextAt);
+    invalidateVesselCompare();
     patch({
       aisWindowPreset: 'custom',
       aisWindowStart: start,
@@ -2470,7 +2477,7 @@ function createVtsStore() {
     } else {
       if (state.aisWindowStart) qs.set('start_time', state.aisWindowStart);
       if (state.aisWindowEnd) qs.set('end_time', state.aisWindowEnd);
-      qs.set('gap_minutes', '60');
+      qs.set('gap_minutes', String(state.aisGapMinutes));
     }
     if (state.aisFilters.shipTypes.length > 0) qs.set('ship_types', state.aisFilters.shipTypes.join(','));
     if (state.aisFilters.statuses.length > 0) qs.set('statuses', state.aisFilters.statuses.join(','));
@@ -2575,7 +2582,7 @@ function createVtsStore() {
       ...(opts?.openTray ? { bottomTrayOpen: true, bottomTrayTab: 'exposure' } : {}),
     });
 
-    const qs = new URLSearchParams({ gap_minutes: '30', max_points: '240' });
+    const qs = new URLSearchParams({ gap_minutes: String(state.aisGapMinutes), max_points: '240' });
     if (startTime) qs.set('start_time', startTime);
     if (endTime) qs.set('end_time', endTime);
     if (stormSid) qs.set('storm', stormSid);
@@ -2601,30 +2608,70 @@ function createVtsStore() {
     }
   }
 
+  function compareContextSignature(
+    mmsis: string[],
+    stormSid: string | null,
+    startTime: string,
+    endTime: string,
+    gapMinutes: number,
+  ): string {
+    return `${stormSid || ''}|${startTime}|${endTime}|${gapMinutes}|${mmsis.join(',')}`;
+  }
+
+  function invalidateVesselCompare() {
+    ++compareReqSeq;
+    if (state.vesselCompare || state.vesselCompareLoading || state.vesselCompareError) {
+      patch({ vesselCompare: null, vesselCompareLoading: false, vesselCompareError: '' });
+    }
+  }
+
+  function setAisGapMinutes(gapMin: number) {
+    const clean = Math.max(5, Math.min(360, Math.round(gapMin)));
+    if (clean === state.aisGapMinutes) return;
+    invalidateVesselCompare();
+    patch({ aisGapMinutes: clean });
+    schedulePersist();
+    if (state.selectedVesselMmsi) void loadSelectedVesselTrack(state.selectedVesselMmsi, { openTray: false });
+    if (state.pinnedVessels.length > 0) void refreshPinnedTracks();
+    if (state.typhoonVisible && state.selectedTyphoon && state.typhoonIncludeImpact && state.typhoonScreenMode === 'period') {
+      void fetchTyphoonScreening({ page: 1, silent: true });
+    }
+    if (state.vesselExposure) void loadVesselExposure(state.vesselExposure.mmsi, { openTray: false });
+  }
+
   async function runVesselExposureCompare(mmsisOverride?: string[]) {
-    const mmsis =
+    const mmsis = (
       mmsisOverride && mmsisOverride.length > 0
         ? mmsisOverride
         : state.pinnedVessels.length > 0
           ? state.pinnedVessels.map((v) => v.mmsi)
-          : (state.typhoonScreenData?.vessels || []).slice(0, 6).map((v) => v.mmsi);
+          : (state.typhoonScreenData?.vessels || []).slice(0, 6).map((v) => v.mmsi)
+    ).slice(0, 8);
     if (!mmsis.length) {
       patch({ toast: '请先收藏至少 1 艘船舶，或在台风筛查中产生候选船舶' });
       return;
     }
     const seq = ++compareReqSeq;
+    const reqStorm = state.typhoonVisible && state.selectedTyphoon ? state.selectedTyphoon.sid : null;
+    const reqStart = state.aisWindowStart || '';
+    const reqEnd = state.aisWindowEnd || '';
+    const reqGap = state.aisGapMinutes;
+    const reqSig = compareContextSignature(mmsis, reqStorm, reqStart, reqEnd, reqGap);
     patch({ vesselCompareLoading: true, vesselCompareError: '' });
     try {
       const res = await api<VesselCompareResponse>('/api/vts/weather/vessels-compare', {
-        mmsis: mmsis.slice(0, 8),
-        start_time: state.aisWindowStart || null,
-        end_time: state.aisWindowEnd || null,
-        storm: state.typhoonVisible && state.selectedTyphoon ? state.selectedTyphoon.sid : null,
-        gap_minutes: 30,
+        mmsis,
+        start_time: reqStart || null,
+        end_time: reqEnd || null,
+        storm: reqStorm,
+        gap_minutes: reqGap,
         wind_threshold_kt: 34.0,
         swh_threshold_m: 4.0,
       });
-      if (seq !== compareReqSeq) return;
+      // 校验上下文签名：若期间用户切换了台风、时间窗或断线阈值，直接丢弃旧响应
+      const curStorm = state.typhoonVisible && state.selectedTyphoon ? state.selectedTyphoon.sid : null;
+      const curSig = compareContextSignature(mmsis, curStorm, state.aisWindowStart || '', state.aisWindowEnd || '', state.aisGapMinutes);
+      if (seq !== compareReqSeq || curSig !== reqSig) return;
       patch({
         vesselCompare: res,
         vesselCompareLoading: false,
@@ -2717,6 +2764,7 @@ function createVtsStore() {
     opts?: { fitBounds?: boolean },
   ) {
     const reqId = ++typhoonReqSeq;
+    invalidateVesselCompare();
     const optimistic = state.typhoons.find((t) => t.sid === storm || t.name.toUpperCase() === storm.toUpperCase());
     patch({
       typhoonLoading: true,
@@ -2790,6 +2838,7 @@ function createVtsStore() {
   }
 
   function setTyphoonVisible(visible: boolean) {
+    invalidateVesselCompare();
     patch({
       typhoonVisible: visible,
       ...(!visible ? { typhoonDistanceLink: null } : {}),
@@ -2840,6 +2889,7 @@ function createVtsStore() {
     }
 
     const targetMs = parseUtcMs(targetAt);
+    invalidateVesselCompare();
     patch({
       typhoonVisible: true,
       aisWindowPreset: 'custom',
@@ -3135,6 +3185,7 @@ function createVtsStore() {
     resetAisFilters,
     setAisListPage,
     setAisMaxAgeMin,
+    setAisGapMinutes,
     flyToAisCoverage,
     flyToPortPreset,
     selectVessel,

@@ -39,8 +39,8 @@ StepHours = Annotated[int, Field(ge=1, le=24, description="时间序列采样步
 MaxDistanceNm = Annotated[float, Field(ge=1.0, le=500.0, description="距台风中心的最大距离（海里）。")]
 
 
-def build_weather_server(weather_repo: Any) -> MCPServer:
-    """构建只读海洋气象与台风 MCP 服务（通过依赖注入传入 WeatherRepository）。"""
+def build_weather_server(weather_repo: Any, ais_repo: Any | None = None) -> MCPServer:
+    """构建只读海洋气象与台风 MCP 服务（通过依赖注入传入 WeatherRepository 与可选 AISRepository）。"""
     server = MCPServer("Maritime Weather & Typhoon tools")
 
     @mcp_tool(server)
@@ -105,26 +105,71 @@ def build_weather_server(weather_repo: Any) -> MCPServer:
     async def query_typhoon_impact(
         storm: StormId,
         year: Year = None,
+        mode: Annotated[
+            str,
+            Field(pattern="^(period|moment)$", description="筛查口径：period（时段曾进入去重，默认）或 moment（指定 UTC 时刻当前帧在场）。"),
+        ] = "period",
+        at_time: Annotated[
+            str | None,
+            Field(description="仅 mode='moment' 时必填：查询该 UTC 时刻台风帧的在场受影响船舶。"),
+        ] = None,
+        filter_mode: Annotated[
+            str,
+            Field(pattern="^(radius|r34|r50|r64)$", description="范围判定：radius（指定海里半径，默认）、r34（7级风圈）、r50（10级风圈）、r64（12级风圈）。"),
+        ] = "radius",
         max_distance_nm: MaxDistanceNm = 200.0,
         start_time: StartTime = None,
         end_time: EndTime = None,
         ship_type: ShipType = None,
         in_port: InPort = None,
+        gap_minutes: Annotated[int, Field(ge=5, le=360, description="缺报断线判定阈值（分钟，默认 30，与前端统一）。")] = 30,
+        page: Annotated[int, Field(ge=1, le=500, description="结果页码（从 1 开始）。")] = 1,
         limit: RowLimit = 50,
     ) -> dict[str, Any]:
-        """实时联动台风路径与纯 AIS 轨迹（UTC 对齐），统计并筛选进入指定海里范围内的受影响船舶。
-        适用于台风避航评估与高风险船舶筛查。"""
+        """与前端同口径的台风影响船舶筛查（支持当前帧 moment / 期间去重 period、R34/R50/R64 四象限风圈与海里半径、全量去重计数与分页）。"""
         validate_time_window(start_time, end_time)
-        return await asyncio.to_thread(
-            weather_repo.query_typhoon_impact,
+        if mode == "moment":
+            if not at_time:
+                raise ValueError("mode='moment' 时必须传入 at_time（UTC）")
+            res = await asyncio.to_thread(
+                weather_repo.screen_typhoon_vessels_moment,
+                storm,
+                at_time,
+                filter_mode=filter_mode,
+                max_distance_nm=max_distance_nm,
+                ship_types=[ship_type] if ship_type else None,
+                page=page,
+                page_size=limit,
+                ais_repo=ais_repo,
+            )
+            return {**res, "closest_vessels": res.get("vessels") or []}
+
+        if in_port is not None:
+            return await asyncio.to_thread(
+                weather_repo.query_typhoon_impact,
+                storm,
+                year=year,
+                max_distance_nm=max_distance_nm,
+                start_time=start_time,
+                end_time=end_time,
+                ship_type=ship_type,
+                in_port=in_port,
+                limit=limit,
+            )
+
+        res = await asyncio.to_thread(
+            weather_repo.screen_typhoon_vessels_period,
             storm,
-            year=year,
+            filter_mode=filter_mode,
             max_distance_nm=max_distance_nm,
             start_time=start_time,
             end_time=end_time,
-            ship_type=ship_type,
-            in_port=in_port,
-            limit=limit,
+            ship_types=[ship_type] if ship_type else None,
+            gap_minutes=gap_minutes,
+            page=page,
+            page_size=limit,
+            ais_repo=ais_repo,
         )
+        return {**res, "closest_vessels": res.get("vessels") or []}
 
     return server
