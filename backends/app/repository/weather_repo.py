@@ -33,9 +33,121 @@ MS_TO_KT = 1.9438444924406
 _BEAUFORT_MS = (0.3, 1.6, 3.4, 5.5, 8.0, 10.8, 13.9, 17.2, 20.8, 24.5, 28.5, 32.7)
 _COMPASS_16 = ("N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE", "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW")
 _ERA5_FILE_RE = re.compile(r"^(oper|wave)_(\d{4})_(\d{2})\.nc$", re.IGNORECASE)
-_ERA5_HOUR_CACHE_SIZE = 24
-_STORM_KEYS = ("sid", "name", "basin", "start_time", "end_time", "peak_wind_kt", "min_pres_hpa")
+_ERA5_HOUR_CACHE_SIZE = 168
+_PERIOD_SCREEN_CACHE_SIZE = 16
+_STORM_KEYS = ("sid", "name", "basin", "start_time", "end_time", "peak_wind_kt", "min_pres_hpa", "min_lat", "max_lat", "min_lon", "max_lon")
 _NETCDF_LOCK = threading.Lock()  # libnetcdf/HDF5 默认非线程安全，读取 .nc 时统一串行保护
+
+
+def _haversine_nm(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """计算两点间大圆距离（海里 nm）。"""
+    phi1, phi2 = math.radians(lat1), math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dlam = math.radians(lon2 - lon1)
+    a = math.sin(dphi / 2.0) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlam / 2.0) ** 2
+    return 3440.065 * 2.0 * math.asin(min(1.0, math.sqrt(max(0.0, a))))
+
+
+def _bearing_deg(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """计算从点1指向点2的初始真方位（0°=正北，顺时针 0~360°）。"""
+    phi1, phi2 = math.radians(lat1), math.radians(lat2)
+    dlam = math.radians(lon2 - lon1)
+    y = math.sin(dlam) * math.cos(phi2)
+    x = math.cos(phi1) * math.sin(phi2) - math.sin(phi1) * math.cos(phi2) * math.cos(dlam)
+    return (math.degrees(math.atan2(y, x)) + 360.0) % 360.0
+
+
+def _quadrant_from_bearing(bearing_deg: float) -> str:
+    b = bearing_deg % 360.0
+    if b < 90.0:
+        return "NE"
+    if b < 180.0:
+        return "SE"
+    if b < 270.0:
+        return "SW"
+    return "NW"
+
+
+def _pos_radius(val: Any) -> float | None:
+    if val is None:
+        return None
+    fv = float(val)
+    if not math.isfinite(fv) or fv <= 0.0:
+        return None
+    return round(fv, 1)
+
+
+def _eval_wind_ring(dist_nm: float, bearing_deg: float, storm_pt: dict[str, Any]) -> dict[str, Any]:
+    """根据台风中心指向船位的方位确定象限，评估 R34/R50/R64 风圈距离比与内外状态。"""
+    quad = _quadrant_from_bearing(bearing_deg)
+    q_low = quad.lower()
+    r34_q = _pos_radius(storm_pt.get(f"r34_{q_low}"))
+    r50_q = _pos_radius(storm_pt.get(f"r50_{q_low}"))
+    r64_q = _pos_radius(storm_pt.get(f"r64_{q_low}"))
+
+    r34_ratio = round(dist_nm / r34_q, 3) if r34_q is not None else None
+    r50_ratio = round(dist_nm / r50_q, 3) if r50_q is not None else None
+    r64_ratio = round(dist_nm / r64_q, 3) if r64_q is not None else None
+
+    if r64_q is not None and dist_nm <= r64_q:
+        ring_status = "inside_r64"
+    elif r50_q is not None and dist_nm <= r50_q:
+        ring_status = "inside_r50"
+    elif r34_q is not None and dist_nm <= r34_q:
+        ring_status = "inside_r34"
+    elif r34_q is not None:
+        ring_status = "outside"
+    else:
+        ring_status = "insufficient_radii"
+
+    return {
+        "quadrant": quad,
+        "r34_nm": r34_q,
+        "r50_nm": r50_q,
+        "r64_nm": r64_q,
+        "r34_ratio": r34_ratio,
+        "r50_ratio": r50_ratio,
+        "r64_ratio": r64_ratio,
+        "ring_status": ring_status,
+        "in_r34": r34_q is not None and dist_nm <= r34_q,
+        "in_r50": r50_q is not None and dist_nm <= r50_q,
+        "in_r64": r64_q is not None and dist_nm <= r64_q,
+    }
+
+
+def _match_typhoon_frame(
+    track: list[dict[str, Any]],
+    target_dt: datetime,
+    *,
+    edge_pad_hours: float = 3.0,
+    max_delta_hours: float = 6.0,
+) -> dict[str, Any] | None:
+    """严格在台风生命周期内匹配最近观测帧（并列取更早观测帧）；超出生命周期返回 None。"""
+    parsed: list[tuple[datetime, dict[str, Any]]] = []
+    for pt in track:
+        obs_str = str(pt.get("obs_time") or "").strip()
+        if not obs_str:
+            continue
+        try:
+            dt = datetime.fromisoformat(obs_str.replace("Z", "")).replace(tzinfo=None)
+        except ValueError:
+            continue
+        parsed.append((dt, pt))
+    if not parsed:
+        return None
+    first_dt, last_dt = parsed[0][0], parsed[-1][0]
+    if target_dt < first_dt - timedelta(hours=edge_pad_hours) or target_dt > last_dt + timedelta(hours=edge_pad_hours):
+        return None
+    best_pt: dict[str, Any] | None = None
+    best_diff = float("inf")
+    for dt, pt in parsed:
+        diff = abs((dt - target_dt).total_seconds())
+        if diff < best_diff - 1e-6:
+            best_diff = diff
+            best_pt = pt
+    if best_pt is None or best_diff > max_delta_hours * 3600.0:
+        return None
+    return best_pt
 
 
 def _compass_16(deg: float) -> str:
@@ -146,6 +258,7 @@ class WeatherRepository:
         self._ais_data_dir = Path(ais_data_dir).expanduser()
         self._era5_coverage_cache: dict[str, Any] | None = None
         self._era5_hour_cache: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
+        self._period_screen_cache: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
         self._cache_lock = threading.Lock()
 
     def get_era5_coverage(self) -> dict[str, Any] | None:
@@ -273,7 +386,9 @@ class WeatherRepository:
                 "SELECT sid, max(name) AS name, max(basin) AS basin, min(obs_time) AS start_time, "
                 "max(obs_time) AS end_time, count(*) AS track_points, round(max(max_wind_kt), 1) AS peak_wind_kt, "
                 "round(min(min_pres_hpa), 1) AS min_pres_hpa, "
-                "round(max(greatest(r34_ne, r34_se, r34_sw, r34_nw)), 1) AS max_r34_nm "
+                "round(max(greatest(r34_ne, r34_se, r34_sw, r34_nw)), 1) AS max_r34_nm, "
+                "round(min(lon), 3) AS min_lon, round(min(lat), 3) AS min_lat, "
+                "round(max(lon), 3) AS max_lon, round(max(lat), 3) AS max_lat "
                 f"FROM typhoon_tracks WHERE {' AND '.join(conds)} GROUP BY sid ORDER BY start_time DESC LIMIT $limit",
                 params,
             )
@@ -471,6 +586,91 @@ class WeatherRepository:
             while len(self._era5_hour_cache) > _ERA5_HOUR_CACHE_SIZE:
                 self._era5_hour_cache.popitem(last=False)
         return loaded
+
+    def _load_era5_hours_batch(self, kind: str, hour_dts: list[datetime]) -> dict[str, dict[str, Any] | None]:
+        """批量加载多整点 ERA5 网格：同月份 NetCDF 仅打开一次，大幅加速 48h/72h 轨迹气象匹配与多船对比。"""
+        result: dict[str, dict[str, Any] | None] = {}
+        missing_by_ym: dict[tuple[int, int], list[tuple[str, datetime]]] = {}
+
+        with self._cache_lock:
+            for dt in hour_dts:
+                hour_dt = (dt + timedelta(minutes=30)).replace(minute=0, second=0, microsecond=0)
+                hkey = hour_dt.isoformat(sep=" ")
+                if hkey in result:
+                    continue
+                cached = self._era5_hour_cache.get((kind, hkey))
+                if cached is not None:
+                    self._era5_hour_cache.move_to_end((kind, hkey))
+                    result[hkey] = cached
+                else:
+                    result[hkey] = None
+                    missing_by_ym.setdefault((hour_dt.year, hour_dt.month), []).append((hkey, hour_dt))
+
+        want_vars = ("u10", "v10", "msl") if kind == "oper" else ("swh", "shts", "mdts")
+        newly_loaded: list[tuple[str, dict[str, Any]]] = []
+        for ym, req_list in missing_by_ym.items():
+            files = self._era5_files(kind, {ym})
+            if not files:
+                continue
+            for fp in files:
+                with _NETCDF_LOCK, xr.open_dataset(fp, engine="netcdf4") as ds:
+                    t_coord = next((c for c in ds.coords if "time" in str(c).lower()), None)
+                    if t_coord is None or ds[t_coord].size == 0:
+                        continue
+                    t_vals = ds[t_coord].values
+                    lats = np.asarray(ds["latitude"].values, dtype=np.float32)
+                    lons = np.asarray(ds["longitude"].values, dtype=np.float32)
+                    flip_lat = lats.size >= 2 and float(lats[0]) < float(lats[-1])
+                    flip_lon = lons.size >= 2 and float(lons[0]) > float(lons[-1])
+                    if flip_lat:
+                        lats = lats[::-1].copy()
+                    if flip_lon:
+                        lons = lons[::-1].copy()
+
+                    idx_map: list[tuple[str, int, str]] = []
+                    for hkey, hour_dt in req_list:
+                        if result.get(hkey) is not None:
+                            continue
+                        diffs = np.abs((t_vals - np.datetime64(hour_dt)) / np.timedelta64(1, "s"))
+                        best_idx = int(np.argmin(diffs))
+                        if float(diffs[best_idx]) <= 3600.0:
+                            idx_map.append((hkey, best_idx, str(t_vals[best_idx])[:19].replace("T", " ")))
+                    if not idx_map:
+                        continue
+
+                    uniq_indices = sorted({item[1] for item in idx_map})
+                    sub_all = ds.isel({t_coord: uniq_indices})
+                    var_blocks: dict[str, np.ndarray] = {}
+                    for var in want_vars:
+                        if var not in sub_all.data_vars:
+                            continue
+                        arr = np.asarray(sub_all[var].values, dtype=np.float32)
+                        if flip_lat:
+                            arr = arr[:, ::-1, :]
+                        if flip_lon:
+                            arr = arr[:, :, ::-1]
+                        var_blocks[var] = arr
+                    pos_of_idx = {orig_i: pos for pos, orig_i in enumerate(uniq_indices)}
+
+                    for hkey, orig_i, matched_ts in idx_map:
+                        pos = pos_of_idx[orig_i]
+                        pack = {
+                            "matched_time": matched_ts,
+                            "lats": lats,
+                            "lons": lons,
+                            "arrays": {v: blk[pos].copy() for v, blk in var_blocks.items()},
+                        }
+                        result[hkey] = pack
+                        newly_loaded.append((hkey, pack))
+
+        if newly_loaded:
+            with self._cache_lock:
+                for hkey, pack in newly_loaded:
+                    self._era5_hour_cache[(kind, hkey)] = pack
+                    self._era5_hour_cache.move_to_end((kind, hkey))
+                while len(self._era5_hour_cache) > _ERA5_HOUR_CACHE_SIZE:
+                    self._era5_hour_cache.popitem(last=False)
+        return result
 
     def get_era5_field(
         self,
@@ -991,4 +1191,1222 @@ class WeatherRepository:
             "impact_summary": stats,
             "returned_vessels": len(vessels),
             "closest_vessels": vessels,
+        }
+
+    # =========================================================================
+    # Round 2B (B13-B26): 真实时空覆盖校验、台风分模式/风圈筛查、单船沿途气象与多船暴露对比
+    # =========================================================================
+
+    @staticmethod
+    def check_storm_ais_overlap(
+        storm_meta: dict[str, Any],
+        ais_meta: dict[str, Any] | None,
+        *,
+        spatial_pad_deg: float = 5.0,
+    ) -> dict[str, Any]:
+        """基于真实 UTC 时间交集与空间包络交集判断台风是否与本地 AIS 数据集存在可联动范围。"""
+        if not ais_meta:
+            return {"ais_linked": False, "time_overlap": False, "spatial_overlap": False, "overlap_window": None}
+        tr = ais_meta.get("time_range") or {}
+        a_min_s, a_max_s = tr.get("min_time"), tr.get("max_time")
+        s_min_s, s_max_s = storm_meta.get("start_time"), storm_meta.get("end_time")
+        a_bbox = ais_meta.get("bbox")
+        if not (a_min_s and a_max_s and s_min_s and s_max_s):
+            return {"ais_linked": False, "time_overlap": False, "spatial_overlap": False, "overlap_window": None}
+
+        try:
+            a0 = datetime.fromisoformat(str(a_min_s).replace("Z", "")).replace(tzinfo=None)
+            a1 = datetime.fromisoformat(str(a_max_s).replace("Z", "")).replace(tzinfo=None)
+            s0 = datetime.fromisoformat(str(s_min_s).replace("Z", "")).replace(tzinfo=None)
+            s1 = datetime.fromisoformat(str(s_max_s).replace("Z", "")).replace(tzinfo=None)
+        except ValueError:
+            return {"ais_linked": False, "time_overlap": False, "spatial_overlap": False, "overlap_window": None}
+
+        ov0 = max(a0, s0)
+        ov1 = min(a1, s1)
+        time_overlap = ov0 <= ov1
+
+        spatial_overlap = True
+        s_min_lon = storm_meta.get("min_lon")
+        s_max_lon = storm_meta.get("max_lon")
+        s_min_lat = storm_meta.get("min_lat")
+        s_max_lat = storm_meta.get("max_lat")
+        if a_bbox and len(a_bbox) == 4 and None not in (s_min_lon, s_max_lon, s_min_lat, s_max_lat):
+            al0, ab0, al1, ab1 = (float(x) for x in a_bbox)
+            spatial_overlap = not (
+                float(s_max_lon) + spatial_pad_deg < al0
+                or float(s_min_lon) - spatial_pad_deg > al1
+                or float(s_max_lat) + spatial_pad_deg < ab0
+                or float(s_min_lat) - spatial_pad_deg > ab1
+            )
+
+        linked = bool(time_overlap and spatial_overlap)
+        return {
+            "ais_linked": linked,
+            "time_overlap": time_overlap,
+            "spatial_overlap": spatial_overlap,
+            "overlap_window": {"start": ov0.isoformat(sep=" "), "end": ov1.isoformat(sep=" ")} if linked else None,
+        }
+
+    def screen_typhoon_vessels_moment(
+        self,
+        storm: str,
+        at_time: str,
+        *,
+        filter_mode: str = "r34",
+        max_distance_nm: float = 200.0,
+        max_age_min: int = 15,
+        ship_types: list[str] | None = None,
+        statuses: list[str] | None = None,
+        min_speed: float | None = None,
+        max_speed: float | None = None,
+        page: int = 1,
+        page_size: int = 20,
+        ais_repo: Any | None = None,
+    ) -> dict[str, Any]:
+        """B20/B22/B23: 当前观测帧（指定 UTC 时刻）台风范围与 R34/R50/R64 四象限风圈选船（单报文同口径 + 全量计数 + 分页）。"""
+        mode_clean = (filter_mode or "r34").strip().lower()
+        if mode_clean not in ("r34", "r50", "r64", "radius"):
+            raise ValueError("filter_mode 必须是 r34、r50、r64 或 radius")
+        if not 10.0 <= max_distance_nm <= 600.0:
+            raise ValueError("max_distance_nm 必须在 10 到 600 海里之间")
+        if not 1 <= max_age_min <= 240:
+            raise ValueError("max_age_min 必须在 1 到 240 分钟之间")
+        if not 1 <= page_size <= 200:
+            raise ValueError("page_size 必须在 1 到 200 之间")
+        page = max(1, int(page))
+
+        at_dt = parse_utc_timestamp(at_time, "at_time")
+        if at_dt is None:
+            raise ValueError("at_time 不能为空")
+        at_key = at_dt.isoformat(sep=" ")
+
+        track_pack = self.get_typhoon_track(storm)
+        storm_meta = track_pack["storm"]
+        track_pts = track_pack["track"]
+        storm_frame = _match_typhoon_frame(track_pts, at_dt)
+
+        empty_counts = {"inside_r64": 0, "inside_r50": 0, "inside_r34": 0, "within_radius": 0, "insufficient_radii": 0}
+        if storm_frame is None:
+            return {
+                "timezone": "UTC",
+                "mode": "moment",
+                "status": "outside_lifecycle",
+                "message": f"当前时刻 {at_key} UTC 超出台风 {storm_meta['name']} 的生命周期（{storm_meta['start_time']} ~ {storm_meta['end_time']} UTC）",
+                "storm": storm_meta,
+                "at_time": at_key,
+                "storm_frame": None,
+                "filter_mode": mode_clean,
+                "max_distance_nm": max_distance_nm,
+                "ring_counts": empty_counts,
+                "total_matched": 0,
+                "returned_count": 0,
+                "page": 1,
+                "page_size": page_size,
+                "total_pages": 1,
+                "vessels": [],
+                "map_vessels": [],
+            }
+
+        # 检查 AIS 真实数据存在性与时间覆盖
+        from .ais_repo import AISRepository  # 避免模块顶层循环依赖
+
+        repo_ais = ais_repo if ais_repo is not None else AISRepository(self._ais_data_dir)
+        afiles = find_parquet_files(self._ais_data_dir)
+        if not afiles and ais_repo is None:
+            return {
+                "timezone": "UTC",
+                "mode": "moment",
+                "status": "outside_coverage",
+                "message": "本地未配置 AIS 数据文件，无法执行台风当前帧选船",
+                "storm": storm_meta,
+                "at_time": at_key,
+                "storm_frame": storm_frame,
+                "filter_mode": mode_clean,
+                "max_distance_nm": max_distance_nm,
+                "ring_counts": empty_counts,
+                "total_matched": 0,
+                "returned_count": 0,
+                "page": 1,
+                "page_size": page_size,
+                "total_pages": 1,
+                "vessels": [],
+                "map_vessels": [],
+            }
+
+        ais_meta = repo_ais.get_coverage_meta()
+        tr = ais_meta.get("time_range") or {}
+        a_min_dt = parse_utc_timestamp(tr.get("min_time"), "min_time") if tr.get("min_time") else None
+        a_max_dt = parse_utc_timestamp(tr.get("max_time"), "max_time") if tr.get("max_time") else None
+        if a_min_dt is None or a_max_dt is None or at_dt < a_min_dt or at_dt > a_max_dt:
+            return {
+                "timezone": "UTC",
+                "mode": "moment",
+                "status": "outside_coverage",
+                "message": f"当前时刻 {at_key} UTC 超出本地 AIS 覆盖时段（{tr.get('min_time')} ~ {tr.get('max_time')} UTC）",
+                "ais_time_range": tr,
+                "storm": storm_meta,
+                "at_time": at_key,
+                "storm_frame": storm_frame,
+                "filter_mode": mode_clean,
+                "max_distance_nm": max_distance_nm,
+                "ring_counts": empty_counts,
+                "total_matched": 0,
+                "returned_count": 0,
+                "page": 1,
+                "page_size": page_size,
+                "total_pages": 1,
+                "vessels": [],
+                "map_vessels": [],
+            }
+
+        rows = repo_ais.load_moment_vessels(at_dt, max_age_min=max_age_min)
+        type_set = {t.strip().lower() for t in (ship_types or []) if t and t.strip()}
+        status_set = {s.strip() for s in (statuses or []) if s and s.strip()}
+
+        t_lat = float(storm_frame["lat"])
+        t_lon = float(storm_frame["lon"])
+        ring_counts = dict(empty_counts)
+        matched: list[dict[str, Any]] = []
+
+        for r in rows:
+            if type_set and str(r.get("ship_class") or "").strip().lower() not in type_set:
+                continue
+            if status_set and str(r.get("status") or "").strip() not in status_set:
+                continue
+            spd = r.get("speed")
+            if min_speed is not None:
+                if spd is None or float(spd) < float(min_speed):
+                    continue
+            if max_speed is not None:
+                if spd is None or float(spd) > float(max_speed):
+                    continue
+
+            v_lat = float(r["lat"])
+            v_lon = float(r["lon"])
+            dist_nm = _haversine_nm(t_lat, t_lon, v_lat, v_lon)
+            brg = _bearing_deg(t_lat, t_lon, v_lat, v_lon)
+            ev = _eval_wind_ring(dist_nm, brg, storm_frame)
+
+            if ev["in_r64"]:
+                ring_counts["inside_r64"] += 1
+            if ev["in_r50"]:
+                ring_counts["inside_r50"] += 1
+            if ev["in_r34"]:
+                ring_counts["inside_r34"] += 1
+            if dist_nm <= max_distance_nm:
+                ring_counts["within_radius"] += 1
+            if ev["ring_status"] == "insufficient_radii" and dist_nm <= max(max_distance_nm, 300.0):
+                ring_counts["insufficient_radii"] += 1
+
+            hit = (
+                ev["in_r34"]
+                if mode_clean == "r34"
+                else ev["in_r50"]
+                if mode_clean == "r50"
+                else ev["in_r64"]
+                if mode_clean == "r64"
+                else dist_nm <= max_distance_nm
+            )
+            if not hit:
+                continue
+
+            matched.append(
+                {
+                    "mmsi": str(r["mmsi"]),
+                    "ship_class": r.get("ship_class"),
+                    "lat": v_lat,
+                    "lon": v_lon,
+                    "speed": spd,
+                    "course": r.get("course"),
+                    "status": r.get("status"),
+                    "draught": r.get("draught"),
+                    "destination": r.get("destination"),
+                    "report_time": r.get("report_time"),
+                    "age_sec": r.get("age_sec"),
+                    "storm_obs_time": storm_frame["obs_time"],
+                    "storm_lat": t_lat,
+                    "storm_lon": t_lon,
+                    "distance_nm": round(dist_nm, 2),
+                    "bearing_deg": round(brg, 1),
+                    "quadrant": ev["quadrant"],
+                    "r34_nm": ev["r34_nm"],
+                    "r50_nm": ev["r50_nm"],
+                    "r64_nm": ev["r64_nm"],
+                    "r34_ratio": ev["r34_ratio"],
+                    "ring_status": ev["ring_status"],
+                }
+            )
+
+        matched.sort(key=lambda item: (item["distance_nm"], item["mmsi"]))
+        total_matched = len(matched)
+        total_pages = max(1, math.ceil(total_matched / page_size))
+        eff_page = min(page, total_pages)
+        start_i = (eff_page - 1) * page_size
+        paged = matched[start_i : start_i + page_size]
+
+        map_vessels = [
+            {
+                "mmsi": v["mmsi"],
+                "lat": v["lat"],
+                "lon": v["lon"],
+                "distance_nm": v["distance_nm"],
+                "ring_status": v["ring_status"],
+                "r34_ratio": v["r34_ratio"],
+                "report_time": v["report_time"],
+                "storm_obs_time": v["storm_obs_time"],
+                "storm_lat": v["storm_lat"],
+                "storm_lon": v["storm_lon"],
+            }
+            for v in matched[:500]
+        ]
+
+        return {
+            "timezone": "UTC",
+            "mode": "moment",
+            "status": "ok" if total_matched > 0 else "zero_hits",
+            "message": None if total_matched > 0 else "当前观测帧无符合条件的受影响船舶",
+            "storm": storm_meta,
+            "at_time": at_key,
+            "storm_frame": storm_frame,
+            "filter_mode": mode_clean,
+            "max_distance_nm": max_distance_nm,
+            "ring_counts": ring_counts,
+            "total_matched": total_matched,
+            "returned_count": len(paged),
+            "page": eff_page,
+            "page_size": page_size,
+            "total_pages": total_pages,
+            "vessels": paged,
+            "map_vessels": map_vessels,
+        }
+
+    def screen_typhoon_vessels_period(
+        self,
+        storm: str,
+        *,
+        filter_mode: str = "r34",
+        max_distance_nm: float = 200.0,
+        start_time: str | None = None,
+        end_time: str | None = None,
+        ship_types: list[str] | None = None,
+        statuses: list[str] | None = None,
+        min_speed: float | None = None,
+        max_speed: float | None = None,
+        gap_minutes: int = 60,
+        page: int = 1,
+        page_size: int = 20,
+        ais_repo: Any | None = None,
+    ) -> dict[str, Any]:
+        """B21/B22/B23/B24: 时段内曾进入风圈/范围的去重船舶筛查（分别记录最近距离帧与最小风圈比帧 + 缺报不累计的风圈暴露时长 + 全量计数与分页）。"""
+        mode_clean = (filter_mode or "r34").strip().lower()
+        if mode_clean not in ("r34", "r50", "r64", "radius"):
+            raise ValueError("filter_mode 必须是 r34、r50、r64 或 radius")
+        if not 10.0 <= max_distance_nm <= 600.0:
+            raise ValueError("max_distance_nm 必须在 10 到 600 海里之间")
+        if not 5 <= gap_minutes <= 360:
+            raise ValueError("gap_minutes 必须在 5 到 360 分钟之间")
+        if not 1 <= page_size <= 200:
+            raise ValueError("page_size 必须在 1 到 200 之间")
+        page = max(1, int(page))
+
+        t_start = parse_utc_timestamp(start_time, "start_time")
+        t_end = parse_utc_timestamp(end_time, "end_time")
+        if t_start and t_end and t_start > t_end:
+            raise ValueError("start_time 不能晚于 end_time")
+
+        track_pack = self.get_typhoon_track(storm)
+        storm_meta = track_pack["storm"]
+        s_t0 = datetime.fromisoformat(str(storm_meta["start_time"]))
+        s_t1 = datetime.fromisoformat(str(storm_meta["end_time"]))
+        win_start = max(s_t0 - timedelta(hours=3), t_start) if t_start else s_t0
+        win_end = min(s_t1 + timedelta(hours=3), t_end) if t_end else s_t1
+
+        empty_counts = {"inside_r64": 0, "inside_r50": 0, "inside_r34": 0, "within_radius": 0, "insufficient_radii": 0}
+        if win_start > win_end:
+            return {
+                "timezone": "UTC",
+                "mode": "period",
+                "status": "outside_lifecycle",
+                "message": "所选时间窗与台风生命周期无交集",
+                "storm": storm_meta,
+                "time_window": {"start_time": start_time, "end_time": end_time},
+                "filter_mode": mode_clean,
+                "max_distance_nm": max_distance_nm,
+                "gap_minutes": gap_minutes,
+                "ring_counts": empty_counts,
+                "total_matched": 0,
+                "returned_count": 0,
+                "page": 1,
+                "page_size": page_size,
+                "total_pages": 1,
+                "vessels": [],
+                "map_vessels": [],
+            }
+
+        # 检查 AIS 真实数据存在性与时空覆盖交集
+        ais_files = find_parquet_files(self._ais_data_dir)
+        if not ais_files:
+            return {
+                "timezone": "UTC",
+                "mode": "period",
+                "status": "outside_coverage",
+                "message": "本地未配置 AIS 数据文件，无法执行台风期间筛查",
+                "storm": storm_meta,
+                "time_window": {"start_time": win_start.isoformat(sep=" "), "end_time": win_end.isoformat(sep=" ")},
+                "filter_mode": mode_clean,
+                "max_distance_nm": max_distance_nm,
+                "gap_minutes": gap_minutes,
+                "ring_counts": empty_counts,
+                "total_matched": 0,
+                "returned_count": 0,
+                "page": 1,
+                "page_size": page_size,
+                "total_pages": 1,
+                "vessels": [],
+                "map_vessels": [],
+            }
+
+        if ais_repo is not None:
+            ais_meta = ais_repo.get_coverage_meta()
+            ov = self.check_storm_ais_overlap(storm_meta, ais_meta)
+            if not ov["ais_linked"]:
+                return {
+                    "timezone": "UTC",
+                    "mode": "period",
+                    "status": "outside_coverage",
+                    "message": f"台风 {storm_meta['name']} 与本地 AIS 数据无时空覆盖交集",
+                    "storm": storm_meta,
+                    "time_window": {"start_time": win_start.isoformat(sep=" "), "end_time": win_end.isoformat(sep=" ")},
+                    "filter_mode": mode_clean,
+                    "max_distance_nm": max_distance_nm,
+                    "gap_minutes": gap_minutes,
+                    "ring_counts": empty_counts,
+                    "total_matched": 0,
+                    "returned_count": 0,
+                    "page": 1,
+                    "page_size": page_size,
+                    "total_pages": 1,
+                    "vessels": [],
+                    "map_vessels": [],
+                }
+
+        norm_types = tuple(sorted({t.strip().lower() for t in (ship_types or []) if t and t.strip()}))
+        norm_statuses = tuple(sorted({s.strip() for s in (statuses or []) if s and s.strip()}))
+        cache_key = (
+            storm_meta["sid"],
+            mode_clean,
+            round(float(max_distance_nm), 1),
+            win_start.isoformat(sep=" "),
+            win_end.isoformat(sep=" "),
+            norm_types,
+            norm_statuses,
+            min_speed,
+            max_speed,
+            int(gap_minutes),
+        )
+        with self._cache_lock:
+            cached_pack = self._period_screen_cache.get(cache_key)
+            if cached_pack is not None:
+                self._period_screen_cache.move_to_end(cache_key)
+
+        if cached_pack is None:
+            max_r34_track = max(
+                (
+                    max(
+                        float(p.get("r34_ne") or 0),
+                        float(p.get("r34_se") or 0),
+                        float(p.get("r34_sw") or 0),
+                        float(p.get("r34_nw") or 0),
+                    )
+                    for p in track_pack["track"]
+                ),
+                default=0.0,
+            )
+            env_nm = max(float(max_distance_nm), max_r34_track, 260.0)
+            pad_deg = env_nm / 60.0 + 2.5
+            s_min_lat = float(storm_meta.get("min_lat") if storm_meta.get("min_lat") is not None else -90.0)
+            s_max_lat = float(storm_meta.get("max_lat") if storm_meta.get("max_lat") is not None else 90.0)
+            s_min_lon = float(storm_meta.get("min_lon") if storm_meta.get("min_lon") is not None else -180.0)
+            s_max_lon = float(storm_meta.get("max_lon") if storm_meta.get("max_lon") is not None else 180.0)
+            min_lat = max(-90.0, s_min_lat - pad_deg)
+            max_lat = min(90.0, s_max_lat + pad_deg)
+            lon_pad = pad_deg / max(math.cos(math.radians(min(85.0, max(abs(min_lat), abs(max_lat))))), 0.15)
+            min_lon = max(-180.0, s_min_lon - lon_pad)
+            max_lon = min(180.0, s_max_lon + lon_pad)
+
+            ais_conds = [
+                "updatetime BETWEEN CAST($win_start AS TIMESTAMP) AND CAST($win_end AS TIMESTAMP)",
+                "lon IS NOT NULL AND lat IS NOT NULL",
+                "lat BETWEEN $min_lat AND $max_lat",
+                "lon BETWEEN $min_lon AND $max_lon",
+            ]
+            params: dict[str, Any] = {
+                "sid": storm_meta["sid"],
+                "win_start": win_start.isoformat(sep=" "),
+                "win_end": win_end.isoformat(sep=" "),
+                "min_lat": min_lat,
+                "max_lat": max_lat,
+                "min_lon": min_lon,
+                "max_lon": max_lon,
+                "max_dist": float(max_distance_nm),
+                "gap_sec": float(gap_minutes * 60),
+            }
+            if norm_types:
+                ais_conds.append("list_contains($ship_types, lower(ship_class))")
+                params["ship_types"] = list(norm_types)
+
+            extra_row_conds: list[str] = ["1 = 1"]
+            if norm_statuses:
+                extra_row_conds.append("list_contains($statuses, status)")
+                params["statuses"] = list(norm_statuses)
+            if min_speed is not None:
+                extra_row_conds.append("(speed IS NOT NULL AND speed >= $min_speed)")
+                params["min_speed"] = float(min_speed)
+            if max_speed is not None:
+                extra_row_conds.append("(speed IS NOT NULL AND speed <= $max_speed)")
+                params["max_speed"] = float(max_speed)
+            row_filter_sql = " AND ".join(extra_row_conds)
+
+            with self._duckdb_conn(include_ais=True) as conn:
+                rows_all = exec_duckdb(
+                    conn,
+                    f"""
+                    WITH storm_pts AS (
+                        SELECT obs_time, lat AS t_lat, lon AS t_lon, max_wind_kt AS t_wind_kt,
+                            r34_ne, r34_se, r34_sw, r34_nw,
+                            r50_ne, r50_se, r50_sw, r50_nw,
+                            r64_ne, r64_se, r64_sw, r64_nw
+                        FROM typhoon_tracks
+                        WHERE sid = $sid
+                        ORDER BY obs_time
+                    ),
+                    ais_sub AS (
+                        SELECT mmsi, updatetime,
+                            CAST(lon AS DOUBLE) AS lon,
+                            CAST(lat AS DOUBLE) AS lat,
+                            CAST(speed AS DOUBLE) AS speed,
+                            CAST(course AS DOUBLE) AS course,
+                            status,
+                            ship_class,
+                            destination
+                        FROM ais_all
+                        WHERE {' AND '.join(ais_conds)}
+                    ),
+                    aligned AS (
+                        SELECT
+                            a.mmsi, a.updatetime, a.lon, a.lat, a.speed, a.course, a.status, a.ship_class, a.destination,
+                            CASE
+                                WHEN sp.obs_time IS NOT NULL AND (
+                                    sn.obs_time IS NULL
+                                    OR abs(epoch(a.updatetime) - epoch(sp.obs_time)) <= abs(epoch(sn.obs_time) - epoch(a.updatetime))
+                                ) THEN sp.obs_time ELSE sn.obs_time
+                            END AS storm_obs_time,
+                            CASE
+                                WHEN sp.obs_time IS NOT NULL AND (
+                                    sn.obs_time IS NULL
+                                    OR abs(epoch(a.updatetime) - epoch(sp.obs_time)) <= abs(epoch(sn.obs_time) - epoch(a.updatetime))
+                                ) THEN sp.t_lat ELSE sn.t_lat
+                            END AS t_lat,
+                            CASE
+                                WHEN sp.obs_time IS NOT NULL AND (
+                                    sn.obs_time IS NULL
+                                    OR abs(epoch(a.updatetime) - epoch(sp.obs_time)) <= abs(epoch(sn.obs_time) - epoch(a.updatetime))
+                                ) THEN sp.t_lon ELSE sn.t_lon
+                            END AS t_lon,
+                            CASE
+                                WHEN sp.obs_time IS NOT NULL AND (
+                                    sn.obs_time IS NULL
+                                    OR abs(epoch(a.updatetime) - epoch(sp.obs_time)) <= abs(epoch(sn.obs_time) - epoch(a.updatetime))
+                                ) THEN sp.r34_ne ELSE sn.r34_ne
+                            END AS r34_ne,
+                            CASE
+                                WHEN sp.obs_time IS NOT NULL AND (
+                                    sn.obs_time IS NULL
+                                    OR abs(epoch(a.updatetime) - epoch(sp.obs_time)) <= abs(epoch(sn.obs_time) - epoch(a.updatetime))
+                                ) THEN sp.r34_se ELSE sn.r34_se
+                            END AS r34_se,
+                            CASE
+                                WHEN sp.obs_time IS NOT NULL AND (
+                                    sn.obs_time IS NULL
+                                    OR abs(epoch(a.updatetime) - epoch(sp.obs_time)) <= abs(epoch(sn.obs_time) - epoch(a.updatetime))
+                                ) THEN sp.r34_sw ELSE sn.r34_sw
+                            END AS r34_sw,
+                            CASE
+                                WHEN sp.obs_time IS NOT NULL AND (
+                                    sn.obs_time IS NULL
+                                    OR abs(epoch(a.updatetime) - epoch(sp.obs_time)) <= abs(epoch(sn.obs_time) - epoch(a.updatetime))
+                                ) THEN sp.r34_nw ELSE sn.r34_nw
+                            END AS r34_nw,
+                            CASE
+                                WHEN sp.obs_time IS NOT NULL AND (
+                                    sn.obs_time IS NULL
+                                    OR abs(epoch(a.updatetime) - epoch(sp.obs_time)) <= abs(epoch(sn.obs_time) - epoch(a.updatetime))
+                                ) THEN sp.r50_ne ELSE sn.r50_ne
+                            END AS r50_ne,
+                            CASE
+                                WHEN sp.obs_time IS NOT NULL AND (
+                                    sn.obs_time IS NULL
+                                    OR abs(epoch(a.updatetime) - epoch(sp.obs_time)) <= abs(epoch(sn.obs_time) - epoch(a.updatetime))
+                                ) THEN sp.r50_se ELSE sn.r50_se
+                            END AS r50_se,
+                            CASE
+                                WHEN sp.obs_time IS NOT NULL AND (
+                                    sn.obs_time IS NULL
+                                    OR abs(epoch(a.updatetime) - epoch(sp.obs_time)) <= abs(epoch(sn.obs_time) - epoch(a.updatetime))
+                                ) THEN sp.r50_sw ELSE sn.r50_sw
+                            END AS r50_sw,
+                            CASE
+                                WHEN sp.obs_time IS NOT NULL AND (
+                                    sn.obs_time IS NULL
+                                    OR abs(epoch(a.updatetime) - epoch(sp.obs_time)) <= abs(epoch(sn.obs_time) - epoch(a.updatetime))
+                                ) THEN sp.r50_nw ELSE sn.r50_nw
+                            END AS r50_nw,
+                            CASE
+                                WHEN sp.obs_time IS NOT NULL AND (
+                                    sn.obs_time IS NULL
+                                    OR abs(epoch(a.updatetime) - epoch(sp.obs_time)) <= abs(epoch(sn.obs_time) - epoch(a.updatetime))
+                                ) THEN sp.r64_ne ELSE sn.r64_ne
+                            END AS r64_ne,
+                            CASE
+                                WHEN sp.obs_time IS NOT NULL AND (
+                                    sn.obs_time IS NULL
+                                    OR abs(epoch(a.updatetime) - epoch(sp.obs_time)) <= abs(epoch(sn.obs_time) - epoch(a.updatetime))
+                                ) THEN sp.r64_se ELSE sn.r64_se
+                            END AS r64_se,
+                            CASE
+                                WHEN sp.obs_time IS NOT NULL AND (
+                                    sn.obs_time IS NULL
+                                    OR abs(epoch(a.updatetime) - epoch(sp.obs_time)) <= abs(epoch(sn.obs_time) - epoch(a.updatetime))
+                                ) THEN sp.r64_sw ELSE sn.r64_sw
+                            END AS r64_sw,
+                            CASE
+                                WHEN sp.obs_time IS NOT NULL AND (
+                                    sn.obs_time IS NULL
+                                    OR abs(epoch(a.updatetime) - epoch(sp.obs_time)) <= abs(epoch(sn.obs_time) - epoch(a.updatetime))
+                                ) THEN sp.r64_nw ELSE sn.r64_nw
+                            END AS r64_nw
+                        FROM ais_sub a
+                        ASOF LEFT JOIN storm_pts sp ON a.updatetime >= sp.obs_time
+                        ASOF LEFT JOIN storm_pts sn ON a.updatetime <= sn.obs_time
+                    ),
+                    geom AS (
+                        SELECT *,
+                            3440.065 * 2.0 * asin(sqrt(least(1.0,
+                                pow(sin(radians(lat - t_lat) / 2.0), 2)
+                                + cos(radians(lat)) * cos(radians(t_lat))
+                                * pow(sin(radians(lon - t_lon) / 2.0), 2)
+                            ))) AS dist_nm,
+                            fmod(
+                                degrees(atan2(
+                                    sin(radians(lon - t_lon)) * cos(radians(lat)),
+                                    cos(radians(t_lat)) * sin(radians(lat))
+                                    - sin(radians(t_lat)) * cos(radians(lat)) * cos(radians(lon - t_lon))
+                                )) + 360.0,
+                                360.0
+                            ) AS bearing_deg
+                        FROM aligned
+                        WHERE storm_obs_time IS NOT NULL
+                          AND abs(epoch(updatetime) - epoch(storm_obs_time)) <= 21600
+                    ),
+                    evaled AS (
+                        SELECT *,
+                            CASE
+                                WHEN bearing_deg < 90.0 THEN 'NE'
+                                WHEN bearing_deg < 180.0 THEN 'SE'
+                                WHEN bearing_deg < 270.0 THEN 'SW'
+                                ELSE 'NW'
+                            END AS quadrant,
+                            CASE
+                                WHEN bearing_deg < 90.0 THEN CASE WHEN r34_ne > 0 THEN r34_ne END
+                                WHEN bearing_deg < 180.0 THEN CASE WHEN r34_se > 0 THEN r34_se END
+                                WHEN bearing_deg < 270.0 THEN CASE WHEN r34_sw > 0 THEN r34_sw END
+                                ELSE CASE WHEN r34_nw > 0 THEN r34_nw END
+                            END AS r34_q,
+                            CASE
+                                WHEN bearing_deg < 90.0 THEN CASE WHEN r50_ne > 0 THEN r50_ne END
+                                WHEN bearing_deg < 180.0 THEN CASE WHEN r50_se > 0 THEN r50_se END
+                                WHEN bearing_deg < 270.0 THEN CASE WHEN r50_sw > 0 THEN r50_sw END
+                                ELSE CASE WHEN r50_nw > 0 THEN r50_nw END
+                            END AS r50_q,
+                            CASE
+                                WHEN bearing_deg < 90.0 THEN CASE WHEN r64_ne > 0 THEN r64_ne END
+                                WHEN bearing_deg < 180.0 THEN CASE WHEN r64_se > 0 THEN r64_se END
+                                WHEN bearing_deg < 270.0 THEN CASE WHEN r64_sw > 0 THEN r64_sw END
+                                ELSE CASE WHEN r64_nw > 0 THEN r64_nw END
+                            END AS r64_q,
+                            ({row_filter_sql}) AS passes_filter
+                        FROM geom
+                    ),
+                    flags AS (
+                        SELECT *,
+                            CASE WHEN r34_q IS NOT NULL THEN dist_nm / r34_q END AS r34_ratio,
+                            (r34_q IS NOT NULL AND dist_nm <= r34_q) AS in_r34,
+                            (r50_q IS NOT NULL AND dist_nm <= r50_q) AS in_r50,
+                            (r64_q IS NOT NULL AND dist_nm <= r64_q) AS in_r64,
+                            (r34_q IS NOT NULL) AS radii_known,
+                            CASE
+                                WHEN r64_q IS NOT NULL AND dist_nm <= r64_q THEN 'inside_r64'
+                                WHEN r50_q IS NOT NULL AND dist_nm <= r50_q THEN 'inside_r50'
+                                WHEN r34_q IS NOT NULL AND dist_nm <= r34_q THEN 'inside_r34'
+                                WHEN r34_q IS NOT NULL THEN 'outside'
+                                ELSE 'insufficient_radii'
+                            END AS ring_status
+                        FROM evaled
+                    ),
+                    stepped AS (
+                        SELECT *,
+                            epoch(updatetime) - epoch(lag(updatetime) OVER (PARTITION BY mmsi ORDER BY updatetime ASC)) AS dt_sec,
+                            lag(in_r34) OVER (PARTITION BY mmsi ORDER BY updatetime ASC) AS prev_in_r34,
+                            lag(in_r50) OVER (PARTITION BY mmsi ORDER BY updatetime ASC) AS prev_in_r50,
+                            lag(in_r64) OVER (PARTITION BY mmsi ORDER BY updatetime ASC) AS prev_in_r64,
+                            lag(radii_known) OVER (PARTITION BY mmsi ORDER BY updatetime ASC) AS prev_radii_known
+                        FROM flags
+                    ),
+                    per_ship AS (
+                        SELECT
+                            mmsi,
+                            count(*) AS point_count,
+                            min(updatetime) AS first_seen,
+                            max(updatetime) AS last_seen,
+                            round(avg(speed), 2) AS avg_speed,
+                            bool_or(passes_filter AND in_r34) AS ever_in_r34,
+                            bool_or(passes_filter AND in_r50) AS ever_in_r50,
+                            bool_or(passes_filter AND in_r64) AS ever_in_r64,
+                            bool_or(passes_filter AND dist_nm <= $max_dist) AS ever_within_radius,
+                            bool_or(passes_filter AND NOT radii_known AND dist_nm <= greatest($max_dist, 300.0)) AS ever_insufficient_radii,
+                            round(sum(CASE WHEN dt_sec > 0 AND dt_sec <= $gap_sec THEN dt_sec ELSE 0 END) / 3600.0, 2) AS observed_hours,
+                            round(sum(CASE WHEN dt_sec > $gap_sec THEN dt_sec ELSE 0 END) / 3600.0, 2) AS unknown_gap_hours,
+                            round(sum(CASE
+                                WHEN dt_sec > 0 AND dt_sec <= $gap_sec AND in_r34 AND prev_in_r34 THEN dt_sec
+                                WHEN dt_sec > 0 AND dt_sec <= $gap_sec AND (in_r34 OR prev_in_r34) THEN 0.5 * dt_sec
+                                ELSE 0 END) / 3600.0, 2) AS r34_exposure_hours,
+                            round(sum(CASE
+                                WHEN dt_sec > 0 AND dt_sec <= $gap_sec AND in_r50 AND prev_in_r50 THEN dt_sec
+                                WHEN dt_sec > 0 AND dt_sec <= $gap_sec AND (in_r50 OR prev_in_r50) THEN 0.5 * dt_sec
+                                ELSE 0 END) / 3600.0, 2) AS r50_exposure_hours,
+                            round(sum(CASE
+                                WHEN dt_sec > 0 AND dt_sec <= $gap_sec AND in_r64 AND prev_in_r64 THEN dt_sec
+                                WHEN dt_sec > 0 AND dt_sec <= $gap_sec AND (in_r64 OR prev_in_r64) THEN 0.5 * dt_sec
+                                ELSE 0 END) / 3600.0, 2) AS r64_exposure_hours,
+                            round(sum(CASE
+                                WHEN dt_sec > 0 AND dt_sec <= $gap_sec AND (NOT radii_known OR NOT prev_radii_known) THEN dt_sec
+                                ELSE 0 END) / 3600.0, 2) AS insufficient_radii_hours
+                        FROM stepped
+                        GROUP BY mmsi
+                    ),
+                    closest_row AS (
+                        SELECT
+                            mmsi, ship_class, destination,
+                            round(dist_nm, 2) AS closest_distance_nm,
+                            updatetime AS closest_ais_time,
+                            round(lat, 5) AS closest_lat,
+                            round(lon, 5) AS closest_lon,
+                            round(speed, 2) AS closest_speed,
+                            round(course, 1) AS closest_course,
+                            status AS closest_status,
+                            storm_obs_time AS closest_storm_obs_time,
+                            round(t_lat, 3) AS closest_storm_lat,
+                            round(t_lon, 3) AS closest_storm_lon,
+                            round(bearing_deg, 1) AS closest_bearing_deg,
+                            quadrant AS closest_quadrant,
+                            round(r34_q, 1) AS closest_r34_nm,
+                            round(r34_ratio, 3) AS closest_r34_ratio,
+                            ring_status AS closest_ring_status
+                        FROM flags
+                        WHERE passes_filter
+                        QUALIFY row_number() OVER (PARTITION BY mmsi ORDER BY dist_nm ASC, updatetime ASC) = 1
+                    ),
+                    min_ratio_row AS (
+                        SELECT
+                            mmsi,
+                            round(r34_ratio, 3) AS min_r34_ratio,
+                            updatetime AS min_r34_ratio_time,
+                            round(dist_nm, 2) AS min_r34_ratio_dist_nm,
+                            round(lat, 5) AS min_r34_ratio_lat,
+                            round(lon, 5) AS min_r34_ratio_lon,
+                            storm_obs_time AS min_r34_ratio_storm_obs_time,
+                            round(t_lat, 3) AS min_r34_ratio_storm_lat,
+                            round(t_lon, 3) AS min_r34_ratio_storm_lon,
+                            quadrant AS min_r34_ratio_quadrant
+                        FROM flags
+                        WHERE passes_filter AND r34_ratio IS NOT NULL
+                        QUALIFY row_number() OVER (PARTITION BY mmsi ORDER BY r34_ratio ASC, updatetime ASC) = 1
+                    )
+                    SELECT
+                        p.*,
+                        c.ship_class, c.destination,
+                        c.closest_distance_nm, c.closest_ais_time, c.closest_lat, c.closest_lon,
+                        c.closest_speed, c.closest_course, c.closest_status,
+                        c.closest_storm_obs_time, c.closest_storm_lat, c.closest_storm_lon,
+                        c.closest_bearing_deg, c.closest_quadrant, c.closest_r34_nm,
+                        c.closest_r34_ratio, c.closest_ring_status,
+                        r.min_r34_ratio, r.min_r34_ratio_time, r.min_r34_ratio_dist_nm,
+                        r.min_r34_ratio_lat, r.min_r34_ratio_lon,
+                        r.min_r34_ratio_storm_obs_time, r.min_r34_ratio_storm_lat, r.min_r34_ratio_storm_lon,
+                        r.min_r34_ratio_quadrant
+                    FROM per_ship p
+                    JOIN closest_row c ON p.mmsi = c.mmsi
+                    LEFT JOIN min_ratio_row r ON p.mmsi = r.mmsi
+                    """,
+                    params,
+                )
+
+            ring_counts = dict(empty_counts)
+            filtered_rows: list[dict[str, Any]] = []
+            for row in rows_all:
+                row["mmsi"] = str(row["mmsi"])
+                if row.get("ever_in_r64"):
+                    ring_counts["inside_r64"] += 1
+                if row.get("ever_in_r50"):
+                    ring_counts["inside_r50"] += 1
+                if row.get("ever_in_r34"):
+                    ring_counts["inside_r34"] += 1
+                if row.get("ever_within_radius"):
+                    ring_counts["within_radius"] += 1
+                if row.get("ever_insufficient_radii"):
+                    ring_counts["insufficient_radii"] += 1
+
+                hit = (
+                    bool(row.get("ever_in_r34"))
+                    if mode_clean == "r34"
+                    else bool(row.get("ever_in_r50"))
+                    if mode_clean == "r50"
+                    else bool(row.get("ever_in_r64"))
+                    if mode_clean == "r64"
+                    else bool(row.get("ever_within_radius"))
+                )
+                if not hit:
+                    continue
+                # 便于前端统一读取
+                row["lat"] = row["closest_lat"]
+                row["lon"] = row["closest_lon"]
+                filtered_rows.append(row)
+
+            if mode_clean in ("r34", "r50", "r64"):
+                filtered_rows.sort(
+                    key=lambda x: (
+                        x["min_r34_ratio"] if x.get("min_r34_ratio") is not None else 9999.0,
+                        x["closest_distance_nm"],
+                        x["mmsi"],
+                    )
+                )
+            else:
+                filtered_rows.sort(key=lambda x: (x["closest_distance_nm"], x["mmsi"]))
+
+            cached_pack = {"rows": filtered_rows, "ring_counts": ring_counts}
+            with self._cache_lock:
+                self._period_screen_cache[cache_key] = cached_pack
+                self._period_screen_cache.move_to_end(cache_key)
+                while len(self._period_screen_cache) > _PERIOD_SCREEN_CACHE_SIZE:
+                    self._period_screen_cache.popitem(last=False)
+
+        matched_all: list[dict[str, Any]] = cached_pack["rows"]
+        ring_counts = cached_pack["ring_counts"]
+        total_matched = len(matched_all)
+        total_pages = max(1, math.ceil(total_matched / page_size))
+        eff_page = min(page, total_pages)
+        start_i = (eff_page - 1) * page_size
+        paged = matched_all[start_i : start_i + page_size]
+
+        map_vessels = [
+            {
+                "mmsi": v["mmsi"],
+                "lat": v["closest_lat"],
+                "lon": v["closest_lon"],
+                "distance_nm": v["closest_distance_nm"],
+                "ring_status": v["closest_ring_status"],
+                "r34_ratio": v["min_r34_ratio"] if v.get("min_r34_ratio") is not None else v.get("closest_r34_ratio"),
+                "report_time": v["closest_ais_time"],
+                "storm_obs_time": v["closest_storm_obs_time"],
+                "storm_lat": v["closest_storm_lat"],
+                "storm_lon": v["closest_storm_lon"],
+            }
+            for v in matched_all[:500]
+        ]
+
+        return {
+            "timezone": "UTC",
+            "mode": "period",
+            "status": "ok" if total_matched > 0 else "zero_hits",
+            "message": None if total_matched > 0 else "所选时段内无曾进入该风圈/范围的船舶",
+            "storm": storm_meta,
+            "time_window": {"start_time": win_start.isoformat(sep=" "), "end_time": win_end.isoformat(sep=" ")},
+            "filter_mode": mode_clean,
+            "max_distance_nm": max_distance_nm,
+            "gap_minutes": gap_minutes,
+            "ring_counts": ring_counts,
+            "total_matched": total_matched,
+            "returned_count": len(paged),
+            "page": eff_page,
+            "page_size": page_size,
+            "total_pages": total_pages,
+            "vessels": paged,
+            "map_vessels": map_vessels,
+        }
+
+    def analyze_vessel_along_track_weather(
+        self,
+        mmsi: str,
+        *,
+        start_time: str | None = None,
+        end_time: str | None = None,
+        storm: str | None = None,
+        gap_minutes: int = 30,
+        max_points: int = 240,
+        wind_threshold_kt: float = 34.0,
+        swh_threshold_m: float = 4.0,
+        ais_repo: Any | None = None,
+    ) -> dict[str, Any]:
+        """B13-B19: 单船沿途 ERA5 风速/有效波高/涌浪时空匹配 + 台风中心距离与风圈比序列 + 缺报不累计的暴露统计。"""
+        if not 5 <= gap_minutes <= 360:
+            raise ValueError("gap_minutes 必须在 5 到 360 分钟之间")
+        max_points = max(20, min(500, int(max_points)))
+
+        from .ais_repo import AISRepository
+
+        repo_ais = ais_repo if ais_repo is not None else AISRepository(self._ais_data_dir)
+        track = repo_ais.get_vessel_track_v2(
+            int(mmsi),
+            start_time=start_time,
+            end_time=end_time,
+            gap_minutes=gap_minutes,
+            limit=max_points,
+        )
+        pts = track.get("points") or []
+
+        storm_meta: dict[str, Any] | None = None
+        storm_track: list[dict[str, Any]] = []
+        if storm and storm.strip():
+            sp = self.get_typhoon_track(storm.strip())
+            storm_meta = sp["storm"]
+            storm_track = sp["track"]
+
+        # 收集轨迹涉及的全部整点 UTC，同月 NetCDF 仅打开一次批量提取并缓存
+        parsed_pts: list[tuple[dict[str, Any], datetime, str]] = []
+        unique_hours: list[datetime] = []
+        seen_hr: set[str] = set()
+        for pt in pts:
+            ts_str = str(pt.get("updatetime") or "")
+            pt_dt = parse_utc_timestamp(ts_str, "updatetime")
+            if pt_dt is None:
+                continue
+            rounded_dt = (pt_dt + timedelta(minutes=30)).replace(minute=0, second=0, microsecond=0)
+            hr_key = rounded_dt.isoformat(sep=" ")
+            parsed_pts.append((pt, pt_dt, hr_key))
+            if hr_key not in seen_hr:
+                seen_hr.add(hr_key)
+                unique_hours.append(rounded_dt)
+
+        oper_by_hour = self._load_era5_hours_batch("oper", unique_hours) if unique_hours else {}
+        wave_by_hour = self._load_era5_hours_batch("wave", unique_hours) if unique_hours else {}
+        series: list[dict[str, Any]] = []
+
+        for pt, pt_dt, hr_key in parsed_pts:
+            ts_str = str(pt.get("updatetime") or "")
+            lat = float(pt["lat"])
+            lon = float(pt["lon"])
+            oper = oper_by_hour.get(hr_key)
+            wave = wave_by_hour.get(hr_key)
+
+            wind_kt: float | None = None
+            wind_ms: float | None = None
+            wind_dir: float | None = None
+            beaufort: int | None = None
+            pressure_hpa: float | None = None
+            swh_m: float | None = None
+            swell_h: float | None = None
+            swell_dir: float | None = None
+            era5_time: str | None = None
+
+            if oper is None and wave is None:
+                w_quality = "outside_era5_time"
+            else:
+                ref = oper or wave
+                assert ref is not None
+                era5_time = ref["matched_time"]
+                r_lats, r_lons = ref["lats"], ref["lons"]
+                in_bbox = (
+                    float(r_lats[-1]) - 0.5 <= lat <= float(r_lats[0]) + 0.5
+                    and float(r_lons[0]) - 0.5 <= lon <= float(r_lons[-1]) + 0.5
+                )
+                if not in_bbox:
+                    w_quality = "outside_era5_bbox"
+                else:
+                    if oper is not None:
+                        o_lats, o_lons, o_arrs = oper["lats"], oper["lons"], oper["arrays"]
+                        u10 = _bilinear_sample(o_lats, o_lons, o_arrs["u10"], lat, lon) if "u10" in o_arrs else None
+                        v10 = _bilinear_sample(o_lats, o_lons, o_arrs["v10"], lat, lon) if "v10" in o_arrs else None
+                        if u10 is not None and v10 is not None:
+                            wind_ms, wind_kt, wind_dir, beaufort = _wind_from_uv(u10, v10)
+                        if "msl" in o_arrs:
+                            msl_pa = _bilinear_sample(o_lats, o_lons, o_arrs["msl"], lat, lon)
+                            if msl_pa is not None:
+                                pressure_hpa = round(msl_pa / 100.0, 1)
+                    if wave is not None:
+                        w_lats, w_lons, w_arrs = wave["lats"], wave["lons"], wave["arrays"]
+                        swh_v = _bilinear_sample(w_lats, w_lons, w_arrs["swh"], lat, lon) if "swh" in w_arrs else None
+                        shts_v = _bilinear_sample(w_lats, w_lons, w_arrs["shts"], lat, lon) if "shts" in w_arrs else None
+                        mdts_v = _bilinear_angle_deg(w_lats, w_lons, w_arrs["mdts"], lat, lon) if "mdts" in w_arrs else None
+                        if swh_v is not None:
+                            swh_m = round(swh_v, 2)
+                        if shts_v is not None:
+                            swell_h = round(shts_v, 2)
+                        if mdts_v is not None:
+                            swell_dir = mdts_v
+                    if wind_kt is not None and swh_m is not None:
+                        w_quality = "ok"
+                    elif wind_kt is not None:
+                        w_quality = "wind_only_land_mask"
+                    else:
+                        w_quality = "missing"
+
+            row: dict[str, Any] = {
+                "time_utc": ts_str,
+                "era5_time": era5_time,
+                "lat": lat,
+                "lon": lon,
+                "speed": pt.get("speed"),
+                "course": pt.get("course"),
+                "segment_id": pt.get("segment_id", 0),
+                "wind_speed_kt": wind_kt,
+                "wind_speed_ms": wind_ms,
+                "wind_dir_deg": wind_dir,
+                "beaufort": beaufort,
+                "pressure_hpa": pressure_hpa,
+                "swh_m": swh_m,
+                "swell_height_m": swell_h,
+                "swell_dir_deg": swell_dir,
+                "weather_quality": w_quality,
+                "typhoon_dist_nm": None,
+                "typhoon_obs_time": None,
+                "typhoon_lat": None,
+                "typhoon_lon": None,
+                "typhoon_bearing_deg": None,
+                "typhoon_quadrant": None,
+                "typhoon_r34_nm": None,
+                "r34_ratio": None,
+                "ring_status": None,
+            }
+
+            if storm_track:
+                sf = _match_typhoon_frame(storm_track, pt_dt)
+                if sf is None:
+                    row["ring_status"] = "outside_lifecycle"
+                else:
+                    t_lat, t_lon = float(sf["lat"]), float(sf["lon"])
+                    dist_nm = _haversine_nm(t_lat, t_lon, lat, lon)
+                    brg = _bearing_deg(t_lat, t_lon, lat, lon)
+                    ev = _eval_wind_ring(dist_nm, brg, sf)
+                    row.update(
+                        typhoon_dist_nm=round(dist_nm, 2),
+                        typhoon_obs_time=sf["obs_time"],
+                        typhoon_lat=t_lat,
+                        typhoon_lon=t_lon,
+                        typhoon_bearing_deg=round(brg, 1),
+                        typhoon_quadrant=ev["quadrant"],
+                        typhoon_r34_nm=ev["r34_nm"],
+                        r34_ratio=ev["r34_ratio"],
+                        ring_status=ev["ring_status"],
+                    )
+
+            series.append(row)
+
+        # B19: 严格按有效相邻间隔累计暴露时长，缺报区间计入 unknown_gap_hours 绝不计入暴露
+        gap_sec_limit = float(gap_minutes * 60)
+        obs_sec = 0.0
+        unknown_gap_sec = 0.0
+        wind_exceed_sec = 0.0
+        swh_exceed_sec = 0.0
+        r34_sec = 0.0
+        r50_sec = 0.0
+        r64_sec = 0.0
+        insuff_radii_sec = 0.0
+
+        def _accum_pair(dt_s: float, flag_a: bool, flag_b: bool) -> float:
+            if flag_a and flag_b:
+                return dt_s
+            if flag_a or flag_b:
+                return 0.5 * dt_s
+            return 0.0
+
+        prev_dt: datetime | None = None
+        prev_row: dict[str, Any] | None = None
+        for r in series:
+            cur_dt = parse_utc_timestamp(r["time_utc"], "time_utc")
+            if cur_dt is not None and prev_dt is not None and prev_row is not None:
+                dt_s = (cur_dt - prev_dt).total_seconds()
+                if dt_s > 0:
+                    if dt_s <= gap_sec_limit:
+                        obs_sec += dt_s
+                        wind_exceed_sec += _accum_pair(
+                            dt_s,
+                            prev_row["wind_speed_kt"] is not None and prev_row["wind_speed_kt"] >= wind_threshold_kt,
+                            r["wind_speed_kt"] is not None and r["wind_speed_kt"] >= wind_threshold_kt,
+                        )
+                        swh_exceed_sec += _accum_pair(
+                            dt_s,
+                            prev_row["swh_m"] is not None and prev_row["swh_m"] >= swh_threshold_m,
+                            r["swh_m"] is not None and r["swh_m"] >= swh_threshold_m,
+                        )
+                        r34_sec += _accum_pair(
+                            dt_s,
+                            prev_row["ring_status"] in ("inside_r34", "inside_r50", "inside_r64"),
+                            r["ring_status"] in ("inside_r34", "inside_r50", "inside_r64"),
+                        )
+                        r50_sec += _accum_pair(
+                            dt_s,
+                            prev_row["ring_status"] in ("inside_r50", "inside_r64"),
+                            r["ring_status"] in ("inside_r50", "inside_r64"),
+                        )
+                        r64_sec += _accum_pair(
+                            dt_s,
+                            prev_row["ring_status"] == "inside_r64",
+                            r["ring_status"] == "inside_r64",
+                        )
+                        if prev_row["ring_status"] == "insufficient_radii" or r["ring_status"] == "insufficient_radii":
+                            insuff_radii_sec += dt_s
+                    else:
+                        unknown_gap_sec += dt_s
+            prev_dt = cur_dt
+            prev_row = r
+
+        n_pts = len(series)
+        wind_pts = [r for r in series if r["wind_speed_kt"] is not None]
+        swh_pts = [r for r in series if r["swh_m"] is not None]
+        swell_pts = [r for r in series if r["swell_height_m"] is not None]
+        pres_pts = [r for r in series if r["pressure_hpa"] is not None]
+        dist_pts = [r for r in series if r["typhoon_dist_nm"] is not None]
+        ratio_pts = [r for r in series if r["r34_ratio"] is not None]
+
+        max_wind_row = max(wind_pts, key=lambda r: (r["wind_speed_kt"], -series.index(r))) if wind_pts else None
+        max_swh_row = max(swh_pts, key=lambda r: (r["swh_m"], -series.index(r))) if swh_pts else None
+        # 并列时取更早观测帧（与 B23 规则严格一致）
+        min_dist_row = min(dist_pts, key=lambda r: (r["typhoon_dist_nm"], r["time_utc"])) if dist_pts else None
+        min_ratio_row = min(ratio_pts, key=lambda r: (r["r34_ratio"], r["time_utc"])) if ratio_pts else None
+
+        exposure = {
+            "point_count": n_pts,
+            "observed_hours": round(obs_sec / 3600.0, 2),
+            "unknown_gap_hours": round(unknown_gap_sec / 3600.0, 2),
+            "gap_count": int(track.get("gap_count") or 0),
+            "wind_threshold_kt": wind_threshold_kt,
+            "swh_threshold_m": swh_threshold_m,
+            "weather_valid_points": len(wind_pts),
+            "weather_missing_ratio": round(1.0 - (len(wind_pts) / n_pts), 3) if n_pts else 1.0,
+            "wave_missing_ratio": round(1.0 - (len(swh_pts) / n_pts), 3) if n_pts else 1.0,
+            "max_wind_kt": max_wind_row["wind_speed_kt"] if max_wind_row else None,
+            "max_wind_time": max_wind_row["time_utc"] if max_wind_row else None,
+            "mean_wind_kt": round(sum(r["wind_speed_kt"] for r in wind_pts) / len(wind_pts), 2) if wind_pts else None,
+            "wind_exceed_hours": round(wind_exceed_sec / 3600.0, 2),
+            "max_swh_m": max_swh_row["swh_m"] if max_swh_row else None,
+            "max_swh_time": max_swh_row["time_utc"] if max_swh_row else None,
+            "mean_swh_m": round(sum(r["swh_m"] for r in swh_pts) / len(swh_pts), 2) if swh_pts else None,
+            "swh_exceed_hours": round(swh_exceed_sec / 3600.0, 2),
+            "max_swell_m": max((r["swell_height_m"] for r in swell_pts), default=None),
+            "min_pressure_hpa": min((r["pressure_hpa"] for r in pres_pts), default=None),
+            "min_typhoon_dist_nm": min_dist_row["typhoon_dist_nm"] if min_dist_row else None,
+            "min_typhoon_dist_time": min_dist_row["time_utc"] if min_dist_row else None,
+            "min_typhoon_dist_lat": min_dist_row["lat"] if min_dist_row else None,
+            "min_typhoon_dist_lon": min_dist_row["lon"] if min_dist_row else None,
+            "min_typhoon_storm_obs_time": min_dist_row["typhoon_obs_time"] if min_dist_row else None,
+            "min_typhoon_storm_lat": min_dist_row["typhoon_lat"] if min_dist_row else None,
+            "min_typhoon_storm_lon": min_dist_row["typhoon_lon"] if min_dist_row else None,
+            "min_r34_ratio": min_ratio_row["r34_ratio"] if min_ratio_row else None,
+            "min_r34_ratio_time": min_ratio_row["time_utc"] if min_ratio_row else None,
+            "min_r34_ratio_dist_nm": min_ratio_row["typhoon_dist_nm"] if min_ratio_row else None,
+            "min_r34_ratio_lat": min_ratio_row["lat"] if min_ratio_row else None,
+            "min_r34_ratio_lon": min_ratio_row["lon"] if min_ratio_row else None,
+            "min_r34_ratio_storm_obs_time": min_ratio_row["typhoon_obs_time"] if min_ratio_row else None,
+            "min_r34_ratio_storm_lat": min_ratio_row["typhoon_lat"] if min_ratio_row else None,
+            "min_r34_ratio_storm_lon": min_ratio_row["typhoon_lon"] if min_ratio_row else None,
+            "r34_exposure_hours": round(r34_sec / 3600.0, 2),
+            "r50_exposure_hours": round(r50_sec / 3600.0, 2),
+            "r64_exposure_hours": round(r64_sec / 3600.0, 2),
+            "insufficient_radii_hours": round(insuff_radii_sec / 3600.0, 2),
+        }
+
+        raw_sum = track.get("summary")
+        sum_dict = raw_sum[0] if isinstance(raw_sum, list) and raw_sum and isinstance(raw_sum[0], dict) else (raw_sum if isinstance(raw_sum, dict) else {})
+        return {
+            "timezone": "UTC",
+            "mmsi": str(track["mmsi"]),
+            "ship_class": sum_dict.get("ship_class"),
+            "start_time": track.get("start_time"),
+            "end_time": track.get("end_time"),
+            "gap_minutes": gap_minutes,
+            "gaps": track.get("gaps") or [],
+            "total_distance_nm": track.get("total_distance_nm"),
+            "speed_stats": track.get("speed_stats"),
+            "storm": storm_meta,
+            "exposure": exposure,
+            "series": series,
+        }
+
+    def compare_vessels_exposure(
+        self,
+        mmsis: list[str],
+        *,
+        start_time: str | None = None,
+        end_time: str | None = None,
+        storm: str | None = None,
+        gap_minutes: int = 30,
+        wind_threshold_kt: float = 34.0,
+        swh_threshold_m: float = 4.0,
+        ais_repo: Any | None = None,
+    ) -> dict[str, Any]:
+        """B25: 同一台风与同一时间窗下多船航行与风浪/风圈暴露对比。"""
+        uniq: list[str] = []
+        for raw in mmsis:
+            s = str(raw).strip()
+            if s and s not in uniq:
+                uniq.append(s)
+        if not uniq:
+            raise ValueError("请至少提供 1 个 MMSI 进行对比")
+        if len(uniq) > 10:
+            uniq = uniq[:10]
+
+        storm_meta: dict[str, Any] | None = None
+        items: list[dict[str, Any]] = []
+        for m in uniq:
+            res = self.analyze_vessel_along_track_weather(
+                m,
+                start_time=start_time,
+                end_time=end_time,
+                storm=storm,
+                gap_minutes=gap_minutes,
+                max_points=180,
+                wind_threshold_kt=wind_threshold_kt,
+                swh_threshold_m=swh_threshold_m,
+                ais_repo=ais_repo,
+            )
+            if storm_meta is None and res.get("storm") is not None:
+                storm_meta = res["storm"]
+            exp = res["exposure"]
+            items.append(
+                {
+                    "mmsi": res["mmsi"],
+                    "ship_class": res.get("ship_class"),
+                    "total_distance_nm": res.get("total_distance_nm"),
+                    "avg_speed_kn": (res.get("speed_stats") or {}).get("avg"),
+                    "max_speed_kn": (res.get("speed_stats") or {}).get("max"),
+                    **exp,
+                }
+            )
+
+        items.sort(
+            key=lambda x: (
+                x["min_typhoon_dist_nm"] if x.get("min_typhoon_dist_nm") is not None else 99999.0,
+                -(x["max_wind_kt"] if x.get("max_wind_kt") is not None else -1.0),
+                x["mmsi"],
+            )
+        )
+        return {
+            "timezone": "UTC",
+            "storm": storm_meta,
+            "time_window": {"start_time": start_time, "end_time": end_time},
+            "gap_minutes": gap_minutes,
+            "wind_threshold_kt": wind_threshold_kt,
+            "swh_threshold_m": swh_threshold_m,
+            "vessels": items,
         }

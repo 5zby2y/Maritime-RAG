@@ -7,12 +7,23 @@ import json
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Query, Request
+from pydantic import BaseModel, Field
 
 from ..common.exceptions import AppError, ErrorCode
 from ..repository.ais_repo import AISRepository
 from ..repository.weather_repo import WeatherRepository
 
 router = APIRouter(prefix="/api/vts", tags=["VTS Situation"])
+
+
+class VesselExposureCompareRequest(BaseModel):
+    mmsis: list[str] = Field(min_length=1, max_length=10)
+    start_time: str | None = None
+    end_time: str | None = None
+    storm: str | None = None
+    gap_minutes: int = Field(default=30, ge=5, le=360)
+    wind_threshold_kt: float = Field(default=34.0, ge=5.0, le=120.0)
+    swh_threshold_m: float = Field(default=4.0, ge=0.5, le=20.0)
 
 # 精选重点港口预设（匹配本地 2023-06~07 闽台及华东沿海 AIS 数据覆盖区）
 PORT_PRESETS: list[dict[str, Any]] = [
@@ -341,8 +352,24 @@ async def get_era5_weather_point(
         raise AppError(ErrorCode.VALIDATION_FAILED, str(exc)) from None
 
 
+def _optional_ais_repo(request: Request) -> AISRepository | None:
+    container = getattr(request.app.state, "container", None)
+    return getattr(container, "ais_repo", None)
+
+
+async def _safe_ais_meta(request: Request) -> dict[str, Any] | None:
+    ais = _optional_ais_repo(request)
+    if ais is None:
+        return None
+    try:
+        return await asyncio.to_thread(ais.get_coverage_meta)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 @router.get("/weather/typhoons")
 async def list_typhoons(
+    request: Request,
     weather: WeatherDep,
     basin: str | None = "WP",
     year: int | None = None,
@@ -359,12 +386,13 @@ async def list_typhoons(
         name=q_clean,
         limit=limit,
     )
+    ais_meta = await _safe_ais_meta(request)
     items = list(data.get("typhoons") or [])
-    # 优先置顶与本地 AIS 时间窗口（2023-06~07）重合的台风，便于一键体验风圈+受影响船联动
+    # 基于真实 AIS 时间范围与空间覆盖边界判断可联动状态，绝不按年份月份字符串臆断
     for it in items:
-        st = str(it.get("start_time") or "")
-        en = str(it.get("end_time") or "")
-        it["ais_linked"] = ("2023-07" in st) or ("2023-07" in en) or ("2023-06-30" in en)
+        ov = WeatherRepository.check_storm_ais_overlap(it, ais_meta)
+        it["ais_linked"] = ov["ais_linked"]
+        it["overlap_window"] = ov["overlap_window"]
     items.sort(
         key=lambda it: (
             0 if it.get("ais_linked") else 1,
@@ -376,11 +404,18 @@ async def list_typhoons(
         "typhoons": items,
         "returned_count": len(items),
         "era5_coverage": data.get("era5_coverage"),
+        "ais_coverage": {
+            "time_range": ais_meta.get("time_range"),
+            "bbox": ais_meta.get("bbox"),
+        }
+        if ais_meta
+        else None,
     }
 
 
 @router.get("/weather/typhoons/{storm}")
 async def get_typhoon_detail(
+    request: Request,
     storm: str,
     weather: WeatherDep,
     include_impact: bool = False,
@@ -392,27 +427,153 @@ async def get_typhoon_detail(
     except ValueError as exc:
         raise AppError(ErrorCode.NOT_FOUND, str(exc)) from None
 
+    storm_meta = dict(track.get("storm") or {})
+    ais_meta = await _safe_ais_meta(request)
+    ov = WeatherRepository.check_storm_ais_overlap(storm_meta, ais_meta)
+    storm_meta["ais_linked"] = ov["ais_linked"]
+    storm_meta["overlap_window"] = ov["overlap_window"]
+
     impact: dict[str, Any] | None = None
-    storm_meta = track.get("storm") or {}
-    st = str(storm_meta.get("start_time") or "")
-    en = str(storm_meta.get("end_time") or "")
-    overlaps_ais = ("2023-06" in st) or ("2023-07" in st) or ("2023-06" in en) or ("2023-07" in en)
-    if include_impact and overlaps_ais:
-        try:
-            imp_raw = await asyncio.to_thread(
-                weather.query_typhoon_impact,
-                storm.strip(),
-                max_distance_nm=max_distance_nm,
-                limit=limit,
-            )
-            if imp_raw.get("closest_vessels"):
+    impact_status = "not_requested"
+    if include_impact:
+        if not ov["ais_linked"]:
+            impact_status = "outside_coverage"
+        else:
+            try:
+                imp_raw = await asyncio.to_thread(
+                    weather.query_typhoon_impact,
+                    storm.strip(),
+                    max_distance_nm=max_distance_nm,
+                    limit=limit,
+                )
                 impact = imp_raw
-        except Exception:  # noqa: BLE001
-            impact = None
+                impact_status = "ok" if imp_raw.get("closest_vessels") else "zero_hits"
+            except ValueError as exc:
+                raise AppError(ErrorCode.VALIDATION_FAILED, str(exc)) from None
 
     return {
-        "storm": track.get("storm"),
+        "storm": storm_meta,
         "track": track.get("track") or [],
         "point_count": track.get("point_count", 0),
+        "ais_linked": ov["ais_linked"],
+        "overlap_window": ov["overlap_window"],
+        "impact_status": impact_status,
         "impact": impact,
     }
+
+
+@router.get("/weather/typhoons/{storm}/vessels")
+async def screen_typhoon_vessels(
+    request: Request,
+    storm: str,
+    weather: WeatherDep,
+    mode: Annotated[str, Query(pattern="^(moment|period)$")] = "moment",
+    at_time: str | None = None,
+    start_time: str | None = None,
+    end_time: str | None = None,
+    filter_mode: Annotated[str, Query(pattern="^(r34|r50|r64|radius)$")] = "r34",
+    max_distance_nm: Annotated[float, Query(ge=10.0, le=600.0)] = 200.0,
+    max_age_min: Annotated[int, Query(ge=1, le=240)] = 15,
+    ship_types: str | None = None,
+    statuses: str | None = None,
+    min_speed: Annotated[float | None, Query(ge=0.0, le=80.0)] = None,
+    max_speed: Annotated[float | None, Query(ge=0.0, le=80.0)] = None,
+    gap_minutes: Annotated[int, Query(ge=5, le=360)] = 60,
+    page: Annotated[int, Query(ge=1, le=500)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=200)] = 20,
+) -> dict[str, Any]:
+    """B20-B24: 台风影响船舶筛查（明确区分当前帧 moment 与期间去重 period，支持 R34/R50/R64 风圈与半径、全量计数及分页）。"""
+    ais = _optional_ais_repo(request)
+    try:
+        if mode == "moment":
+            if not at_time:
+                raise ValueError("当前帧筛查 (mode=moment) 必须提供 at_time（UTC）")
+            return await asyncio.to_thread(
+                weather.screen_typhoon_vessels_moment,
+                storm.strip(),
+                at_time,
+                filter_mode=filter_mode,
+                max_distance_nm=max_distance_nm,
+                max_age_min=max_age_min,
+                ship_types=_split_csv_param(ship_types),
+                statuses=_split_csv_param(statuses),
+                min_speed=min_speed,
+                max_speed=max_speed,
+                page=page,
+                page_size=page_size,
+                ais_repo=ais,
+            )
+        return await asyncio.to_thread(
+            weather.screen_typhoon_vessels_period,
+            storm.strip(),
+            filter_mode=filter_mode,
+            max_distance_nm=max_distance_nm,
+            start_time=start_time,
+            end_time=end_time,
+            ship_types=_split_csv_param(ship_types),
+            statuses=_split_csv_param(statuses),
+            min_speed=min_speed,
+            max_speed=max_speed,
+            gap_minutes=gap_minutes,
+            page=page,
+            page_size=page_size,
+            ais_repo=ais,
+        )
+    except ValueError as exc:
+        raise AppError(ErrorCode.VALIDATION_FAILED, str(exc)) from None
+
+
+@router.get("/weather/vessel-exposure/{mmsi}")
+async def get_vessel_along_track_exposure(
+    request: Request,
+    mmsi: str,
+    weather: WeatherDep,
+    start_time: str | None = None,
+    end_time: str | None = None,
+    storm: str | None = None,
+    gap_minutes: Annotated[int, Query(ge=5, le=360)] = 30,
+    max_points: Annotated[int, Query(ge=20, le=500)] = 240,
+    wind_threshold_kt: Annotated[float, Query(ge=5.0, le=120.0)] = 34.0,
+    swh_threshold_m: Annotated[float, Query(ge=0.5, le=20.0)] = 4.0,
+) -> dict[str, Any]:
+    """B13-B19: 单船沿途 ERA5 风速/波高/涌浪时空匹配 + 台风中心距离与风圈比序列 + 缺报不累计的暴露统计。"""
+    ais = _optional_ais_repo(request)
+    try:
+        return await asyncio.to_thread(
+            weather.analyze_vessel_along_track_weather,
+            mmsi.strip(),
+            start_time=start_time,
+            end_time=end_time,
+            storm=storm.strip() if storm and storm.strip() else None,
+            gap_minutes=gap_minutes,
+            max_points=max_points,
+            wind_threshold_kt=wind_threshold_kt,
+            swh_threshold_m=swh_threshold_m,
+            ais_repo=ais,
+        )
+    except ValueError as exc:
+        raise AppError(ErrorCode.VALIDATION_FAILED, str(exc)) from None
+
+
+@router.post("/weather/vessels-compare")
+async def compare_vessels_weather_exposure(
+    request: Request,
+    payload: VesselExposureCompareRequest,
+    weather: WeatherDep,
+) -> dict[str, Any]:
+    """B25: 同一台风与同一时间窗下多船航行与风浪/风圈暴露对比。"""
+    ais = _optional_ais_repo(request)
+    try:
+        return await asyncio.to_thread(
+            weather.compare_vessels_exposure,
+            payload.mmsis,
+            start_time=payload.start_time,
+            end_time=payload.end_time,
+            storm=payload.storm.strip() if payload.storm and payload.storm.strip() else None,
+            gap_minutes=payload.gap_minutes,
+            wind_threshold_kt=payload.wind_threshold_kt,
+            swh_threshold_m=payload.swh_threshold_m,
+            ais_repo=ais,
+        )
+    except ValueError as exc:
+        raise AppError(ErrorCode.VALIDATION_FAILED, str(exc)) from None

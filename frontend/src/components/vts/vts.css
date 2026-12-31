@@ -3241,3 +3241,165 @@
   font-weight: 600;
   font-family: 'JetBrains Mono', ui-monospace, monospace;
 }
+
+/* ==========================================================================
+   Round 2B (B13-B26): 台风分模式/风圈筛查、船-台风连线、沿途多曲线与多船对比
+   ========================================================================== */
+
+.vts-hero-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.vts-ring-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  background: var(--vts-surface-solid);
+  border: 1px solid var(--vts-border);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.vts-screen-vessel-card {
+  padding: 8px 9px;
+  border-radius: 8px;
+  background: var(--vts-surface-solid);
+  border: 1px solid var(--vts-border);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.vts-screen-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 10px;
+  font-size: 11px;
+  color: var(--vts-text-secondary);
+}
+
+.vts-screen-metrics b {
+  color: var(--vts-text);
+}
+
+.vts-screen-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 2px;
+}
+
+.vts-compare-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--vts-border);
+}
+
+.vts-compare-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  border-radius: 7px;
+  border: 1px solid var(--vts-border);
+  background: var(--vts-surface-solid);
+}
+
+.vts-compare-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 10.5px;
+}
+
+.vts-compare-table th,
+.vts-compare-table td {
+  padding: 5px 6px;
+  text-align: right;
+  border-bottom: 1px solid var(--vts-border);
+  white-space: nowrap;
+}
+
+.vts-compare-table th:first-child,
+.vts-compare-table td:first-child {
+  text-align: left;
+}
+
+.vts-compare-table th {
+  background: var(--vts-surface-subtle);
+  color: var(--vts-text-muted);
+  font-weight: 600;
+}
+
+.vts-compare-table tr:last-child td {
+  border-bottom: none;
+}
+
+/* B26 船-台风中心距离连线中点标牌 */
+.vts-dist-link-badge {
+  position: absolute;
+  transform: translate(-50%, -100%);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 7px;
+  background: rgba(76, 29, 149, 0.94);
+  color: #f5f3ff;
+  border: 1px solid rgba(196, 181, 253, 0.55);
+  box-shadow: var(--vts-shadow-md);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  z-index: 24;
+}
+
+.vts-dist-link-close {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.16);
+  color: #ffffff;
+  font-size: 12px;
+  line-height: 1;
+  display: grid;
+  place-items: center;
+}
+
+.vts-dist-link-close:hover {
+  background: rgba(255, 255, 255, 0.3);
+}
+
+/* B18/B19 沿途风浪与暴露多曲线样式 */
+.vts-exp-kpi-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 12px;
+  margin-bottom: 5px;
+  font-size: 10.5px;
+  color: var(--vts-text-secondary);
+}
+
+.vts-exp-kpi-bar b {
+  color: var(--vts-text);
+}
+
+.vts-exp-kpi-bar em {
+  font-style: normal;
+  color: var(--vts-danger-text);
+}
+
+.vts-exp-qual {
+  margin-left: auto;
+  color: var(--vts-text-muted);
+}
+
+.vts-profile-chart-area.xtall {
+  height: 184px;
+}

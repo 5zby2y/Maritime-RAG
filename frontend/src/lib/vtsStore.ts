@@ -37,8 +37,14 @@ import type {
   TargetShip,
   TargetShipType,
   TrackWindowPreset,
+  TyphoonDistanceLink,
+  TyphoonFilterMode,
+  TyphoonScreenMode,
+  TyphoonScreenResponse,
   TyphoonSummary,
   TyphoonTrackPoint,
+  VesselCompareResponse,
+  VesselExposureResponse,
   VesselGroup,
   VesselReturnContext,
   VtsMode,
@@ -162,7 +168,7 @@ export interface VtsState {
   weatherFieldLoading: boolean;
   weatherFieldError: string;
 
-  // ===== Round 2A B2: 独立台风专题叠加层 =====
+  // ===== Round 2A/2B B2-B4: 独立台风专题、分模式风圈筛查与沿途气象暴露 =====
   typhoonVisible: boolean;
   typhoonBasin: string;
   typhoonYear: string;
@@ -174,6 +180,21 @@ export interface VtsState {
   typhoonIncludeImpact: boolean;
   typhoonLoading: boolean;
   typhoonError: string;
+  typhoonScreenMode: TyphoonScreenMode;
+  typhoonFilterMode: TyphoonFilterMode;
+  typhoonMaxDistanceNm: number;
+  typhoonScreenPage: number;
+  typhoonScreenData: TyphoonScreenResponse | null;
+  typhoonScreenLoading: boolean;
+  typhoonScreenError: string;
+  typhoonDistanceLink: TyphoonDistanceLink | null;
+  vesselExposure: VesselExposureResponse | null;
+  vesselExposureLoading: boolean;
+  vesselExposureError: string;
+  vesselCompare: VesselCompareResponse | null;
+  vesselCompareLoading: boolean;
+  vesselCompareError: string;
+  trackHoverTimeUtc: string | null;
 
   // ===== S-100 吴淞口航线规划与安全护栏 =====
   ownShip: OwnShipState;
@@ -449,6 +470,9 @@ function createVtsStore() {
   let rectMomentSeq = 0;
   let rectPeriodSeq = 0;
   let weatherFieldSeq = 0;
+  let typhoonScreenSeq = 0;
+  let exposureReqSeq = 0;
+  let compareReqSeq = 0;
   let lastWeatherHourKey = '';
   let nogoSeq = 1;
   let targetSeq = 2;
@@ -459,6 +483,8 @@ function createVtsStore() {
   let trackAbort: AbortController | null = null;
   let rectAbort: AbortController | null = null;
   let weatherFieldAbort: AbortController | null = null;
+  let typhoonScreenAbort: AbortController | null = null;
+  let exposureAbort: AbortController | null = null;
   let viewportDebounceTimer: number | null = null;
   let persistDebounceTimer: number | null = null;
 
@@ -532,6 +558,21 @@ function createVtsStore() {
     typhoonIncludeImpact: false,
     typhoonLoading: false,
     typhoonError: '',
+    typhoonScreenMode: 'moment',
+    typhoonFilterMode: 'r34',
+    typhoonMaxDistanceNm: 200,
+    typhoonScreenPage: 1,
+    typhoonScreenData: null,
+    typhoonScreenLoading: false,
+    typhoonScreenError: '',
+    typhoonDistanceLink: null,
+    vesselExposure: null,
+    vesselExposureLoading: false,
+    vesselExposureError: '',
+    vesselCompare: null,
+    vesselCompareLoading: false,
+    vesselCompareError: '',
+    trackHoverTimeUtc: null,
 
     ownShip: cloneDefaultOwnShip(),
     targetShips: [{ ...DEFAULT_TARGET }],
@@ -777,6 +818,9 @@ function createVtsStore() {
       void fetchAnalysisRectMoment(1);
       void fetchAnalysisRectPeriod(1);
     }
+    if (state.typhoonVisible && state.selectedTyphoon && state.typhoonIncludeImpact) {
+      void fetchTyphoonScreening({ page: 1, silent: true });
+    }
   }
 
   function resetAisFilters() {
@@ -786,6 +830,9 @@ function createVtsStore() {
     if (state.analysisRect) {
       void fetchAnalysisRectMoment(1);
       void fetchAnalysisRectPeriod(1);
+    }
+    if (state.typhoonVisible && state.selectedTyphoon && state.typhoonIncludeImpact) {
+      void fetchTyphoonScreening({ page: 1, silent: true });
     }
   }
 
@@ -1592,6 +1639,9 @@ function createVtsStore() {
     if (opts?.refreshSnapshot !== false) {
       void fetchAisSnapshot({ page: 1, silent: opts?.silent ?? true });
       if (state.analysisRect) void fetchAnalysisRectMoment(state.analysisRect.momentPage);
+      if (state.typhoonVisible && state.selectedTyphoon && state.typhoonIncludeImpact && state.typhoonScreenMode === 'moment') {
+        void fetchTyphoonScreening({ page: 1, silent: true });
+      }
     }
     // B05: 气象图层与全局 UTC 时间轴按整点自动联动刷新
     if (state.weatherField !== 'none' && targetMs != null) {
@@ -1608,6 +1658,7 @@ function createVtsStore() {
       if (state.selectedVesselMmsi) void loadSelectedVesselTrack(state.selectedVesselMmsi, { openTray: false });
       if (state.pinnedVessels.length > 0) void refreshPinnedTracks();
       if (state.analysisRect) void fetchAnalysisRectPeriod(1);
+      if (state.vesselExposure) void loadVesselExposure(state.vesselExposure.mmsi, { openTray: false });
     }
   }
 
@@ -1630,6 +1681,10 @@ function createVtsStore() {
     }
     if (state.pinnedVessels.length > 0) void refreshPinnedTracks();
     if (state.analysisRect) void fetchAnalysisRectPeriod(1);
+    if (state.vesselExposure) void loadVesselExposure(state.vesselExposure.mmsi, { openTray: false, startTime: start, endTime: end });
+    if (state.typhoonVisible && state.selectedTyphoon && state.typhoonIncludeImpact && state.typhoonScreenMode === 'period') {
+      void fetchTyphoonScreening({ page: 1, silent: true });
+    }
   }
 
   function setAisCustomWindow(startUtc: string, endUtc: string) {
@@ -1643,6 +1698,7 @@ function createVtsStore() {
     const end = clampUtcToDataset(formatUtcString(eMs));
     const curMs = parseUtcMs(state.aisAtTime);
     const nextAt = curMs != null && curMs >= sMs && curMs <= eMs ? state.aisAtTime : end;
+    const nextAtMs = parseUtcMs(nextAt);
     patch({
       aisWindowPreset: 'custom',
       aisWindowStart: start,
@@ -1652,13 +1708,24 @@ function createVtsStore() {
     });
     schedulePersist();
     void fetchAisSnapshot({ page: 1 });
+    if (state.weatherField !== 'none' && nextAtMs != null) {
+      lastWeatherHourKey = formatUtcString(Math.round(nextAtMs / 3600_000) * 3600_000).slice(0, 13);
+      void fetchWeatherField({ atTime: nextAt, silent: false });
+    }
     if (state.selectedVesselMmsi) {
+      void selectVessel(state.selectedVesselMmsi, { keepReturnContext: true, openPanel: false });
       void loadSelectedVesselTrack(state.selectedVesselMmsi, { startTime: start, endTime: end, openTray: false });
     }
     if (state.pinnedVessels.length > 0) void refreshPinnedTracks();
     if (state.analysisRect) {
       void fetchAnalysisRectMoment(1);
       void fetchAnalysisRectPeriod(1);
+    }
+    if (state.typhoonVisible && state.selectedTyphoon && state.typhoonIncludeImpact) {
+      void fetchTyphoonScreening({ page: 1, silent: true });
+    }
+    if (state.vesselExposure) {
+      void loadVesselExposure(state.vesselExposure.mmsi, { openTray: false, startTime: start, endTime: end });
     }
   }
 
@@ -2361,6 +2428,289 @@ function createVtsStore() {
     }
   }
 
+  async function fetchTyphoonScreening(opts?: {
+    stormSid?: string;
+    mode?: TyphoonScreenMode;
+    filterMode?: TyphoonFilterMode;
+    maxDistanceNm?: number;
+    page?: number;
+    silent?: boolean;
+  }) {
+    const sid = opts?.stormSid || state.selectedTyphoon?.sid;
+    if (!sid) return;
+    const mode = opts?.mode ?? state.typhoonScreenMode;
+    const filterMode = opts?.filterMode ?? state.typhoonFilterMode;
+    const maxDistanceNm = opts?.maxDistanceNm ?? state.typhoonMaxDistanceNm;
+    const page = Math.max(1, opts?.page ?? state.typhoonScreenPage);
+
+    if (typhoonScreenAbort) typhoonScreenAbort.abort();
+    const controller = new AbortController();
+    typhoonScreenAbort = controller;
+    const seq = ++typhoonScreenSeq;
+
+    patch({
+      typhoonScreenMode: mode,
+      typhoonFilterMode: filterMode,
+      typhoonMaxDistanceNm: maxDistanceNm,
+      typhoonScreenPage: page,
+      typhoonScreenLoading: !opts?.silent,
+      typhoonScreenError: '',
+    });
+
+    const qs = new URLSearchParams({
+      mode,
+      filter_mode: filterMode,
+      max_distance_nm: String(maxDistanceNm),
+      page: String(page),
+      page_size: '15',
+    });
+    if (mode === 'moment') {
+      qs.set('at_time', state.aisAtTime || state.aisMeta?.time_range?.max_time || '');
+      qs.set('max_age_min', String(state.aisMaxAgeMin));
+    } else {
+      if (state.aisWindowStart) qs.set('start_time', state.aisWindowStart);
+      if (state.aisWindowEnd) qs.set('end_time', state.aisWindowEnd);
+      qs.set('gap_minutes', '60');
+    }
+    if (state.aisFilters.shipTypes.length > 0) qs.set('ship_types', state.aisFilters.shipTypes.join(','));
+    if (state.aisFilters.statuses.length > 0) qs.set('statuses', state.aisFilters.statuses.join(','));
+    if (state.aisFilters.minSpeed.trim() && Number.isFinite(Number(state.aisFilters.minSpeed))) {
+      qs.set('min_speed', state.aisFilters.minSpeed.trim());
+    }
+    if (state.aisFilters.maxSpeed.trim() && Number.isFinite(Number(state.aisFilters.maxSpeed))) {
+      qs.set('max_speed', state.aisFilters.maxSpeed.trim());
+    }
+
+    try {
+      const res = await apiGet<TyphoonScreenResponse>(
+        `/api/vts/weather/typhoons/${encodeURIComponent(sid)}/vessels?${qs.toString()}`,
+        { signal: controller.signal },
+      );
+      if (seq !== typhoonScreenSeq) return;
+      patch({
+        typhoonScreenData: res,
+        typhoonScreenPage: res.page,
+        typhoonScreenLoading: false,
+        typhoonScreenError: '',
+        mapContext: state.selectedTyphoon
+          ? {
+              type: 'typhoon',
+              label: `台风 ${state.selectedTyphoon.name} · ${mode === 'moment' ? '当前帧' : '期间'} ${res.total_matched} 船`,
+              payload: {
+                sid: state.selectedTyphoon.sid,
+                name: state.selectedTyphoon.name,
+                screen_mode: mode,
+                filter_mode: filterMode,
+                total_matched: res.total_matched,
+                ring_counts: res.ring_counts,
+                at_time: state.aisAtTime,
+              },
+            }
+          : state.mapContext,
+      });
+    } catch (error) {
+      if (isAbortError(error) || seq !== typhoonScreenSeq) return;
+      patch({
+        typhoonScreenLoading: false,
+        typhoonScreenError: error instanceof Error ? error.message : '查询台风影响船舶失败',
+      });
+    }
+  }
+
+  function setTyphoonIncludeImpact(enabled: boolean) {
+    patch({
+      typhoonIncludeImpact: enabled,
+      ...(!enabled ? { typhoonScreenData: null, typhoonScreenError: '', typhoonDistanceLink: null } : {}),
+    });
+    if (enabled && state.selectedTyphoon) {
+      void fetchTyphoonScreening({ stormSid: state.selectedTyphoon.sid, page: 1 });
+    }
+  }
+
+  function setTyphoonScreenMode(mode: TyphoonScreenMode) {
+    patch({ typhoonScreenMode: mode, typhoonScreenPage: 1, typhoonIncludeImpact: true });
+    if (state.selectedTyphoon) void fetchTyphoonScreening({ mode, page: 1 });
+  }
+
+  function setTyphoonFilterMode(filterMode: TyphoonFilterMode) {
+    patch({ typhoonFilterMode: filterMode, typhoonScreenPage: 1, typhoonIncludeImpact: true });
+    if (state.selectedTyphoon) void fetchTyphoonScreening({ filterMode, page: 1 });
+  }
+
+  function setTyphoonMaxDistanceNm(nm: number) {
+    const clean = Math.max(10, Math.min(600, Math.round(nm)));
+    patch({ typhoonMaxDistanceNm: clean, typhoonScreenPage: 1, typhoonIncludeImpact: true });
+    if (state.selectedTyphoon) void fetchTyphoonScreening({ maxDistanceNm: clean, page: 1 });
+  }
+
+  function setTyphoonScreenPage(page: number) {
+    const clean = Math.max(1, page);
+    patch({ typhoonScreenPage: clean });
+    if (state.selectedTyphoon) void fetchTyphoonScreening({ page: clean });
+  }
+
+  async function loadVesselExposure(
+    mmsiOverride?: string,
+    opts?: { openTray?: boolean; startTime?: string; endTime?: string; stormSid?: string | null },
+  ) {
+    const mmsi = (mmsiOverride || state.selectedVesselMmsi || '').trim();
+    if (!mmsi) return;
+    if (exposureAbort) exposureAbort.abort();
+    const controller = new AbortController();
+    exposureAbort = controller;
+    const seq = ++exposureReqSeq;
+
+    const startTime = opts?.startTime ?? state.aisWindowStart;
+    const endTime = opts?.endTime ?? state.aisWindowEnd;
+    const stormSid =
+      opts?.stormSid !== undefined
+        ? opts.stormSid
+        : state.typhoonVisible && state.selectedTyphoon
+          ? state.selectedTyphoon.sid
+          : null;
+
+    patch({
+      vesselExposureLoading: true,
+      vesselExposureError: '',
+      ...(opts?.openTray ? { bottomTrayOpen: true, bottomTrayTab: 'exposure' } : {}),
+    });
+
+    const qs = new URLSearchParams({ gap_minutes: '30', max_points: '240' });
+    if (startTime) qs.set('start_time', startTime);
+    if (endTime) qs.set('end_time', endTime);
+    if (stormSid) qs.set('storm', stormSid);
+
+    try {
+      const res = await apiGet<VesselExposureResponse>(
+        `/api/vts/weather/vessel-exposure/${encodeURIComponent(mmsi)}?${qs.toString()}`,
+        { signal: controller.signal },
+      );
+      if (seq !== exposureReqSeq) return;
+      patch({
+        vesselExposure: res,
+        vesselExposureLoading: false,
+        vesselExposureError: '',
+        ...(opts?.openTray ? { bottomTrayOpen: true, bottomTrayTab: 'exposure' } : {}),
+      });
+    } catch (error) {
+      if (isAbortError(error) || seq !== exposureReqSeq) return;
+      patch({
+        vesselExposureLoading: false,
+        vesselExposureError: error instanceof Error ? error.message : '计算船舶沿途气象暴露失败',
+      });
+    }
+  }
+
+  async function runVesselExposureCompare(mmsisOverride?: string[]) {
+    const mmsis =
+      mmsisOverride && mmsisOverride.length > 0
+        ? mmsisOverride
+        : state.pinnedVessels.length > 0
+          ? state.pinnedVessels.map((v) => v.mmsi)
+          : (state.typhoonScreenData?.vessels || []).slice(0, 6).map((v) => v.mmsi);
+    if (!mmsis.length) {
+      patch({ toast: '请先收藏至少 1 艘船舶，或在台风筛查中产生候选船舶' });
+      return;
+    }
+    const seq = ++compareReqSeq;
+    patch({ vesselCompareLoading: true, vesselCompareError: '' });
+    try {
+      const res = await api<VesselCompareResponse>('/api/vts/weather/vessels-compare', {
+        mmsis: mmsis.slice(0, 8),
+        start_time: state.aisWindowStart || null,
+        end_time: state.aisWindowEnd || null,
+        storm: state.typhoonVisible && state.selectedTyphoon ? state.selectedTyphoon.sid : null,
+        gap_minutes: 30,
+        wind_threshold_kt: 34.0,
+        swh_threshold_m: 4.0,
+      });
+      if (seq !== compareReqSeq) return;
+      patch({
+        vesselCompare: res,
+        vesselCompareLoading: false,
+        vesselCompareError: '',
+      });
+    } catch (error) {
+      if (seq !== compareReqSeq) return;
+      patch({
+        vesselCompareLoading: false,
+        vesselCompareError: error instanceof Error ? error.message : '多船环境暴露对比失败',
+      });
+    }
+  }
+
+  /** B26: 关键时刻定位还原——暂停回放、跳回精确 UTC 帧、绘制船-台风连线并加载沿途风浪多曲线 */
+  function restoreTyphoonKeyMoment(params: {
+    mmsi: string;
+    aisTime: string;
+    vesselLat: number;
+    vesselLon: number;
+    stormLat: number;
+    stormLon: number;
+    distanceNm: number;
+    r34Ratio?: number | null;
+    quadrant?: string | null;
+    stormObsTime?: string | null;
+    label?: string;
+    loadExposure?: boolean;
+  }) {
+    const targetMs = parseUtcMs(params.aisTime);
+    const curStartMs = parseUtcMs(state.aisWindowStart);
+    const curEndMs = parseUtcMs(state.aisWindowEnd);
+    let nextStart = state.aisWindowStart;
+    let nextEnd = state.aisWindowEnd;
+    if (targetMs != null && (curStartMs == null || curEndMs == null || targetMs < curStartMs || targetMs > curEndMs)) {
+      const w = computeWindowAround(params.aisTime, '48h');
+      nextStart = w.start;
+      nextEnd = w.end;
+    }
+
+    const link: TyphoonDistanceLink = {
+      mmsi: params.mmsi,
+      vesselLat: params.vesselLat,
+      vesselLon: params.vesselLon,
+      stormLat: params.stormLat,
+      stormLon: params.stormLon,
+      distanceNm: params.distanceNm,
+      r34Ratio: params.r34Ratio ?? null,
+      quadrant: params.quadrant ?? null,
+      label: params.label || '关键时刻',
+      timeUtc: params.aisTime,
+      stormObsTime: params.stormObsTime ?? null,
+    };
+
+    const bounds = boundsOfCoords([
+      [params.vesselLon, params.vesselLat],
+      [params.stormLon, params.stormLat],
+    ]);
+
+    patch({
+      aisPlaybackPlaying: false,
+      typhoonVisible: true,
+      aisAtTime: params.aisTime,
+      aisWindowStart: nextStart,
+      aisWindowEnd: nextEnd,
+      typhoonDistanceLink: link,
+      selectedVesselMmsi: params.mmsi,
+      ...(bounds ? { flyTo: nextFly({ bounds }) } : {}),
+      toast: `已还原 ${params.mmsi} 的${link.label}（${params.aisTime.slice(5, 19)} UTC · 距台风中心 ${params.distanceNm.toFixed(1)} nm）`,
+    });
+    schedulePersist();
+
+    void fetchAisSnapshot({ page: 1, silent: true });
+    if (state.weatherField !== 'none' && targetMs != null) {
+      lastWeatherHourKey = formatUtcString(Math.round(targetMs / 3600_000) * 3600_000).slice(0, 13);
+      void fetchWeatherField({ atTime: params.aisTime, silent: true });
+    }
+    void selectVessel(params.mmsi, { flyIfPresent: false, openPanel: false, loadTrack: true, keepReturnContext: true });
+    if (state.typhoonIncludeImpact && state.typhoonScreenMode === 'moment') {
+      void fetchTyphoonScreening({ page: 1, silent: true });
+    }
+    if (params.loadExposure !== false) {
+      void loadVesselExposure(params.mmsi, { openTray: true, startTime: nextStart, endTime: nextEnd });
+    }
+  }
+
   async function loadTyphoonDetail(
     storm: string,
     includeImpact = state.typhoonIncludeImpact,
@@ -2372,49 +2722,61 @@ function createVtsStore() {
       typhoonLoading: true,
       typhoonError: '',
       typhoonIncludeImpact: includeImpact,
+      typhoonDistanceLink: null,
       ...(optimistic ? { selectedTyphoon: optimistic } : {}),
     });
     try {
-      const qs = includeImpact ? '?include_impact=true&max_distance_nm=200&limit=60' : '';
       const res = await apiGet<{
         storm: TyphoonSummary;
         track: TyphoonTrackPoint[];
-        impact?: { closest_vessels?: AisVessel[] } | null;
-      }>(`/api/vts/weather/typhoons/${encodeURIComponent(storm)}${qs}`);
+        ais_linked?: boolean;
+        overlap_window?: { start: string; end: string } | null;
+      }>(`/api/vts/weather/typhoons/${encodeURIComponent(storm)}`);
       if (reqId !== typhoonReqSeq) return;
       const track = res.track || [];
       const bounds = boundsOfCoords(track.map((p) => [p.lon, p.lat] as [number, number]));
-      const impactVessels = (res.impact?.closest_vessels || []).filter((v) =>
-        Number.isFinite(Number(v.lat ?? v.avg_lat)),
-      );
+      const mergedStorm: TyphoonSummary = {
+        ...res.storm,
+        ais_linked: res.ais_linked ?? res.storm.ais_linked,
+        overlap_window: res.overlap_window ?? res.storm.overlap_window,
+      };
       patch({
         typhoonVisible: true,
-        selectedTyphoon: res.storm,
+        selectedTyphoon: mergedStorm,
         typhoonTrack: track,
-        typhoonImpactVessels: impactVessels,
+        typhoonImpactVessels: [],
+        typhoonScreenData: null,
+        typhoonScreenPage: 1,
+        typhoonScreenError: '',
         typhoonLoading: false,
         typhoonError: '',
         mapContext: {
           type: 'typhoon',
-          label: `台风 ${res.storm.name}${impactVessels.length ? ` · 影响 ${impactVessels.length} 船` : ''}`,
+          label: `台风 ${mergedStorm.name}`,
           payload: {
-            sid: res.storm.sid,
-            name: res.storm.name,
-            peak_wind_kt: res.storm.peak_wind_kt,
-            min_pres_hpa: res.storm.min_pres_hpa,
-            start_time: res.storm.start_time,
-            end_time: res.storm.end_time,
-            impacted_vessel_count: impactVessels.length,
+            sid: mergedStorm.sid,
+            name: mergedStorm.name,
+            peak_wind_kt: mergedStorm.peak_wind_kt,
+            min_pres_hpa: mergedStorm.min_pres_hpa,
+            start_time: mergedStorm.start_time,
+            end_time: mergedStorm.end_time,
+            ais_linked: mergedStorm.ais_linked,
           },
         },
         ...(opts?.fitBounds && bounds ? { flyTo: nextFly({ bounds }) } : {}),
       });
+      if (includeImpact) {
+        void fetchTyphoonScreening({ stormSid: mergedStorm.sid, page: 1 });
+      }
+      if (state.vesselExposure) {
+        void loadVesselExposure(state.vesselExposure.mmsi, { openTray: false, stormSid: mergedStorm.sid });
+      }
     } catch (error) {
       if (reqId !== typhoonReqSeq) return;
-      // 加载失败绝不保留旧台风路径挂在新标题下
       patch({
         typhoonTrack: [],
         typhoonImpactVessels: [],
+        typhoonScreenData: null,
         typhoonLoading: false,
         typhoonError: error instanceof Error ? error.message : '加载台风详情失败',
       });
@@ -2428,10 +2790,13 @@ function createVtsStore() {
   }
 
   function setTyphoonVisible(visible: boolean) {
-    patch({ typhoonVisible: visible });
+    patch({
+      typhoonVisible: visible,
+      ...(!visible ? { typhoonDistanceLink: null } : {}),
+    });
   }
 
-  /** B11/B12: 将全局 UTC 时间轴对齐至当前台风（优先对齐 2023 AIS/ERA5 重合窗口，或完整生命史） */
+  /** B11/B12: 将全局 UTC 时间轴对齐至当前台风，并统一刷新快照、风场、选船详情/轨迹、分析选区与台风筛查 */
   function syncTimelineToTyphoon(opts?: { atPeak?: boolean; play?: boolean }) {
     const track = state.typhoonTrack;
     const storm = state.selectedTyphoon;
@@ -2441,7 +2806,6 @@ function createVtsStore() {
     const lastMs = parseUtcMs(track[track.length - 1].obs_time);
     if (firstMs == null || lastMs == null) return;
 
-    // 计算峰值时刻
     let peakPt = track[0];
     let peakWind = -1;
     for (const p of track) {
@@ -2453,7 +2817,8 @@ function createVtsStore() {
 
     const aisMinMs = parseUtcMs(state.aisMeta?.time_range?.min_time);
     const aisMaxMs = parseUtcMs(state.aisMeta?.time_range?.max_time);
-    const overlapsAis = aisMinMs != null && aisMaxMs != null && firstMs <= aisMaxMs && lastMs >= aisMinMs;
+    const overlapsAis =
+      Boolean(storm.ais_linked) && aisMinMs != null && aisMaxMs != null && firstMs <= aisMaxMs && lastMs >= aisMinMs;
 
     let winStart = formatUtcString(firstMs);
     let winEnd = formatUtcString(lastMs);
@@ -2474,6 +2839,7 @@ function createVtsStore() {
       }
     }
 
+    const targetMs = parseUtcMs(targetAt);
     patch({
       typhoonVisible: true,
       aisWindowPreset: 'custom',
@@ -2487,11 +2853,27 @@ function createVtsStore() {
         ? `已将时间轴同步至台风 ${storm.name}（与 AIS/ERA5 同步联动）`
         : `已将时间轴同步至台风 ${storm.name} 完整生命史（${storm.start_time.slice(0, 10)} ~ ${storm.end_time.slice(0, 10)} UTC）`,
     });
+    schedulePersist();
     void fetchAisSnapshot({ page: 1, silent: true });
-    if (state.weatherField !== 'none') {
+    if (state.weatherField !== 'none' && targetMs != null) {
+      lastWeatherHourKey = formatUtcString(Math.round(targetMs / 3600_000) * 3600_000).slice(0, 13);
       void fetchWeatherField({ atTime: targetAt, silent: true });
     }
+    if (state.selectedVesselMmsi) {
+      void selectVessel(state.selectedVesselMmsi, { keepReturnContext: true, openPanel: false });
+      void loadSelectedVesselTrack(state.selectedVesselMmsi, { startTime: winStart, endTime: winEnd, openTray: false });
+    }
     if (state.pinnedVessels.length > 0) void refreshPinnedTracks();
+    if (state.analysisRect) {
+      void fetchAnalysisRectMoment(1);
+      void fetchAnalysisRectPeriod(1);
+    }
+    if (state.typhoonIncludeImpact) {
+      void fetchTyphoonScreening({ stormSid: storm.sid, page: 1, silent: true });
+    }
+    if (state.vesselExposure) {
+      void loadVesselExposure(state.vesselExposure.mmsi, { openTray: false, startTime: winStart, endTime: winEnd, stormSid: storm.sid });
+    }
   }
 
   // =========================================================================
@@ -2719,7 +3101,22 @@ function createVtsStore() {
     setTimelineProgress: (p: number) => patch({ timelineProgress: Math.max(0, Math.min(1, p)) }),
     setTimelinePlaying: (timelinePlaying: boolean) => patch({ timelinePlaying }),
     setTimelineSpeed: (timelineSpeed: number) => patch({ timelineSpeed }),
-    setAisPlaybackPlaying: (aisPlaybackPlaying: boolean) => patch({ aisPlaybackPlaying }),
+    setAisPlaybackPlaying: (aisPlaybackPlaying: boolean) => {
+      const wasPlaying = state.aisPlaybackPlaying;
+      patch({ aisPlaybackPlaying });
+      // A07: 暂停回放时强制同步最终帧快照、气象、船卡及当前帧台风筛查，确保画面 100% 一致
+      if (wasPlaying && !aisPlaybackPlaying && state.aisAtTime) {
+        void fetchAisSnapshot({ page: 1, silent: true });
+        if (state.weatherField !== 'none') void fetchWeatherField({ atTime: state.aisAtTime, silent: true });
+        if (state.selectedVesselMmsi) {
+          void selectVessel(state.selectedVesselMmsi, { keepReturnContext: true, openPanel: false });
+        }
+        if (state.analysisRect) void fetchAnalysisRectMoment(state.analysisRect.momentPage);
+        if (state.typhoonVisible && state.selectedTyphoon && state.typhoonIncludeImpact && state.typhoonScreenMode === 'moment') {
+          void fetchTyphoonScreening({ page: 1, silent: true });
+        }
+      }
+    },
     setAisPlaybackSpeed: (aisPlaybackSpeed: number) => patch({ aisPlaybackSpeed }),
     setAisLayerVisible: (aisLayerVisible: boolean) => {
       patch({ aisLayerVisible });
@@ -2974,6 +3371,18 @@ function createVtsStore() {
     flyToSelectedTyphoon,
     setTyphoonVisible,
     syncTimelineToTyphoon,
+    fetchTyphoonScreening,
+    setTyphoonIncludeImpact,
+    setTyphoonScreenMode,
+    setTyphoonFilterMode,
+    setTyphoonMaxDistanceNm,
+    setTyphoonScreenPage,
+    setTyphoonDistanceLink: (typhoonDistanceLink: TyphoonDistanceLink | null) => patch({ typhoonDistanceLink }),
+    restoreTyphoonKeyMoment,
+    loadVesselExposure,
+    runVesselExposureCompare,
+    clearVesselCompare: () => patch({ vesselCompare: null, vesselCompareError: '' }),
+    setTrackHoverTimeUtc: (trackHoverTimeUtc: string | null) => patch({ trackHoverTimeUtc }),
     fetchWeatherField,
     setWeatherField,
     setWeatherArrowsVisible,

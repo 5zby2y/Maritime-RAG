@@ -43,7 +43,7 @@ export type LayerToggleKey =
   | 'aids'
   | 's102frame';
 
-export type BottomTrayTab = 'profile' | 'timeline' | 'speed' | 'typhoon';
+export type BottomTrayTab = 'profile' | 'timeline' | 'speed' | 'typhoon' | 'exposure';
 
 export type Era5FieldMode = 'none' | 'wind' | 'wave' | 'swell';
 export type WindUnit = 'kt' | 'ms' | 'bft';
@@ -635,7 +635,237 @@ export interface TyphoonSummary {
   peak_wind_kt?: number;
   min_pres_hpa?: number;
   max_r34_nm?: number;
+  min_lon?: number;
+  max_lon?: number;
+  min_lat?: number;
+  max_lat?: number;
   ais_linked?: boolean;
+  overlap_window?: { start: string; end: string } | null;
+}
+
+export type TyphoonScreenMode = 'moment' | 'period';
+export type TyphoonFilterMode = 'r34' | 'r50' | 'r64' | 'radius';
+export type TyphoonScreenStatus = 'ok' | 'zero_hits' | 'outside_lifecycle' | 'outside_coverage';
+
+export interface TyphoonRingCounts {
+  inside_r64: number;
+  inside_r50: number;
+  inside_r34: number;
+  within_radius: number;
+  insufficient_radii: number;
+}
+
+export interface TyphoonScreenMapVessel {
+  mmsi: string;
+  lat: number;
+  lon: number;
+  distance_nm: number;
+  ring_status: string;
+  r34_ratio?: number | null;
+  report_time?: string | null;
+  storm_obs_time?: string | null;
+  storm_lat?: number;
+  storm_lon?: number;
+}
+
+export interface TyphoonScreenVessel {
+  mmsi: string;
+  ship_class?: string | null;
+  destination?: string | null;
+  lat: number;
+  lon: number;
+  // 当前帧字段
+  speed?: number | null;
+  course?: number | null;
+  status?: string | null;
+  draught?: number | null;
+  report_time?: string | null;
+  age_sec?: number | null;
+  storm_obs_time?: string | null;
+  storm_lat?: number;
+  storm_lon?: number;
+  distance_nm?: number;
+  bearing_deg?: number;
+  quadrant?: string;
+  r34_nm?: number | null;
+  r50_nm?: number | null;
+  r64_nm?: number | null;
+  r34_ratio?: number | null;
+  ring_status?: string;
+  // 期间去重字段
+  point_count?: number;
+  first_seen?: string;
+  last_seen?: string;
+  avg_speed?: number | null;
+  closest_distance_nm?: number;
+  closest_ais_time?: string;
+  closest_lat?: number;
+  closest_lon?: number;
+  closest_speed?: number | null;
+  closest_course?: number | null;
+  closest_status?: string | null;
+  closest_storm_obs_time?: string;
+  closest_storm_lat?: number;
+  closest_storm_lon?: number;
+  closest_bearing_deg?: number;
+  closest_quadrant?: string;
+  closest_r34_nm?: number | null;
+  closest_r34_ratio?: number | null;
+  closest_ring_status?: string;
+  min_r34_ratio?: number | null;
+  min_r34_ratio_time?: string | null;
+  min_r34_ratio_dist_nm?: number | null;
+  min_r34_ratio_lat?: number | null;
+  min_r34_ratio_lon?: number | null;
+  min_r34_ratio_storm_obs_time?: string | null;
+  min_r34_ratio_storm_lat?: number | null;
+  min_r34_ratio_storm_lon?: number | null;
+  min_r34_ratio_quadrant?: string | null;
+  observed_hours?: number;
+  unknown_gap_hours?: number;
+  r34_exposure_hours?: number;
+  r50_exposure_hours?: number;
+  r64_exposure_hours?: number;
+  insufficient_radii_hours?: number;
+}
+
+export interface TyphoonScreenResponse {
+  timezone: string;
+  mode: TyphoonScreenMode;
+  status: TyphoonScreenStatus;
+  message?: string | null;
+  storm: TyphoonSummary;
+  at_time?: string;
+  storm_frame?: TyphoonTrackPoint | null;
+  time_window?: { start_time: string | null; end_time: string | null };
+  ais_time_range?: { min_time?: string | null; max_time?: string | null };
+  filter_mode: TyphoonFilterMode;
+  max_distance_nm: number;
+  gap_minutes?: number;
+  ring_counts: TyphoonRingCounts;
+  total_matched: number;
+  returned_count: number;
+  page: number;
+  page_size: number;
+  total_pages: number;
+  vessels: TyphoonScreenVessel[];
+  map_vessels: TyphoonScreenMapVessel[];
+}
+
+export interface TyphoonDistanceLink {
+  mmsi: string;
+  vesselLat: number;
+  vesselLon: number;
+  stormLat: number;
+  stormLon: number;
+  distanceNm: number;
+  r34Ratio?: number | null;
+  quadrant?: string | null;
+  label: string;
+  timeUtc: string;
+  stormObsTime?: string | null;
+}
+
+export interface VesselExposurePoint {
+  time_utc: string;
+  era5_time: string | null;
+  lat: number;
+  lon: number;
+  speed: number | null;
+  course: number | null;
+  segment_id: number;
+  wind_speed_kt: number | null;
+  wind_speed_ms: number | null;
+  wind_dir_deg: number | null;
+  beaufort: number | null;
+  pressure_hpa: number | null;
+  swh_m: number | null;
+  swell_height_m: number | null;
+  swell_dir_deg: number | null;
+  weather_quality: string;
+  typhoon_dist_nm: number | null;
+  typhoon_obs_time: string | null;
+  typhoon_lat: number | null;
+  typhoon_lon: number | null;
+  typhoon_bearing_deg: number | null;
+  typhoon_quadrant: string | null;
+  typhoon_r34_nm: number | null;
+  r34_ratio: number | null;
+  ring_status: string | null;
+}
+
+export interface VesselExposureSummary {
+  point_count: number;
+  observed_hours: number;
+  unknown_gap_hours: number;
+  gap_count: number;
+  wind_threshold_kt: number;
+  swh_threshold_m: number;
+  weather_valid_points: number;
+  weather_missing_ratio: number;
+  wave_missing_ratio: number;
+  max_wind_kt: number | null;
+  max_wind_time: string | null;
+  mean_wind_kt: number | null;
+  wind_exceed_hours: number;
+  max_swh_m: number | null;
+  max_swh_time: string | null;
+  mean_swh_m: number | null;
+  swh_exceed_hours: number;
+  max_swell_m: number | null;
+  min_pressure_hpa: number | null;
+  min_typhoon_dist_nm: number | null;
+  min_typhoon_dist_time: string | null;
+  min_typhoon_dist_lat: number | null;
+  min_typhoon_dist_lon: number | null;
+  min_typhoon_storm_obs_time: string | null;
+  min_typhoon_storm_lat: number | null;
+  min_typhoon_storm_lon: number | null;
+  min_r34_ratio: number | null;
+  min_r34_ratio_time: string | null;
+  min_r34_ratio_dist_nm: number | null;
+  min_r34_ratio_lat: number | null;
+  min_r34_ratio_lon: number | null;
+  min_r34_ratio_storm_obs_time: string | null;
+  min_r34_ratio_storm_lat: number | null;
+  min_r34_ratio_storm_lon: number | null;
+  r34_exposure_hours: number;
+  r50_exposure_hours: number;
+  r64_exposure_hours: number;
+  insufficient_radii_hours: number;
+}
+
+export interface VesselExposureResponse {
+  timezone: string;
+  mmsi: string;
+  ship_class?: string | null;
+  start_time?: string | null;
+  end_time?: string | null;
+  gap_minutes: number;
+  gaps: AisTrackGap[];
+  total_distance_nm?: number | null;
+  speed_stats?: { min: number | null; max: number | null; avg: number | null };
+  storm?: TyphoonSummary | null;
+  exposure: VesselExposureSummary;
+  series: VesselExposurePoint[];
+}
+
+export interface VesselCompareItem extends VesselExposureSummary {
+  mmsi: string;
+  ship_class?: string | null;
+  total_distance_nm?: number | null;
+  avg_speed_kn?: number | null;
+  max_speed_kn?: number | null;
+}
+
+export interface VesselCompareResponse {
+  timezone: string;
+  storm?: TyphoonSummary | null;
+  time_window: { start_time: string | null; end_time: string | null };
+  gap_minutes: number;
+  wind_threshold_kt: number;
+  swh_threshold_m: number;
+  vessels: VesselCompareItem[];
 }
 
 export interface TyphoonTrackPoint {

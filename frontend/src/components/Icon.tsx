@@ -38,6 +38,7 @@ const paths: Record<string, string> = {
   stepForward: 'M18 6v12M6 6l9 6-9 6V6Z',
   arrowLeft: 'M19 12H5m0 0 6-6m-6 6 6 6',
   calendar: 'M7 3v3m10-3v3M4 9h16M5 5h14a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1Z',
+  wind: 'M3 8h11a3 3 0 1 0-3-3M3 12h15a3 3 0 1 1-3 3M3 16h8a2.5 2.5 0 1 1-2.5 2.5',
 };
 
 export default function Icon({ name }: { name: string }) {

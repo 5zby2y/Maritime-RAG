@@ -229,21 +229,44 @@ export function findNearestTyphoonPointAtUtc(
   targetMs: number,
 ): { point: TyphoonTrackPoint; index: number } | null {
   if (!track.length) return null;
+  let firstMs = Infinity;
+  let lastMs = -Infinity;
   let bestIdx = -1;
   let bestDiff = Infinity;
   for (let i = 0; i < track.length; i++) {
     const ms = parseUtcMs(track[i].obs_time);
     if (ms == null) continue;
+    if (ms < firstMs) firstMs = ms;
+    if (ms > lastMs) lastMs = ms;
     const diff = Math.abs(ms - targetMs);
-    if (diff < bestDiff) {
+    // 严格在差异更小时更新（并列取更早观测帧，与后端一致）
+    if (diff < bestDiff - 1) {
       bestDiff = diff;
       bestIdx = i;
     }
   }
-  // 仅当目标时间在台风生命周期附近（±18 小时内）才同步高亮节点
-  if (bestIdx < 0 || bestDiff > 18 * 3600 * 1000) return null;
+  const edgePadMs = 3 * 3600 * 1000;
+  const maxDeltaMs = 6 * 3600 * 1000;
+  if (
+    bestIdx < 0 ||
+    !Number.isFinite(firstMs) ||
+    targetMs < firstMs - edgePadMs ||
+    targetMs > lastMs + edgePadMs ||
+    bestDiff > maxDeltaMs
+  ) {
+    return null;
+  }
   return { point: track[bestIdx], index: bestIdx };
 }
+
+export const RING_STATUS_META: Record<string, { label: string; color: string }> = {
+  inside_r64: { label: 'R64 圈内', color: '#9333ea' },
+  inside_r50: { label: 'R50 圈内', color: '#dc2626' },
+  inside_r34: { label: 'R34 圈内', color: '#ea580c' },
+  outside: { label: '风圈外', color: '#0f766e' },
+  insufficient_radii: { label: '风圈缺测', color: '#64748b' },
+  outside_lifecycle: { label: '台风期外', color: '#94a3b8' },
+};
 
 export const SHIP_TYPE_LABELS: Record<TargetShipType, string> = {
   fishing: '渔船',

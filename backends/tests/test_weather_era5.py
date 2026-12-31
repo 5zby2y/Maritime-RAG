@@ -200,3 +200,227 @@ def test_typhoon_search_and_vts_weather_http_endpoints(tmp_path: Path) -> None:
     r_wp_2024 = client.get("/api/vts/weather/typhoons", params={"basin": "WP", "year": 2024})
     assert r_wp_2024.status_code == 200
     assert [t["name"] for t in r_wp_2024.json()["typhoons"]] == ["KONG-REY"]
+
+
+def _create_round2b_synthetic_fixture(tmp_path: Path) -> tuple[Path, Path]:
+    """构造 Round 2B 全面回归夹具：多于 60 艘船、跨帧移出风圈、最近距离与最小 R34 比分离、2 小时缺报与零半径风圈。"""
+    weather_dir = _create_synthetic_weather_dir(tmp_path)
+    # 覆写台风 Parquet：增加 06:00/12:00 半径差异以及一条 2023-07 东太平洋非重合台风用于验证真实空间交集
+    ty_parquet = weather_dir / "typhoon" / "typhoons_test.parquet"
+    conn = duckdb.connect(":memory:")
+    conn.execute(
+        """
+        CREATE TABLE ty_tmp (
+            sid VARCHAR, name VARCHAR, basin VARCHAR, obs_time TIMESTAMP,
+            lat DOUBLE, lon DOUBLE, max_wind_kt DOUBLE, min_pres_hpa DOUBLE,
+            storm_speed_kt DOUBLE, storm_dir_deg DOUBLE,
+            r34_ne DOUBLE, r34_se DOUBLE, r34_sw DOUBLE, r34_nw DOUBLE,
+            r50_ne DOUBLE, r50_se DOUBLE, r50_sw DOUBLE, r50_nw DOUBLE,
+            r64_ne DOUBLE, r64_se DOUBLE, r64_sw DOUBLE, r64_nw DOUBLE
+        )
+        """
+    )
+    conn.executemany(
+        "INSERT INTO ty_tmp VALUES (?, ?, ?, CAST(? AS TIMESTAMP), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            # 06:00 DOKSURI 在 (24.0N, 119.5E), NE R34=100nm, SE R34=0(测试零半径缺测), NW R34=120nm
+            ("2023201N14135", "DOKSURI", "WP", "2023-07-27 06:00:00", 24.0, 119.5, 90.0, 950.0, 10.0, 330.0, 100.0, 0.0, 120.0, 120.0, 50.0, 0.0, 60.0, 60.0, 25.0, 0.0, 30.0, 30.0),
+            # 12:00 DOKSURI 在 (24.0N, 119.5E), NE R34 扩张到 220nm（使 Ship Y 在 12:00 距离更远但 R34 比更小！）
+            ("2023201N14135", "DOKSURI", "WP", "2023-07-27 12:00:00", 24.0, 119.5, 100.0, 940.0, 11.0, 330.0, 220.0, 120.0, 120.0, 120.0, 90.0, 60.0, 60.0, 60.0, 45.0, 30.0, 30.0, 30.0),
+            # 同在 2023-07 但位于东太平洋 (-108E) 的风暴：时间重合但空间不重合 -> ais_linked 必须为 False!
+            ("2023202N15252", "CALVIN", "EP", "2023-07-27 06:00:00", 15.0, -108.0, 75.0, 980.0, 12.0, 280.0, 100.0, 90.0, 80.0, 90.0, None, None, None, None, None, None, None, None),
+        ],
+    )
+    conn.execute(f"COPY ty_tmp TO '{ty_parquet.as_posix()}' (FORMAT PARQUET)")
+
+    ais_dir = tmp_path / "ais_r2b" / "2023" / "07"
+    ais_dir.mkdir(parents=True, exist_ok=True)
+    ais_parquet = ais_dir / "ais_2023_07.parquet"
+
+    rows: list[tuple[object, ...]] = [
+        # Ship X (413900001): 06:05 在台风中心附近 (dist=0nm, R64内)，12:00 已远航至 (26.0N, 124.0E) (>260nm, 在 R34 外)
+        (413900001, "2023-07-27 06:05:00", 119.50, 24.00, 14.0, 70.0, "机动船在航", 8.0, "KAOHSIUNG", "Container", "Open_Sea", "Open_Sea"),
+        (413900001, "2023-07-27 12:00:00", 124.00, 26.00, 15.0, 70.0, "机动船在航", 8.0, "KAOHSIUNG", "Container", "Open_Sea", "Open_Sea"),
+        # Ship Y (413900002): NE 象限 —— 06:00 距 ~85nm (R34=100 -> ratio=0.85)，12:00 距 ~96nm (R34=220 -> ratio=0.44)
+        # 且 11:00 -> 11:20 正常 (20m), 11:20 -> 13:20 缺报 2 小时 (gap_minutes=30 绝不计入暴露) -> 13:20
+        (413900002, "2023-07-27 06:00:00", 120.50, 25.00, 12.0, 45.0, "机动船在航", 9.0, "XIAMEN", "Tanker", "Open_Sea", "Open_Sea"),
+        (413900002, "2023-07-27 11:00:00", 120.70, 25.10, 11.0, 45.0, "机动船在航", 9.0, "XIAMEN", "Tanker", "Open_Sea", "Open_Sea"),
+        (413900002, "2023-07-27 11:20:00", 120.72, 25.12, 10.5, 45.0, "机动船在航", 9.0, "XIAMEN", "Tanker", "Open_Sea", "Open_Sea"),
+        (413900002, "2023-07-27 12:00:00", 120.75, 25.15, 10.0, 45.0, "机动船在航", 9.0, "XIAMEN", "Tanker", "Open_Sea", "Open_Sea"),
+        # Ship Z (413900003): 位于 SE 象限 (23.5N, 120.0E)，06:00 时 SE r34=0 -> 必须标记 insufficient_radii 且 r34_ratio=None
+        (413900003, "2023-07-27 06:00:00", 120.00, 23.50, 9.0, 135.0, "机动船在航", 7.0, "SHANTOU", "Bulk", "Open_Sea", "Open_Sea"),
+    ]
+    # 再构造 62 艘位于 R34 内的船舶（11:55 UTC），验证全量去重计数 > 60 且分页完整不截断
+    for i in range(62):
+        mmsi = 413910000 + i
+        lon = 119.6 + (i % 10) * 0.08
+        lat = 24.1 + (i // 10) * 0.08
+        rows.append(
+            (mmsi, "2023-07-27 11:55:00", lon, lat, 11.0, 80.0, "机动船在航", 7.5, "XIAMEN", "Container", "Open_Sea", "Open_Sea")
+        )
+
+    conn.execute(
+        """
+        CREATE TABLE ais_tmp (
+            mmsi BIGINT, updatetime TIMESTAMP, lon DOUBLE, lat DOUBLE,
+            speed DOUBLE, course DOUBLE, status VARCHAR, draught DOUBLE,
+            destination VARCHAR, ship_class VARCHAR, matched_port VARCHAR, port_event VARCHAR
+        )
+        """
+    )
+    conn.executemany(
+        "INSERT INTO ais_tmp VALUES (?, CAST(? AS TIMESTAMP), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        rows,
+    )
+    conn.execute(f"COPY ais_tmp TO '{ais_parquet.as_posix()}' (FORMAT PARQUET)")
+    conn.close()
+    return weather_dir, tmp_path / "ais_r2b"
+
+
+def test_typhoon_screening_moment_vs_period_over_60_and_spatiotemporal_link(tmp_path: Path) -> None:
+    """回归核查：当前帧/期间分模式、>60艘不截断分页、最近距离与最小R34比分离、超期/缺数据显式状态及真实时空交集。"""
+    from backends.app.repository.ais_repo import AISRepository
+
+    weather_dir, ais_dir = _create_round2b_synthetic_fixture(tmp_path)
+    ais_repo = AISRepository(ais_dir)
+    weather_repo = WeatherRepository(weather_dir, ais_data_dir=ais_dir)
+
+    app = FastAPI()
+    app.state.container = AppContainer(settings=Settings(), ais_repo=ais_repo, weather_repo=weather_repo)
+    install_exception_handlers(app)
+    app.include_router(vts_controller.router)
+    client = TestClient(app)
+
+    # 1. 真实时空交集：同在 2023-07 的东太平洋风暴 CALVIN 不得误标 ais_linked=True
+    r_list = client.get("/api/vts/weather/typhoons", params={"basin": "ALL", "year": 2023})
+    assert r_list.status_code == 200
+    by_name = {t["name"]: t for t in r_list.json()["typhoons"]}
+    assert by_name["DOKSURI"]["ais_linked"] is True
+    assert by_name["CALVIN"]["ais_linked"] is False
+
+    # 2. B20 当前帧 12:00 R34 选船：Ship X 在 12:00 已移出 R34，不得混用 06:05 旧位置；总数 63 艘 (>60) 支持分页
+    r_m1 = client.get(
+        "/api/vts/weather/typhoons/DOKSURI/vessels",
+        params={"mode": "moment", "at_time": "2023-07-27 12:00:00", "filter_mode": "r34", "page": 1, "page_size": 20},
+    )
+    assert r_m1.status_code == 200
+    m1 = r_m1.json()
+    assert m1["status"] == "ok"
+    assert m1["total_matched"] == 63  # 62 艘 + Ship Y (Ship X 在 12:00 已在 R34 外)
+    assert m1["returned_count"] == 20
+    assert m1["total_pages"] == 4
+    all_moment_mmsis = {v["mmsi"] for v in m1["map_vessels"]}
+    assert "413900001" not in all_moment_mmsis
+    assert "413900002" in all_moment_mmsis
+
+    # 第 4 页应返回剩余 3 艘
+    r_m4 = client.get(
+        "/api/vts/weather/typhoons/DOKSURI/vessels",
+        params={"mode": "moment", "at_time": "2023-07-27 12:00:00", "filter_mode": "r34", "page": 4, "page_size": 20},
+    )
+    assert r_m4.status_code == 200 and r_m4.json()["returned_count"] == 3
+
+    # 3. 06:00 帧验证 SE 零半径 -> Ship Z 必须被标为 insufficient_radii（绝不误算为圈内或除以零）
+    r_m06 = client.get(
+        "/api/vts/weather/typhoons/DOKSURI/vessels",
+        params={"mode": "moment", "at_time": "2023-07-27 06:05:00", "filter_mode": "radius", "max_distance_nm": 200},
+    )
+    assert r_m06.status_code == 200
+    m06_by_mmsi = {v["mmsi"]: v for v in r_m06.json()["vessels"]}
+    assert m06_by_mmsi["413900003"]["ring_status"] == "insufficient_radii"
+    assert m06_by_mmsi["413900003"]["r34_ratio"] is None
+
+    # 4. 超出台风生命周期必须返回显式 outside_lifecycle 状态
+    r_out = client.get(
+        "/api/vts/weather/typhoons/DOKSURI/vessels",
+        params={"mode": "moment", "at_time": "2023-07-30 12:00:00", "filter_mode": "r34"},
+    )
+    assert r_out.status_code == 200 and r_out.json()["status"] == "outside_lifecycle"
+
+    # 5. B21/B23/B24 期间去重筛查：包含 Ship X (06:05 命中) + Ship Y + 62 艘 = 64 艘，且 Ship Y 的最近距离帧与最小 R34 比帧分别记录！
+    r_p = client.get(
+        "/api/vts/weather/typhoons/DOKSURI/vessels",
+        params={
+            "mode": "period",
+            "filter_mode": "r34",
+            "start_time": "2023-07-27 05:00:00",
+            "end_time": "2023-07-27 13:00:00",
+            "gap_minutes": 30,
+            "page": 1,
+            "page_size": 100,
+        },
+    )
+    assert r_p.status_code == 200
+    pdata = r_p.json()
+    assert pdata["status"] == "ok"
+    assert pdata["total_matched"] == 64
+    p_by_mmsi = {v["mmsi"]: v for v in pdata["vessels"]}
+    assert p_by_mmsi["413900001"]["closest_ais_time"] == "2023-07-27 06:05:00"
+    assert p_by_mmsi["413900001"]["closest_distance_nm"] == 0.0
+
+    # Ship Y: 06:00 距离最近，11:00 匹配 12:00 扩张风圈 (R34=220nm) 且距离小于 12:00 -> 最小 R34 比在 11:00，两个关键帧不同！
+    ship_y = p_by_mmsi["413900002"]
+    assert ship_y["closest_ais_time"] == "2023-07-27 06:00:00"
+    assert ship_y["min_r34_ratio_time"] == "2023-07-27 11:00:00"
+    assert ship_y["min_r34_ratio"] < ship_y["closest_r34_ratio"]
+    # Ship Y 在 06:00->11:00 (5h gap > 30m) 和 11:20->12:00 (40m > 30m) 均为缺报未知，仅 11:00->11:20 (20m = 0.33h) 计入有效暴露！
+    assert abs(ship_y["observed_hours"] - 0.33) <= 0.02
+    assert abs(ship_y["r34_exposure_hours"] - 0.33) <= 0.02
+    assert ship_y["unknown_gap_hours"] >= 5.5
+
+
+def test_along_track_weather_exposure_gaps_and_multi_vessel_compare(tmp_path: Path) -> None:
+    """验证 B13-B19 单船沿途风浪/台风暴露（含缺报不累计）与 B25 多船暴露对比。"""
+    from backends.app.repository.ais_repo import AISRepository
+
+    weather_dir, ais_dir = _create_round2b_synthetic_fixture(tmp_path)
+    ais_repo = AISRepository(ais_dir)
+    weather_repo = WeatherRepository(weather_dir, ais_data_dir=ais_dir)
+
+    app = FastAPI()
+    app.state.container = AppContainer(settings=Settings(), ais_repo=ais_repo, weather_repo=weather_repo)
+    install_exception_handlers(app)
+    app.include_router(vts_controller.router)
+    client = TestClient(app)
+
+    # B13-B19: Ship Y 沿途气象与杜苏芮距离/风圈比
+    r_exp = client.get(
+        "/api/vts/weather/vessel-exposure/413900002",
+        params={
+            "start_time": "2023-07-27 05:00:00",
+            "end_time": "2023-07-27 13:00:00",
+            "storm": "DOKSURI",
+            "gap_minutes": 30,
+        },
+    )
+    assert r_exp.status_code == 200
+    exp_body = r_exp.json()
+    assert len(exp_body["series"]) == 4
+    exp_sum = exp_body["exposure"]
+    assert exp_sum["max_wind_kt"] is not None and abs(exp_sum["max_wind_kt"] - 19.44) < 0.1
+    assert exp_sum["max_swh_m"] == 3.2
+    assert exp_sum["max_swell_m"] == 1.8
+    assert exp_sum["min_typhoon_dist_time"] == "2023-07-27 06:00:00"
+    assert exp_sum["min_r34_ratio_time"] == "2023-07-27 11:00:00"
+    assert abs(exp_sum["observed_hours"] - 0.33) <= 0.02
+    assert abs(exp_sum["r34_exposure_hours"] - 0.33) <= 0.02
+    assert exp_sum["unknown_gap_hours"] >= 5.5
+
+    # B25: 同台风同时窗多船对比
+    r_cmp = client.post(
+        "/api/vts/weather/vessels-compare",
+        json={
+            "mmsis": ["413900001", "413900002", "413900003"],
+            "start_time": "2023-07-27 05:00:00",
+            "end_time": "2023-07-27 13:00:00",
+            "storm": "DOKSURI",
+            "gap_minutes": 30,
+        },
+    )
+    assert r_cmp.status_code == 200
+    cmp_body = r_cmp.json()
+    assert len(cmp_body["vessels"]) == 3
+    # 按最近台风距离升序排列，Ship X (0.0nm) 排首位
+    assert cmp_body["vessels"][0]["mmsi"] == "413900001"
+    assert cmp_body["vessels"][0]["min_typhoon_dist_nm"] == 0.0
+

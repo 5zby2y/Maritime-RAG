@@ -55,6 +55,7 @@ function shipColor(cls: string | null | undefined): string {
 export function VesselsPanel({ state, onAskNow }: PanelProps) {
   const [mmsiInput, setMmsiInput] = useState('');
   const [filtersOpen, setFiltersOpen] = useState(false);
+  const [showAllStatuses, setShowAllStatuses] = useState(false);
   const [customStart, setCustomStart] = useState(() => state.aisWindowStart);
   const [customEnd, setCustomEnd] = useState(() => state.aisWindowEnd);
 
@@ -64,7 +65,7 @@ export function VesselsPanel({ state, onAskNow }: PanelProps) {
   function applySelectedTime(utc: string) {
     if (!utc) return;
     vtsStore.setAisPlaybackPlaying(false);
-    vtsStore.setAisAtTime(utc, { refreshSnapshot: true, keepWindow: false, silent: false });
+    vtsStore.setAisAtTime(utc, { refreshSnapshot: true, refreshDetail: Boolean(state.selectedVesselMmsi), keepWindow: false, silent: false });
   }
 
   // ---------- 子视图 A：统一单船详情卡片 ----------
@@ -129,10 +130,18 @@ export function VesselsPanel({ state, onAskNow }: PanelProps) {
                   <i />
                   {shipLabel(detail.summary?.ship_class)}
                 </span>
-                <span className={detail.present_at_time ? 'vts-pill ok' : 'vts-pill warn'}>
-                  {detail.present_at_time ? '当前时刻在场' : '该时刻无报位'}
+                <span className="vts-hero-pills">
+                  {state.selectedVesselLoading && <span className="vts-pill">更新中…</span>}
+                  <span className={detail.present_at_time ? 'vts-pill ok' : 'vts-pill warn'}>
+                    {detail.present_at_time ? '当前时刻在场' : '该时刻无报位'}
+                  </span>
                 </span>
               </div>
+              {state.aisAtTime && detail.at_time && detail.at_time.slice(0, 16) !== state.aisAtTime.slice(0, 16) && (
+                <div className="vts-muted-line vts-mono">
+                  当前显示时刻：{detail.at_time.slice(0, 19)} UTC（同步至 {state.aisAtTime.slice(0, 19)} UTC 中）
+                </div>
+              )}
 
               {detail.present_at_time && pos ? (
                 <>
@@ -226,6 +235,14 @@ export function VesselsPanel({ state, onAskNow }: PanelProps) {
                   onClick={() => vtsStore.toggleFollowVessel(mmsi)}
                 >
                   {isFollowing ? '取消跟随' : '跟随'}
+                </button>
+                <button
+                  type="button"
+                  className="vts-chip-btn primary"
+                  disabled={state.vesselExposureLoading}
+                  onClick={() => void vtsStore.loadVesselExposure(mmsi, { openTray: true })}
+                >
+                  {state.vesselExposureLoading ? '匹配气象…' : '沿途风浪'}
                 </button>
                 <button
                   type="button"
@@ -412,7 +429,10 @@ export function VesselsPanel({ state, onAskNow }: PanelProps) {
   const filters = state.aisFilters;
   const activeFilterCount = countActiveFilters(filters);
   const shipTypes = state.aisMeta?.ship_types || [];
-  const topStatuses = (state.aisMeta?.statuses || []).slice(0, 8);
+  const allStatuses = state.aisMeta?.statuses || [];
+  const visibleStatuses = showAllStatuses
+    ? allStatuses
+    : Array.from(new Set([...allStatuses.slice(0, 8), ...filters.statuses]));
 
   const toggleShipType = (t: string) => {
     const next = filters.shipTypes.includes(t)
@@ -626,9 +646,20 @@ export function VesselsPanel({ state, onAskNow }: PanelProps) {
           </div>
 
           <div className="vts-filter-group">
-            <small>航行状态</small>
+            <div className="vts-section-head">
+              <small>航行状态（共 {allStatuses.length} 种）</small>
+              {allStatuses.length > 8 && (
+                <button
+                  type="button"
+                  className="vts-mini-link"
+                  onClick={() => setShowAllStatuses((v) => !v)}
+                >
+                  {showAllStatuses ? '收起' : `展开全部 (${allStatuses.length})`}
+                </button>
+              )}
+            </div>
             <div className="vts-filter-chips">
-              {topStatuses.map((st) => {
+              {visibleStatuses.map((st) => {
                 const active = filters.statuses.includes(st);
                 return (
                   <button
@@ -1468,6 +1499,13 @@ export function FleetPanel({ state, onAskNow }: PanelProps) {
                     >
                       详情与轨迹
                     </button>
+                    <button
+                      type="button"
+                      className="vts-chip-btn"
+                      onClick={() => void vtsStore.loadVesselExposure(p.mmsi, { openTray: true })}
+                    >
+                      沿途风浪
+                    </button>
                     <select
                       className="vts-pin-group-select"
                       aria-label={`修改船舶 ${p.mmsi} 所属分组`}
@@ -1485,6 +1523,75 @@ export function FleetPanel({ state, onAskNow }: PanelProps) {
               );
             })}
           </div>
+
+          {displayedPinned.length >= 2 && (
+            <div className="vts-toolbar-row">
+              <button
+                type="button"
+                className="vts-btn-primary sm"
+                disabled={state.vesselCompareLoading}
+                onClick={() => void vtsStore.runVesselExposureCompare(displayedPinned.map((v) => v.mmsi))}
+              >
+                {state.vesselCompareLoading ? '对比计算中…' : `多船风浪暴露对比 (${displayedPinned.length} 船)`}
+              </button>
+              <button
+                type="button"
+                className="vts-chip-btn"
+                onClick={() => vtsStore.openBottomTray('speed')}
+              >
+                航行曲线对比
+              </button>
+            </div>
+          )}
+
+          {state.vesselCompareError && <div className="vts-banner error">{state.vesselCompareError}</div>}
+
+          {state.vesselCompare && state.vesselCompare.vessels.length > 0 && (
+            <div className="vts-subcard">
+              <div className="vts-section-head">
+                <span>
+                  多船暴露对比{state.vesselCompare.storm ? ` · ${state.vesselCompare.storm.name}` : ''}
+                </span>
+                <button type="button" className="vts-mini-link" onClick={() => vtsStore.clearVesselCompare()}>
+                  关闭
+                </button>
+              </div>
+              <div className="vts-compare-table-wrap">
+                <table className="vts-compare-table vts-mono">
+                  <thead>
+                    <tr>
+                      <th>MMSI</th>
+                      <th>最大风</th>
+                      <th>最大浪</th>
+                      <th>近台风</th>
+                      <th>R34暴露</th>
+                      <th>缺报</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {state.vesselCompare.vessels.map((row) => (
+                      <tr key={row.mmsi}>
+                        <td>
+                          <button
+                            type="button"
+                            className="vts-mini-link"
+                            onClick={() => void vtsStore.loadVesselExposure(row.mmsi, { openTray: true })}
+                          >
+                            {row.mmsi}
+                          </button>
+                        </td>
+                        <td>{row.max_wind_kt != null ? `${row.max_wind_kt}kt` : '-'}</td>
+                        <td>{row.max_swh_m != null ? `${row.max_swh_m}m` : '-'}</td>
+                        <td>{row.min_typhoon_dist_nm != null ? `${row.min_typhoon_dist_nm}nm` : '-'}</td>
+                        <td>{row.r34_exposure_hours > 0 ? `${row.r34_exposure_hours}h` : '0h'}</td>
+                        <td>{row.unknown_gap_hours > 0 ? `${row.unknown_gap_hours}h` : '0'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
         </>
       )}
     </section>

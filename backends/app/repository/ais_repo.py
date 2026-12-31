@@ -682,9 +682,34 @@ class AISRepository:
             )
             vessels = exec_duckdb(
                 conn,
-                f"SELECT {_VESSEL_AGG_BASE}, count(*) AS point_count, round(avg(lon), 4) AS avg_lon, "
-                f"round(avg(lat), 4) AS avg_lat, round(max(draught), 1) AS max_draught "
-                f"FROM {table} WHERE {where} GROUP BY mmsi ORDER BY point_count DESC, mmsi LIMIT $limit",
+                f"WITH _matched AS ("
+                f"  SELECT mmsi, updatetime, lon, lat, speed, course, status, draught, ship_class "
+                f"  FROM {table} WHERE {where} "
+                f"  AND lon IS NOT NULL AND lat IS NOT NULL"
+                f"), "
+                f"_latest AS ("
+                f"  SELECT mmsi, "
+                f"    round(CAST(lon AS DOUBLE), 5) AS lon, "
+                f"    round(CAST(lat AS DOUBLE), 5) AS lat, "
+                f"    round(CAST(speed AS DOUBLE), 2) AS speed, "
+                f"    round(CAST(course AS DOUBLE), 1) AS course, "
+                f"    status, "
+                f"    ship_class, "
+                f"    updatetime AS report_time "
+                f"  FROM _matched "
+                f"  QUALIFY row_number() OVER (PARTITION BY mmsi ORDER BY updatetime DESC, lon ASC, lat ASC) = 1"
+                f"), "
+                f"_agg AS ("
+                f"  SELECT mmsi, count(*) AS point_count, "
+                f"    min(updatetime) AS first_seen, max(updatetime) AS last_seen, "
+                f"    round(CAST(avg(speed) AS DOUBLE), 2) AS avg_speed, "
+                f"    round(CAST(max(NULLIF(draught, 0)) AS DOUBLE), 1) AS max_draught "
+                f"  FROM _matched GROUP BY mmsi"
+                f") "
+                f"SELECT a.mmsi, l.ship_class, a.first_seen, a.last_seen, a.avg_speed, "
+                f"  a.point_count, l.lon, l.lat, l.speed, l.course, l.status, l.report_time, a.max_draught "
+                f"FROM _agg a JOIN _latest l ON a.mmsi = l.mmsi "
+                f"ORDER BY a.point_count DESC, a.mmsi LIMIT $limit",
                 {**params, "limit": limit},
             )
         return {
@@ -874,26 +899,27 @@ class AISRepository:
         }
         with self._readonly_conn() as (conn, datasets):
             table = self._pick_dataset(dataset, datasets).name
+            # 严格按单条最新有效位置报文取值，绝不跨时刻用 arg_max 混入旧航速/旧航向
             rows = exec_duckdb(
                 conn,
                 f"SELECT mmsi, "
-                f"round(CAST(arg_max(lon, updatetime) AS DOUBLE), 5) AS lon, "
-                f"round(CAST(arg_max(lat, updatetime) AS DOUBLE), 5) AS lat, "
-                f"round(CAST(arg_max(speed, updatetime) AS DOUBLE), 2) AS speed, "
-                f"round(CAST(arg_max(course, updatetime) AS DOUBLE), 1) AS course, "
-                f"arg_max(status, updatetime) AS status, "
-                f"round(CAST(arg_max(draught, updatetime) AS DOUBLE), 1) AS draught, "
-                f"arg_max(destination, updatetime) AS destination, "
-                f"arg_max(ship_class, updatetime) AS ship_class, "
-                f"arg_max(matched_port, updatetime) AS matched_port, "
-                f"arg_max(port_event, updatetime) AS port_event, "
-                f"max(updatetime) AS report_time "
+                f"round(CAST(lon AS DOUBLE), 5) AS lon, "
+                f"round(CAST(lat AS DOUBLE), 5) AS lat, "
+                f"round(CAST(speed AS DOUBLE), 2) AS speed, "
+                f"round(CAST(course AS DOUBLE), 1) AS course, "
+                f"status, "
+                f"round(CAST(draught AS DOUBLE), 1) AS draught, "
+                f"destination, "
+                f"ship_class, "
+                f"matched_port, "
+                f"port_event, "
+                f"updatetime AS report_time "
                 f"FROM {table} "
                 f"WHERE updatetime > CAST($window_start AS TIMESTAMP) "
                 f"AND updatetime <= CAST($at_time AS TIMESTAMP) "
                 f"AND lon IS NOT NULL AND lat IS NOT NULL "
                 f"AND lon BETWEEN -180 AND 180 AND lat BETWEEN -90 AND 90 "
-                f"GROUP BY mmsi",
+                f"QUALIFY row_number() OVER (PARTITION BY mmsi ORDER BY updatetime DESC, lon ASC, lat ASC) = 1",
                 params,
             )
 
@@ -910,6 +936,16 @@ class AISRepository:
             while len(self._snapshot_cache) > SNAPSHOT_CACHE_SIZE:
                 self._snapshot_cache.popitem(last=False)
         return rows
+
+    def load_moment_vessels(
+        self,
+        at_dt: datetime,
+        *,
+        dataset: str = "ais_all",
+        max_age_min: int = 15,
+    ) -> list[dict[str, Any]]:
+        """对外暴露同口径的全海域单时刻真实船位快照（供台风当前帧选船复用，含 LRU 缓存）。"""
+        return self._load_full_sea_snapshot(at_dt, dataset=dataset, max_age_min=max_age_min)
 
     def query_vessel_snapshot(
         self,
@@ -1188,14 +1224,14 @@ class AISRepository:
             else:
                 before_rows = exec_duckdb(
                     conn,
-                    f"SELECT updatetime AS report_time, round(lon, 5) AS lon, round(lat, 5) AS lat "
+                    f"SELECT updatetime AS report_time, round(CAST(lon AS DOUBLE), 5) AS lon, round(CAST(lat AS DOUBLE), 5) AS lat "
                     f"FROM {table} WHERE mmsi = $mmsi AND updatetime <= CAST($at_time AS TIMESTAMP) "
                     f"ORDER BY updatetime DESC LIMIT 1",
                     {"mmsi": mmsi_int, "at_time": at_key},
                 )
                 after_rows = exec_duckdb(
                     conn,
-                    f"SELECT updatetime AS report_time, round(lon, 5) AS lon, round(lat, 5) AS lat "
+                    f"SELECT updatetime AS report_time, round(CAST(lon AS DOUBLE), 5) AS lon, round(CAST(lat AS DOUBLE), 5) AS lat "
                     f"FROM {table} WHERE mmsi = $mmsi AND updatetime > CAST($at_time AS TIMESTAMP) "
                     f"ORDER BY updatetime ASC LIMIT 1",
                     {"mmsi": mmsi_int, "at_time": at_key},
@@ -1464,23 +1500,39 @@ class AISRepository:
 
         with self._readonly_conn() as (conn, datasets):
             table = self._pick_dataset(dataset, datasets).name
+            # 严格按区域内最后一条真实报文取各字段，绝不跨报文混入旧航速
             rows = exec_duckdb(
                 conn,
-                f"SELECT mmsi, "
-                f"arg_max(ship_class, updatetime) AS ship_class, "
-                f"min(updatetime) AS first_seen, "
-                f"max(updatetime) AS last_seen, "
-                f"round(CAST(arg_max(lon, updatetime) AS DOUBLE), 5) AS lon, "
-                f"round(CAST(arg_max(lat, updatetime) AS DOUBLE), 5) AS lat, "
-                f"round(CAST(arg_max(speed, updatetime) AS DOUBLE), 2) AS speed, "
-                f"round(CAST(arg_max(course, updatetime) AS DOUBLE), 1) AS course, "
-                f"arg_max(status, updatetime) AS status, "
-                f"round(CAST(arg_max(NULLIF(draught, 0), updatetime) AS DOUBLE), 1) AS draught, "
-                f"arg_max(destination, updatetime) AS destination, "
-                f"round(CAST(avg(speed) AS DOUBLE), 2) AS avg_speed, "
-                f"count(*) AS point_count "
-                f"FROM {table} WHERE {where} "
-                f"GROUP BY mmsi ORDER BY last_seen DESC, point_count DESC, mmsi ASC",
+                f"WITH _matched AS ("
+                f"  SELECT mmsi, updatetime, lon, lat, speed, course, status, draught, destination, ship_class "
+                f"  FROM {table} WHERE {where}"
+                f"), "
+                f"_latest AS ("
+                f"  SELECT mmsi, "
+                f"    ship_class, "
+                f"    round(CAST(lon AS DOUBLE), 5) AS lon, "
+                f"    round(CAST(lat AS DOUBLE), 5) AS lat, "
+                f"    round(CAST(speed AS DOUBLE), 2) AS speed, "
+                f"    round(CAST(course AS DOUBLE), 1) AS course, "
+                f"    status, "
+                f"    CASE WHEN draught IS NOT NULL AND draught > 0 THEN round(CAST(draught AS DOUBLE), 1) ELSE NULL END AS draught, "
+                f"    destination "
+                f"  FROM _matched "
+                f"  QUALIFY row_number() OVER (PARTITION BY mmsi ORDER BY updatetime DESC, lon ASC, lat ASC) = 1"
+                f"), "
+                f"_agg AS ("
+                f"  SELECT mmsi, "
+                f"    min(updatetime) AS first_seen, "
+                f"    max(updatetime) AS last_seen, "
+                f"    round(CAST(avg(speed) AS DOUBLE), 2) AS avg_speed, "
+                f"    count(*) AS point_count "
+                f"  FROM _matched GROUP BY mmsi"
+                f") "
+                f"SELECT a.mmsi, l.ship_class, a.first_seen, a.last_seen, "
+                f"  l.lon, l.lat, l.speed, l.course, l.status, l.draught, l.destination, "
+                f"  a.avg_speed, a.point_count "
+                f"FROM _agg a JOIN _latest l ON a.mmsi = l.mmsi "
+                f"ORDER BY a.last_seen DESC, a.point_count DESC, a.mmsi ASC",
                 params,
             )
 

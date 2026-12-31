@@ -35,6 +35,7 @@ import {
   registerMaritimeIcons,
   registerSoundingSprites,
   renderEra5GridToDataUrl,
+  RING_STATUS_META,
   SHIP_CLASS_COLORS,
   SHIP_CLASS_LABELS,
   SHIP_TYPE_LABELS,
@@ -178,6 +179,7 @@ export default function VtsMapCanvas({ state, onChartMeta, onAskNow }: Props) {
   const [hoverTip, setHoverTip] = useState<HoverTooltip | null>(null);
   const [probeAnchor, setProbeAnchor] = useState<{ x: number; y: number; vw: number; vh: number } | null>(null);
   const [measureBadgePos, setMeasureBadgePos] = useState<{ x: number; y: number; text: string } | null>(null);
+  const [distLinkBadgePos, setDistLinkBadgePos] = useState<{ x: number; y: number; text: string } | null>(null);
 
   useEffect(() => {
     stateRef.current = state;
@@ -756,12 +758,10 @@ export default function VtsMapCanvas({ state, onChartMeta, onAskNow }: Props) {
       });
     }
 
-    const windAnchor = synced
-      ? synced.point
-      : [...track].reverse().find((p) => (p.r34_ne || p.r34_se || p.r34_sw || p.r34_nw || 0) > 0);
-    if (windAnchor) {
+    // 严格遵守台风生命周期：超出生命周期时保留历史路径，但绝不回退展示旧风圈
+    if (synced) {
       (['r34', 'r50', 'r64'] as const).forEach((lvl) => {
-        const poly = buildWindQuadrantPolygon(windAnchor, lvl);
+        const poly = buildWindQuadrantPolygon(synced.point, lvl);
         if (poly) wFeats.push({ type: 'Feature', properties: { level: lvl }, geometry: poly });
       });
     }
@@ -781,16 +781,32 @@ export default function VtsMapCanvas({ state, onChartMeta, onAskNow }: Props) {
       });
     });
 
+    // B20/B21: 按当前帧(moment)或期间去重(period)结果精准高亮受影响船，超出生命周期时清除当前帧附近船
     const impactFeats: GeoJSON.Feature[] = [];
-    if (state.typhoonIncludeImpact) {
-      for (const v of state.typhoonImpactVessels) {
-        const lon = Number(v.lon ?? v.avg_lon);
-        const lat = Number(v.lat ?? v.avg_lat);
-        if (!Number.isFinite(lon) || !Number.isFinite(lat)) continue;
+    const screen = state.typhoonScreenData;
+    const allowScreenMarkers =
+      state.typhoonIncludeImpact &&
+      screen &&
+      screen.status === 'ok' &&
+      (screen.mode === 'period' || Boolean(synced));
+    if (allowScreenMarkers) {
+      for (const v of screen.map_vessels || []) {
+        if (!Number.isFinite(v.lon) || !Number.isFinite(v.lat)) continue;
+        const meta = RING_STATUS_META[v.ring_status] || { color: '#dc2626' };
         impactFeats.push({
           type: 'Feature',
-          properties: { mmsi: String(v.mmsi), closest_distance_nm: v.closest_distance_nm ?? null },
-          geometry: { type: 'Point', coordinates: [lon, lat] },
+          properties: {
+            mmsi: String(v.mmsi),
+            distance_nm: v.distance_nm,
+            ring_status: v.ring_status,
+            r34_ratio: v.r34_ratio ?? null,
+            report_time: v.report_time ?? null,
+            storm_obs_time: v.storm_obs_time ?? null,
+            storm_lat: v.storm_lat ?? null,
+            storm_lon: v.storm_lon ?? null,
+            color: meta.color,
+          },
+          geometry: { type: 'Point', coordinates: [v.lon, v.lat] },
         });
       }
     }
@@ -798,7 +814,74 @@ export default function VtsMapCanvas({ state, onChartMeta, onAskNow }: Props) {
     typhoonSrc.setData({ type: 'FeatureCollection', features: tFeats });
     windSrc.setData({ type: 'FeatureCollection', features: wFeats });
     impactSrc.setData({ type: 'FeatureCollection', features: impactFeats });
-  }, [state.typhoonVisible, state.typhoonTrack, state.typhoonImpactVessels, state.typhoonIncludeImpact, state.aisAtTime]);
+  }, [
+    state.typhoonVisible,
+    state.typhoonTrack,
+    state.typhoonIncludeImpact,
+    state.typhoonScreenData,
+    state.aisAtTime,
+  ]);
+
+  // B26: 船舶 ↔ 台风中心关键时刻距离连线与中点读数标牌
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapReadyRef.current) return;
+    const linkSrc = map.getSource('vts-typhoon-dist-link') as GeoJSONSource | undefined;
+    if (!linkSrc) return;
+    const link = state.typhoonDistanceLink;
+    if (!link || !state.typhoonVisible) {
+      linkSrc.setData(emptyFC());
+      setDistLinkBadgePos(null);
+      return;
+    }
+
+    linkSrc.setData({
+      type: 'FeatureCollection',
+      features: [
+        {
+          type: 'Feature',
+          properties: { kind: 'dist_line' },
+          geometry: {
+            type: 'LineString',
+            coordinates: [
+              [link.vesselLon, link.vesselLat],
+              [link.stormLon, link.stormLat],
+            ],
+          },
+        },
+        {
+          type: 'Feature',
+          properties: { kind: 'dist_vessel' },
+          geometry: { type: 'Point', coordinates: [link.vesselLon, link.vesselLat] },
+        },
+        {
+          type: 'Feature',
+          properties: { kind: 'dist_storm' },
+          geometry: { type: 'Point', coordinates: [link.stormLon, link.stormLat] },
+        },
+      ],
+    });
+
+    const updateBadge = () => {
+      const m = mapRef.current;
+      if (!m) return;
+      const midLon = (link.vesselLon + link.stormLon) / 2;
+      const midLat = (link.vesselLat + link.stormLat) / 2;
+      const px = m.project([midLon, midLat]);
+      const ratioText = link.r34Ratio != null ? ` · R34比 ${link.r34Ratio.toFixed(2)}` : '';
+      const quadText = link.quadrant ? ` (${link.quadrant})` : '';
+      setDistLinkBadgePos({
+        x: px.x,
+        y: px.y,
+        text: `${link.mmsi} ↔ 台风 ${link.distanceNm.toFixed(1)} nm${quadText}${ratioText}`,
+      });
+    };
+    updateBadge();
+    map.on('move', updateBadge);
+    return () => {
+      map.off('move', updateBadge);
+    };
+  }, [state.typhoonDistanceLink, state.typhoonVisible]);
 
   // =========================================================================
   // 5. 同步 S-100 候选航线、受控本船、会遇他船与已闭合禁航区（完整保留原逻辑）
@@ -1206,6 +1289,7 @@ export default function VtsMapCanvas({ state, onChartMeta, onAskNow }: Props) {
         'vts-typhoon-wind',
         'vts-typhoon',
         'vts-typhoon-impact',
+        'vts-typhoon-dist-link',
         'vts-ais-gaps',
         'vts-ais-track',
         'vts-ais-arrows',
@@ -1446,10 +1530,35 @@ export default function VtsMapCanvas({ state, onChartMeta, onAskNow }: Props) {
         type: 'circle',
         source: 'vts-typhoon-impact',
         paint: {
-          'circle-radius': 6,
-          'circle-color': 'rgba(220, 38, 38, 0.18)',
-          'circle-stroke-color': '#dc2626',
-          'circle-stroke-width': 2,
+          'circle-radius': 6.5,
+          'circle-color': ['coalesce', ['get', 'color'], '#dc2626'],
+          'circle-opacity': 0.28,
+          'circle-stroke-color': ['coalesce', ['get', 'color'], '#dc2626'],
+          'circle-stroke-width': 2.2,
+        },
+      });
+      map.addLayer({
+        id: 'vts-typhoon-dist-line',
+        type: 'line',
+        source: 'vts-typhoon-dist-link',
+        filter: ['==', ['get', 'kind'], 'dist_line'],
+        paint: {
+          'line-color': '#7c3aed',
+          'line-width': 2.6,
+          'line-dasharray': [4, 3],
+          'line-opacity': 0.92,
+        },
+      });
+      map.addLayer({
+        id: 'vts-typhoon-dist-pts',
+        type: 'circle',
+        source: 'vts-typhoon-dist-link',
+        filter: ['!=', ['get', 'kind'], 'dist_line'],
+        paint: {
+          'circle-radius': 6.5,
+          'circle-color': ['case', ['==', ['get', 'kind'], 'dist_storm'], '#dc2626', '#7c3aed'],
+          'circle-stroke-color': '#ffffff',
+          'circle-stroke-width': 2.2,
         },
       });
 
@@ -1964,13 +2073,44 @@ export default function VtsMapCanvas({ state, onChartMeta, onAskNow }: Props) {
 
         if (stateRef.current.clickMode !== 'inspect' || !mapReadyRef.current) {
           setHoverTip(null);
+          if (stateRef.current.trackHoverTimeUtc) vtsStore.setTrackHoverTimeUtc(null);
           return;
         }
-        const hitLayers = ['vts-ais-vessels-sym', 'vts-ais-clusters-sym'].filter((id) => Boolean(map.getLayer(id)));
-        if (!hitLayers.length) return;
-        const hits = map.queryRenderedFeatures(event.point, { layers: hitLayers });
+        const hitLayers = ['vts-ais-vessels-sym', 'vts-ais-clusters-sym', 'vts-typhoon-impact-pts'].filter((id) =>
+          Boolean(map.getLayer(id)),
+        );
+        const hits = hitLayers.length ? map.queryRenderedFeatures(event.point, { layers: hitLayers }) : [];
+
+        // A06: 地图轨迹悬停反向定位底部曲线游标
+        let hoveredTrackUtc: string | null = null;
+        if (map.getLayer('vts-ais-track-line')) {
+          const trackHits = map.queryRenderedFeatures(event.point, { layers: ['vts-ais-track-line'] });
+          if (trackHits.length > 0) {
+            const curS = stateRef.current;
+            const candidatePts =
+              curS.selectedVesselTrack?.points.length
+                ? curS.selectedVesselTrack.points
+                : curS.pinnedVessels.find((p) => p.visible && p.track?.points.length)?.track?.points || [];
+            if (candidatePts.length > 0) {
+              let bestUtc: string | null = null;
+              let bestD2 = Infinity;
+              for (const pt of candidatePts) {
+                const d2 = (pt.lat - lat) ** 2 + (pt.lon - lon) ** 2;
+                if (d2 < bestD2) {
+                  bestD2 = d2;
+                  bestUtc = pt.updatetime;
+                }
+              }
+              hoveredTrackUtc = bestUtc;
+            }
+          }
+        }
+        if (hoveredTrackUtc !== stateRef.current.trackHoverTimeUtc) {
+          vtsStore.setTrackHoverTimeUtc(hoveredTrackUtc);
+        }
+
         if (!hits.length) {
-          map.getCanvas().style.cursor = '';
+          map.getCanvas().style.cursor = hoveredTrackUtc ? 'pointer' : '';
           setHoverTip(null);
           return;
         }
@@ -1984,6 +2124,21 @@ export default function VtsMapCanvas({ state, onChartMeta, onAskNow }: Props) {
             kind: 'cluster',
             count: Number(props.count || 0),
             dominantClass: String(props.dominant_class || 'Unknown'),
+          });
+        } else if (top.layer.id === 'vts-typhoon-impact-pts') {
+          const rsMeta = RING_STATUS_META[String(props.ring_status || '')];
+          setHoverTip({
+            x: event.point.x,
+            y: event.point.y,
+            kind: 'vessel',
+            mmsi: String(props.mmsi || ''),
+            shipClass: 'Unknown',
+            speed: null,
+            course: null,
+            status: `距台风 ${Number(props.distance_nm || 0).toFixed(1)} nm${rsMeta ? ` · ${rsMeta.label}` : ''}`,
+            draught: null,
+            reportTime: props.report_time && props.report_time !== 'null' ? String(props.report_time) : undefined,
+            ageSec: null,
           });
         } else {
           setHoverTip({
@@ -2003,7 +2158,10 @@ export default function VtsMapCanvas({ state, onChartMeta, onAskNow }: Props) {
       });
     });
 
-    map.on('mouseout', () => setHoverTip(null));
+    map.on('mouseout', () => {
+      setHoverTip(null);
+      if (stateRef.current.trackHoverTimeUtc) vtsStore.setTrackHoverTimeUtc(null);
+    });
 
     map.on('dblclick', (event: MapMouseEvent) => {
       if (stateRef.current.clickMode === 'draw_nogo_poly') {
@@ -2130,7 +2288,36 @@ export default function VtsMapCanvas({ state, onChartMeta, onAskNow }: Props) {
         }
       }
 
-      // 4. 命中台风路径节点
+      // 4. 命中台风筛查高亮船点（点击直接还原关键时刻与距离连线）
+      if (map.getLayer('vts-typhoon-impact-pts')) {
+        const impHits = map.queryRenderedFeatures(event.point, { layers: ['vts-typhoon-impact-pts'] });
+        if (impHits.length > 0) {
+          const p = impHits[0].properties || {};
+          const mmsi = String(p.mmsi || '');
+          const coords = impHits[0].geometry.type === 'Point' ? impHits[0].geometry.coordinates : null;
+          if (mmsi && coords && p.report_time && p.storm_lat != null && p.storm_lon != null) {
+            vtsStore.restoreTyphoonKeyMoment({
+              mmsi,
+              aisTime: String(p.report_time),
+              vesselLat: Number(coords[1]),
+              vesselLon: Number(coords[0]),
+              stormLat: Number(p.storm_lat),
+              stormLon: Number(p.storm_lon),
+              distanceNm: Number(p.distance_nm || 0),
+              r34Ratio: p.r34_ratio != null && p.r34_ratio !== 'null' ? Number(p.r34_ratio) : null,
+              stormObsTime: p.storm_obs_time ? String(p.storm_obs_time) : null,
+              label: cur.typhoonScreenMode === 'moment' ? '当前帧位置' : '最近观测时刻',
+            });
+            return;
+          }
+          if (mmsi) {
+            void vtsStore.selectVessel(mmsi, { flyIfPresent: false, openPanel: true, loadTrack: true });
+            return;
+          }
+        }
+      }
+
+      // 4.5 命中台风路径节点
       if (map.getLayer('vts-typhoon-pts') || map.getLayer('vts-typhoon-active')) {
         const tyLayers = ['vts-typhoon-active', 'vts-typhoon-pts'].filter((id) => Boolean(map.getLayer(id)));
         const typhoonHits = map.queryRenderedFeatures(event.point, { layers: tyLayers });
@@ -2273,6 +2460,22 @@ export default function VtsMapCanvas({ state, onChartMeta, onAskNow }: Props) {
         </div>
       )}
 
+      {distLinkBadgePos && (
+        <div
+          className="vts-dist-link-badge vts-mono"
+          style={{ left: `${Math.round(distLinkBadgePos.x)}px`, top: `${Math.round(distLinkBadgePos.y - 14)}px` }}
+        >
+          <span>{distLinkBadgePos.text}</span>
+          <button
+            type="button"
+            className="vts-dist-link-close"
+            title="清除距离连线"
+            onClick={() => vtsStore.setTyphoonDistanceLink(null)}
+          >
+            ×
+          </button>
+        </div>
+      )}
       {measureBadgePos && (
         <div
           className="vts-measure-badge vts-mono"

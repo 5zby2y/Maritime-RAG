@@ -323,3 +323,62 @@ def test_ais_v2_polygon_exact_point_in_polygon(tmp_path: Path) -> None:
     )
     assert http_period.status_code == 200 and http_period.json()["total_vessels"] == 1
 
+
+def test_ais_v2_snapshot_no_stale_speed_from_older_packet_and_real_area_coords(tmp_path: Path) -> None:
+    """回归核查：最新报文 speed 为 NULL 时绝不能混入旧报文的 12kn 航速，且 AI 区域查询返回最新真实坐标而非均值。"""
+    ais_dir = tmp_path / "ais_stale" / "2023" / "07"
+    ais_dir.mkdir(parents=True, exist_ok=True)
+    parquet_path = ais_dir / "ais_2023_07.parquet"
+
+    conn = duckdb.connect(":memory:")
+    conn.execute(
+        """
+        CREATE TABLE ais_tmp (
+            mmsi BIGINT, updatetime TIMESTAMP, lon DOUBLE, lat DOUBLE,
+            speed DOUBLE, course DOUBLE, status VARCHAR, draught DOUBLE,
+            destination VARCHAR, ship_class VARCHAR, matched_port VARCHAR, port_event VARCHAR
+        )
+        """
+    )
+    conn.executemany(
+        "INSERT INTO ais_tmp VALUES (?, CAST(? AS TIMESTAMP), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            # 06:00 航速 12.0 kn，06:05 位置更新但航速缺失 (NULL)
+            (413888001, "2023-07-15 06:00:00", 119.00, 24.00, 12.0, 90.0, "机动船在航", 8.0, "XIAMEN", "Container", "Open_Sea", "Open_Sea"),
+            (413888001, "2023-07-15 06:05:00", 119.10, 24.10, None, None, "机动船在航", 8.0, "XIAMEN", "Container", "Open_Sea", "Open_Sea"),
+        ],
+    )
+    conn.execute(f"COPY ais_tmp TO '{parquet_path.as_posix()}' (FORMAT PARQUET)")
+    conn.close()
+
+    repo = AISRepository(tmp_path / "ais_stale")
+
+    # 1. 快照必须取 06:05 整条报文，speed 为 None，不得混入 06:00 的 12.0
+    snap = repo.query_vessel_snapshot(at_time="2023-07-15 06:05:00", max_age_min=15, zoom=12.0)
+    assert snap["total_in_view"] == 1
+    ship = snap["list_items"][0]
+    assert ship["lon"] == 119.1 and ship["lat"] == 24.1
+    assert ship["speed"] is None and ship["course"] is None
+
+    # 2. 最低 10 节筛选（不含缺速）必须剔除该船
+    snap_filtered = repo.query_vessel_snapshot(
+        at_time="2023-07-15 06:05:00",
+        max_age_min=15,
+        min_speed=10.0,
+        include_missing_speed=False,
+        zoom=12.0,
+    )
+    assert snap_filtered["total_in_view"] == 0
+
+    # 3. AI 区域查询 (query_area_vessels) 必须返回最新真实坐标 (119.1, 24.1)，绝非均值 (119.05, 24.05)
+    ai_area = repo.query_area_vessels(
+        118.5, 119.5, 23.5, 24.5,
+        start_time="2023-07-15 05:50:00",
+        end_time="2023-07-15 06:10:00",
+    )
+    assert ai_area["total_vessels"] == 1
+    v = ai_area["vessels"][0]
+    assert v["lon"] == 119.1 and v["lat"] == 24.1
+    assert "avg_lon" not in v and "avg_lat" not in v
+
+

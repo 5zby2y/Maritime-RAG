@@ -14,7 +14,7 @@ import {
   typhoonIntensityOf,
 } from '../../lib/mapLayers';
 import { vtsStore, type VtsState } from '../../lib/vtsStore';
-import type { AisTrack, AisTrackPoint, TrackWindowPreset, TyphoonTrackPoint } from '../../types/vts';
+import type { AisTrack, AisTrackPoint, TrackWindowPreset, TyphoonTrackPoint, VesselExposurePoint } from '../../types/vts';
 import Icon from '../Icon';
 
 interface Props {
@@ -103,6 +103,47 @@ function buildCogPathSegments(
   return paths;
 }
 
+/** 按缺失段与空值分段生成折线路径，绝不跨缺报或空值连线 */
+function buildExposurePaths(
+  pts: Array<{ pt: VesselExposurePoint; ms: number }>,
+  getVal: (p: VesselExposurePoint) => number | null | undefined,
+  xOf: (ms: number) => number,
+  yOf: (v: number) => number,
+  gapMs: number,
+  wrapDeg = false,
+): string[] {
+  const out: string[] = [];
+  let cur: string[] = [];
+  let prevMs: number | null = null;
+  let prevSeg: number | null = null;
+  let prevVal: number | null = null;
+
+  for (const { pt, ms } of pts) {
+    const raw = getVal(pt);
+    const val = raw != null && Number.isFinite(raw) ? (wrapDeg ? ((raw % 360) + 360) % 360 : raw) : null;
+    const isBreak =
+      val == null ||
+      (prevSeg != null && pt.segment_id !== prevSeg) ||
+      (prevMs != null && ms - prevMs > gapMs) ||
+      (wrapDeg && prevVal != null && val != null && Math.abs(val - prevVal) > 180);
+    if (isBreak) {
+      if (cur.length >= 2) out.push(cur.map((c, i) => `${i === 0 ? 'M' : 'L'}${c}`).join(' '));
+      cur = [];
+    }
+    if (val != null) {
+      cur.push(`${xOf(ms).toFixed(1)},${yOf(val).toFixed(1)}`);
+      prevMs = ms;
+      prevSeg = pt.segment_id;
+      prevVal = val;
+    } else {
+      prevMs = null;
+      prevVal = null;
+    }
+  }
+  if (cur.length >= 2) out.push(cur.map((c, i) => `${i === 0 ? 'M' : 'L'}${c}`).join(' '));
+  return out;
+}
+
 export default function VtsBottomTray({ state }: Props) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const [navCurveMode, setNavCurveMode] = useState<NavCurveMode>('both');
@@ -120,9 +161,14 @@ export default function VtsBottomTray({ state }: Props) {
     yWind: number | null;
     yPres: number | null;
   } | null>(null);
+  const [expHoverPt, setExpHoverPt] = useState<{
+    pt: VesselExposurePoint;
+    x: number;
+  } | null>(null);
   const svgRef = useRef<SVGSVGElement>(null);
   const speedSvgRef = useRef<SVGSVGElement>(null);
   const tySvgRef = useRef<SVGSVGElement>(null);
+  const expSvgRef = useRef<SVGSVGElement>(null);
 
   const activePlan = useMemo(
     () => state.plans.find((p) => p.plan_id === state.selectedPlanId) || null,
@@ -159,8 +205,14 @@ export default function VtsBottomTray({ state }: Props) {
   const hasGlobalUtcTimeline = Boolean(state.aisWindowStart && state.aisWindowEnd && state.aisAtTime);
   const hasSpeedChart = speedSeries.length > 0;
   const hasTyphoonChart = Boolean(state.typhoonVisible && state.selectedTyphoon && state.typhoonTrack.length >= 2);
+  const hasExposureChart = Boolean(
+    state.vesselExposureLoading ||
+      state.vesselExposureError ||
+      (state.vesselExposure && state.vesselExposure.series.length >= 2),
+  );
 
-  const canShow = state.bottomTrayOpen && (hasProfile || hasGlobalUtcTimeline || hasSpeedChart || hasTyphoonChart);
+  const canShow =
+    state.bottomTrayOpen && (hasProfile || hasGlobalUtcTimeline || hasSpeedChart || hasTyphoonChart || hasExposureChart);
 
   const winStartMs = parseUtcMs(state.aisWindowStart) ?? 0;
   const winEndMs = parseUtcMs(state.aisWindowEnd) ?? 0;
@@ -304,16 +356,62 @@ export default function VtsBottomTray({ state }: Props) {
     return { valid, startMs, endMs, spanMs, maxWind, minPres, maxPres: Math.max(minPres + 20, maxPres) };
   }, [hasTyphoonChart, state.typhoonTrack]);
 
+  // B18 单船沿途气象与台风暴露多曲线预计算
+  const exposureGeom = useMemo(() => {
+    const exp = state.vesselExposure;
+    if (!exp || exp.series.length < 2) return null;
+    const pts = exp.series
+      .map((pt) => ({ pt, ms: parseUtcMs(pt.time_utc) }))
+      .filter((x): x is { pt: VesselExposurePoint; ms: number } => x.ms != null);
+    if (pts.length < 2) return null;
+    const startMs = pts[0].ms;
+    const endMs = pts[pts.length - 1].ms;
+    const spanMs = Math.max(60_000, endMs - startMs);
+    const maxSpeed = Math.max(
+      16,
+      Math.ceil((Math.max(...pts.map((x) => x.pt.speed ?? 0)) + 2) / 4) * 4,
+    );
+    const maxWind = Math.max(
+      40,
+      Math.ceil((Math.max(...pts.map((x) => x.pt.wind_speed_kt ?? 0)) + 8) / 10) * 10,
+    );
+    const maxWave = Math.max(
+      4,
+      Math.ceil(Math.max(...pts.map((x) => Math.max(x.pt.swh_m ?? 0, x.pt.swell_height_m ?? 0))) + 1),
+    );
+    const dists = pts.map((x) => x.pt.typhoon_dist_nm).filter((v): v is number => v != null && Number.isFinite(v));
+    const ratios = pts.map((x) => x.pt.r34_ratio).filter((v): v is number => v != null && Number.isFinite(v));
+    const hasTyBand = dists.length >= 2;
+    const maxDist = hasTyBand ? Math.max(200, Math.ceil((Math.max(...dists) + 30) / 50) * 50) : 300;
+    const maxRatio = ratios.length ? Math.max(2.0, Math.ceil((Math.max(...ratios) + 0.4) * 2) / 2) : 2.5;
+    return {
+      exp,
+      pts,
+      startMs,
+      endMs,
+      spanMs,
+      gapMs: (exp.gap_minutes || 30) * 60_000,
+      maxSpeed,
+      maxWind,
+      maxWave,
+      hasTyBand,
+      maxDist,
+      maxRatio,
+    };
+  }, [state.vesselExposure]);
+
   if (!canShow) return null;
 
   const activeTab =
     state.bottomTrayTab === 'profile' && hasProfile
       ? 'profile'
-      : state.bottomTrayTab === 'typhoon' && hasTyphoonChart
-        ? 'typhoon'
-        : state.bottomTrayTab === 'speed' && hasSpeedChart
-          ? 'speed'
-          : 'timeline';
+      : state.bottomTrayTab === 'exposure' && hasExposureChart
+        ? 'exposure'
+        : state.bottomTrayTab === 'typhoon' && hasTyphoonChart
+          ? 'typhoon'
+          : state.bottomTrayTab === 'speed' && hasSpeedChart
+            ? 'speed'
+            : 'timeline';
 
   const drawerOpen = state.activePanel !== null;
   const profile = state.routeProfile;
@@ -479,8 +577,140 @@ export default function VtsBottomTray({ state }: Props) {
     const found = findClosestSpeedPoint(e.clientX);
     if (!found) return;
     vtsStore.setAisPlaybackPlaying(false);
-    vtsStore.setAisAtTime(found.pt.updatetime, { refreshSnapshot: true, keepWindow: true });
+    vtsStore.setAisAtTime(found.pt.updatetime, { refreshSnapshot: true, refreshDetail: true, keepWindow: true });
   }
+
+  // A06: 地图轨迹点悬停反向同步到底部航行曲线
+  const mapHoverSpeedPt = (() => {
+    if (speedHoverPt || !state.trackHoverTimeUtc || speedSeries.length === 0) return null;
+    const targetMs = parseUtcMs(state.trackHoverTimeUtc);
+    if (targetMs == null) return null;
+    const primary = speedSeries.find((s) => s.mmsi === state.selectedVesselMmsi) || speedSeries[0];
+    let bestPt: AisTrackPoint | null = null;
+    let bestDiff = Infinity;
+    let bestMs = targetMs;
+    for (const p of primary.track.points) {
+      const ms = parseUtcMs(p.updatetime);
+      if (ms == null) continue;
+      const d = Math.abs(ms - targetMs);
+      if (d < bestDiff) {
+        bestDiff = d;
+        bestPt = p;
+        bestMs = ms;
+      }
+    }
+    if (!bestPt) return null;
+    return {
+      mmsi: primary.mmsi,
+      color: '#059669',
+      pt: bestPt,
+      x: xOfUtc(bestMs),
+      ySpeed: yOfSpeed(bestPt.speed ?? 0),
+      yCog: bestPt.course != null && Number.isFinite(bestPt.course) ? yOfCog(bestPt.course) : null,
+      fromMap: true,
+    };
+  })();
+
+  const activeSpeedHover = speedHoverPt ? { ...speedHoverPt, fromMap: false } : mapHoverSpeedPt;
+
+  // B18 沿途多曲线坐标换算与悬停/点击联动
+  const expPadL = 40;
+  const expPadR = 42;
+  const expPlotW = svgW - expPadL - expPadR;
+  const expSvgH = exposureGeom?.hasTyBand ? 184 : 134;
+  const expB1Top = 6;
+  const expB1H = 44;
+  const expB2Top = 60;
+  const expB2H = 48;
+  const expB3Top = 118;
+  const expB3H = 46;
+  const xOfExpUtc = (ms: number) =>
+    expPadL + (exposureGeom ? Math.max(0, Math.min(1, (ms - exposureGeom.startMs) / exposureGeom.spanMs)) * expPlotW : 0);
+  const yOfExpSpeed = (kn: number) =>
+    expB1Top + (1 - Math.max(0, Math.min(exposureGeom?.maxSpeed ?? 20, kn)) / (exposureGeom?.maxSpeed ?? 20)) * expB1H;
+  const yOfExpCog = (deg: number) => expB1Top + (1 - (((deg % 360) + 360) % 360) / 360) * expB1H;
+  const yOfExpWind = (kt: number) =>
+    expB2Top + (1 - Math.max(0, Math.min(exposureGeom?.maxWind ?? 50, kt)) / (exposureGeom?.maxWind ?? 50)) * expB2H;
+  const yOfExpWave = (m: number) =>
+    expB2Top + (1 - Math.max(0, Math.min(exposureGeom?.maxWave ?? 6, m)) / (exposureGeom?.maxWave ?? 6)) * expB2H;
+  const yOfExpDist = (nm: number) =>
+    expB3Top + (1 - Math.max(0, Math.min(exposureGeom?.maxDist ?? 300, nm)) / (exposureGeom?.maxDist ?? 300)) * expB3H;
+  const yOfExpRatio = (r: number) =>
+    expB3Top + (1 - Math.max(0, Math.min(exposureGeom?.maxRatio ?? 2.5, r)) / (exposureGeom?.maxRatio ?? 2.5)) * expB3H;
+
+  function findClosestExposurePoint(clientX: number): { pt: VesselExposurePoint; x: number } | null {
+    if (!expSvgRef.current || !exposureGeom) return null;
+    const rect = expSvgRef.current.getBoundingClientRect();
+    const relX = ((clientX - rect.left) / Math.max(1, rect.width)) * svgW;
+    const frac = Math.max(0, Math.min(1, (relX - expPadL) / expPlotW));
+    const targetMs = exposureGeom.startMs + frac * exposureGeom.spanMs;
+    let best = exposureGeom.pts[0];
+    let bestDiff = Math.abs(best.ms - targetMs);
+    for (const item of exposureGeom.pts) {
+      const d = Math.abs(item.ms - targetMs);
+      if (d < bestDiff) {
+        best = item;
+        bestDiff = d;
+      }
+    }
+    return { pt: best.pt, x: xOfExpUtc(best.ms) };
+  }
+
+  function handleExpMove(e: React.MouseEvent<SVGSVGElement>) {
+    const found = findClosestExposurePoint(e.clientX);
+    if (!found) {
+      setExpHoverPt(null);
+      vtsStore.setProfileHoverCoord(null);
+      return;
+    }
+    setExpHoverPt(found);
+    vtsStore.setProfileHoverCoord([found.pt.lat, found.pt.lon]);
+  }
+
+  function handleExpLeave() {
+    setExpHoverPt(null);
+    vtsStore.setProfileHoverCoord(null);
+  }
+
+  function handleExpClick(e: React.MouseEvent<SVGSVGElement>) {
+    const found = findClosestExposurePoint(e.clientX);
+    if (!found || !exposureGeom) return;
+    const p = found.pt;
+    vtsStore.setAisPlaybackPlaying(false);
+    vtsStore.setAisAtTime(p.time_utc, { refreshSnapshot: true, refreshDetail: true, keepWindow: true, unclamped: true });
+    if (p.typhoon_lat != null && p.typhoon_lon != null && p.typhoon_dist_nm != null) {
+      vtsStore.setTyphoonDistanceLink({
+        mmsi: exposureGeom.exp.mmsi,
+        vesselLat: p.lat,
+        vesselLon: p.lon,
+        stormLat: p.typhoon_lat,
+        stormLon: p.typhoon_lon,
+        distanceNm: p.typhoon_dist_nm,
+        r34Ratio: p.r34_ratio,
+        quadrant: p.typhoon_quadrant,
+        label: '沿途气象选定时刻',
+        timeUtc: p.time_utc,
+        stormObsTime: p.typhoon_obs_time,
+      });
+    }
+  }
+
+  const activeExpHover = (() => {
+    if (expHoverPt) return expHoverPt;
+    if (!state.trackHoverTimeUtc || !exposureGeom) return null;
+    const targetMs = parseUtcMs(state.trackHoverTimeUtc);
+    if (targetMs == null) return null;
+    let best = exposureGeom.pts[0];
+    let bestDiff = Math.abs(best.ms - targetMs);
+    for (const item of exposureGeom.pts) {
+      const d = Math.abs(item.ms - targetMs);
+      if (d < bestDiff) {
+        best = item;
+        bestDiff = d;
+      }
+    }
+    return { pt: best.pt, x: xOfExpUtc(best.ms) };
+  })();
 
   function findClosestTyphoonPoint(clientX: number): {
     pt: TyphoonTrackPoint;
@@ -584,6 +814,18 @@ export default function VtsBottomTray({ state }: Props) {
               <span>航行曲线 ({speedSeries.length} 船)</span>
             </button>
           )}
+          {hasExposureChart && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'exposure'}
+              className={activeTab === 'exposure' ? 'vts-tray-tab active' : 'vts-tray-tab'}
+              onClick={() => vtsStore.setBottomTrayTab('exposure')}
+            >
+              <Icon name="wind" />
+              <span>沿途风浪与暴露{state.vesselExposure ? ` (${state.vesselExposure.mmsi})` : ''}</span>
+            </button>
+          )}
           {hasTyphoonChart && (
             <button
               type="button"
@@ -634,6 +876,17 @@ export default function VtsBottomTray({ state }: Props) {
                   </span>
                 </>
               )}
+            </>
+          )}
+          {activeTab === 'exposure' && state.vesselExposure && (
+            <>
+              <span className="ok-text">MMSI {state.vesselExposure.mmsi}</span>
+              <span>最大风 {state.vesselExposure.exposure.max_wind_kt ?? '-'} kt</span>
+              <span>最大浪 {state.vesselExposure.exposure.max_swh_m ?? '-'} m</span>
+              {state.vesselExposure.exposure.min_typhoon_dist_nm != null && (
+                <span className="warn-text">近台风 {state.vesselExposure.exposure.min_typhoon_dist_nm} nm</span>
+              )}
+              <span>有效 {state.vesselExposure.exposure.observed_hours}h</span>
             </>
           )}
           {activeTab === 'typhoon' && state.selectedTyphoon && (
@@ -879,32 +1132,32 @@ export default function VtsBottomTray({ state }: Props) {
                 {formatUtcShort(winEndMs)}
               </text>
 
-              {/* 悬停垂线与轨迹同步亮点 */}
-              {speedHoverPt && (
+              {/* 悬停垂线与轨迹同步亮点（双向：曲线悬停或地图轨迹反向悬停） */}
+              {activeSpeedHover && (
                 <g>
                   <line
-                    x1={speedHoverPt.x}
-                    x2={speedHoverPt.x}
+                    x1={activeSpeedHover.x}
+                    x2={activeSpeedHover.x}
                     y1={speedTop}
                     y2={navSvgH - padB}
-                    stroke="#f59e0b"
-                    strokeWidth="1.2"
+                    stroke={activeSpeedHover.fromMap ? '#059669' : '#f59e0b'}
+                    strokeWidth="1.4"
                     strokeDasharray="2 2"
                   />
                   {navCurveMode !== 'cog' && (
                     <circle
-                      cx={speedHoverPt.x}
-                      cy={speedHoverPt.ySpeed}
+                      cx={activeSpeedHover.x}
+                      cy={activeSpeedHover.ySpeed}
                       r="4"
-                      fill="#f59e0b"
+                      fill={activeSpeedHover.fromMap ? '#059669' : '#f59e0b'}
                       stroke="#ffffff"
                       strokeWidth="1.4"
                     />
                   )}
-                  {navCurveMode !== 'speed' && speedHoverPt.yCog != null && (
+                  {navCurveMode !== 'speed' && activeSpeedHover.yCog != null && (
                     <circle
-                      cx={speedHoverPt.x}
-                      cy={speedHoverPt.yCog}
+                      cx={activeSpeedHover.x}
+                      cy={activeSpeedHover.yCog}
                       r="3.8"
                       fill="#0284c7"
                       stroke="#ffffff"
@@ -915,15 +1168,286 @@ export default function VtsBottomTray({ state }: Props) {
               )}
             </svg>
 
-            {speedHoverPt && (
+            {activeSpeedHover && (
               <div className="vts-profile-hover-readout vts-mono">
-                <span>{speedHoverPt.mmsi}</span>
-                <span>{speedHoverPt.pt.updatetime.slice(5, 19)} UTC</span>
-                <span className="ok-text">{fmtFixed(speedHoverPt.pt.speed, 1, ' kn')}</span>
-                <span>航向 {fmtFixed(speedHoverPt.pt.course, 1, '°')}</span>
+                {activeSpeedHover.fromMap && <span className="ok-text">地图联动</span>}
+                <span>{activeSpeedHover.mmsi}</span>
+                <span>{activeSpeedHover.pt.updatetime.slice(5, 19)} UTC</span>
+                <span className="ok-text">{fmtFixed(activeSpeedHover.pt.speed, 1, ' kn')}</span>
+                <span>航向 {fmtFixed(activeSpeedHover.pt.course, 1, '°')}</span>
               </div>
             )}
           </div>
+        </div>
+      )}
+
+      {/* ===== Tab 1.2: B13-B19 单船沿途风浪与台风暴露多曲线联动 ===== */}
+      {activeTab === 'exposure' && hasExposureChart && (
+        <div className="vts-profile-wrap">
+          {state.vesselExposureLoading && !exposureGeom ? (
+            <div className="vts-tray-loading">正在沿船舶轨迹批量匹配 ERA5 风/浪/涌浪与台风距离…</div>
+          ) : state.vesselExposureError ? (
+            <div className="vts-tray-loading">
+              <span>{state.vesselExposureError}</span>{' '}
+              <button
+                type="button"
+                className="vts-chip-btn primary"
+                onClick={() => void vtsStore.loadVesselExposure(state.selectedVesselMmsi || undefined, { openTray: true })}
+              >
+                重试
+              </button>
+            </div>
+          ) : !exposureGeom ? (
+            <div className="vts-tray-loading">当前时间窗口内轨迹点不足，无法绘制沿途气象曲线</div>
+          ) : (
+            <>
+              {/* B19 客观环境暴露统计条 */}
+              <div className="vts-exp-kpi-bar vts-mono">
+                <span>
+                  风速峰值 <b>{exposureGeom.exp.exposure.max_wind_kt ?? '-'} kt</b>
+                  {exposureGeom.exp.exposure.wind_exceed_hours > 0 && (
+                    <em> (≥34kt {exposureGeom.exp.exposure.wind_exceed_hours}h)</em>
+                  )}
+                </span>
+                <span>
+                  波高峰值 <b>{exposureGeom.exp.exposure.max_swh_m ?? '-'} m</b>
+                  {exposureGeom.exp.exposure.swh_exceed_hours > 0 && (
+                    <em> (≥4m {exposureGeom.exp.exposure.swh_exceed_hours}h)</em>
+                  )}
+                </span>
+                <span>涌浪峰值 <b>{exposureGeom.exp.exposure.max_swell_m ?? '-'} m</b></span>
+                {exposureGeom.exp.exposure.min_typhoon_dist_nm != null && (
+                  <button
+                    type="button"
+                    className="vts-mini-link"
+                    title="点击还原最近观测距离帧"
+                    onClick={() => {
+                      const e = exposureGeom.exp.exposure;
+                      if (
+                        e.min_typhoon_dist_time &&
+                        e.min_typhoon_dist_lat != null &&
+                        e.min_typhoon_dist_lon != null &&
+                        e.min_typhoon_storm_lat != null &&
+                        e.min_typhoon_storm_lon != null
+                      ) {
+                        vtsStore.restoreTyphoonKeyMoment({
+                          mmsi: exposureGeom.exp.mmsi,
+                          aisTime: e.min_typhoon_dist_time,
+                          vesselLat: e.min_typhoon_dist_lat,
+                          vesselLon: e.min_typhoon_dist_lon,
+                          stormLat: e.min_typhoon_storm_lat,
+                          stormLon: e.min_typhoon_storm_lon,
+                          distanceNm: e.min_typhoon_dist_nm!,
+                          r34Ratio: e.min_r34_ratio,
+                          stormObsTime: e.min_typhoon_storm_obs_time,
+                          label: '最近观测时刻',
+                          loadExposure: false,
+                        });
+                      }
+                    }}
+                  >
+                    近台风 <b>{exposureGeom.exp.exposure.min_typhoon_dist_nm} nm</b>
+                  </button>
+                )}
+                {exposureGeom.exp.exposure.min_r34_ratio != null && (
+                  <span>
+                    最小R34比 <b>{exposureGeom.exp.exposure.min_r34_ratio}</b> · R34暴露{' '}
+                    <b>{exposureGeom.exp.exposure.r34_exposure_hours}h</b>
+                  </span>
+                )}
+                <span className="vts-exp-qual">
+                  观测 {exposureGeom.exp.exposure.observed_hours}h · 缺报 {exposureGeom.exp.exposure.unknown_gap_hours}h · 气象缺测{' '}
+                  {Math.round(exposureGeom.exp.exposure.weather_missing_ratio * 100)}%
+                </span>
+              </div>
+
+              <div className={exposureGeom.hasTyBand ? 'vts-profile-chart-area xtall' : 'vts-profile-chart-area tall'}>
+                <svg
+                  ref={expSvgRef}
+                  className="vts-profile-svg"
+                  viewBox={`0 0 ${svgW} ${expSvgH}`}
+                  preserveAspectRatio="none"
+                  onMouseMove={handleExpMove}
+                  onMouseLeave={handleExpLeave}
+                  onClick={handleExpClick}
+                >
+                  {/* 缺报区间灰带（不累计暴露） */}
+                  {exposureGeom.exp.gaps.map((g, gi) => {
+                    const gs = parseUtcMs(g.start_time);
+                    const ge = parseUtcMs(g.end_time);
+                    if (gs == null || ge == null) return null;
+                    const x1 = xOfExpUtc(gs);
+                    const x2 = xOfExpUtc(ge);
+                    return (
+                      <rect
+                        key={`egap-${gi}`}
+                        x={x1}
+                        y={expB1Top}
+                        width={Math.max(2, x2 - x1)}
+                        height={expSvgH - expB1Top - 16}
+                        fill="rgba(148, 163, 184, 0.22)"
+                      />
+                    );
+                  })}
+
+                  {/* Band 1: 航速 (左蓝) + 航向 COG (右灰虚) */}
+                  {[0, 1].map((f) => {
+                    const y = expB1Top + f * expB1H;
+                    return (
+                      <g key={`eb1-${f}`}>
+                        <line x1={expPadL} x2={svgW - expPadR} y1={y} y2={y} stroke="var(--vts-border)" strokeWidth="1" />
+                        <text x={expPadL - 4} y={y + 3} textAnchor="end" className="vts-svg-axis">
+                          {f === 0 ? `${exposureGeom.maxSpeed}kn` : '0kn'}
+                        </text>
+                        <text x={svgW - expPadR + 4} y={y + 3} textAnchor="start" className="vts-svg-axis">
+                          {f === 0 ? '360°' : '0°'}
+                        </text>
+                      </g>
+                    );
+                  })}
+                  {buildExposurePaths(exposureGeom.pts, (p) => p.speed, xOfExpUtc, yOfExpSpeed, exposureGeom.gapMs).map(
+                    (d, i) => (
+                      <path key={`espd-${i}`} d={d} fill="none" stroke="#0284c7" strokeWidth="1.9" />
+                    ),
+                  )}
+                  {buildExposurePaths(exposureGeom.pts, (p) => p.course, xOfExpUtc, yOfExpCog, exposureGeom.gapMs, true).map(
+                    (d, i) => (
+                      <path key={`ecog-${i}`} d={d} fill="none" stroke="#64748b" strokeWidth="1.2" strokeDasharray="3 2" />
+                    ),
+                  )}
+
+                  {/* Band 2: ERA5 风速 (左橙) + 有效波高 swh (右蓝) + 涌浪 shts (右青虚) */}
+                  {[0, 1].map((f) => {
+                    const y = expB2Top + f * expB2H;
+                    return (
+                      <g key={`eb2-${f}`}>
+                        <line x1={expPadL} x2={svgW - expPadR} y1={y} y2={y} stroke="var(--vts-border)" strokeWidth="1" />
+                        <text x={expPadL - 4} y={y + 3} textAnchor="end" className="vts-svg-axis" style={{ fill: '#ea580c' }}>
+                          {f === 0 ? `${exposureGeom.maxWind}kt` : '0kt'}
+                        </text>
+                        <text x={svgW - expPadR + 4} y={y + 3} textAnchor="start" className="vts-svg-axis" style={{ fill: '#0284c7' }}>
+                          {f === 0 ? `${exposureGeom.maxWave}m` : '0m'}
+                        </text>
+                      </g>
+                    );
+                  })}
+                  {buildExposurePaths(exposureGeom.pts, (p) => p.wind_speed_kt, xOfExpUtc, yOfExpWind, exposureGeom.gapMs).map(
+                    (d, i) => (
+                      <path key={`ewind-${i}`} d={d} fill="none" stroke="#ea580c" strokeWidth="2.0" />
+                    ),
+                  )}
+                  {buildExposurePaths(exposureGeom.pts, (p) => p.swh_m, xOfExpUtc, yOfExpWave, exposureGeom.gapMs).map(
+                    (d, i) => (
+                      <path key={`eswh-${i}`} d={d} fill="none" stroke="#0284c7" strokeWidth="1.8" />
+                    ),
+                  )}
+                  {buildExposurePaths(exposureGeom.pts, (p) => p.swell_height_m, xOfExpUtc, yOfExpWave, exposureGeom.gapMs).map(
+                    (d, i) => (
+                      <path key={`esw-${i}`} d={d} fill="none" stroke="#0d9488" strokeWidth="1.4" strokeDasharray="4 2" />
+                    ),
+                  )}
+
+                  {/* Band 3: 台风中心距离 (左琥珀) + R34 风圈距离比 (右紫虚，带 1.0 警戒线) */}
+                  {exposureGeom.hasTyBand && (
+                    <g>
+                      {[0, 1].map((f) => {
+                        const y = expB3Top + f * expB3H;
+                        return (
+                          <g key={`eb3-${f}`}>
+                            <line x1={expPadL} x2={svgW - expPadR} y1={y} y2={y} stroke="var(--vts-border)" strokeWidth="1" />
+                            <text x={expPadL - 4} y={y + 3} textAnchor="end" className="vts-svg-axis" style={{ fill: '#b45309' }}>
+                              {f === 0 ? `${exposureGeom.maxDist}nm` : '0nm'}
+                            </text>
+                            <text x={svgW - expPadR + 4} y={y + 3} textAnchor="start" className="vts-svg-axis-right">
+                              {f === 0 ? `${exposureGeom.maxRatio.toFixed(1)}×` : '0'}
+                            </text>
+                          </g>
+                        );
+                      })}
+                      {/* R34 距离比 = 1.0 警戒线 */}
+                      <line
+                        x1={expPadL}
+                        x2={svgW - expPadR}
+                        y1={yOfExpRatio(1.0)}
+                        y2={yOfExpRatio(1.0)}
+                        stroke="#dc2626"
+                        strokeWidth="1.1"
+                        strokeDasharray="4 3"
+                      />
+                      {buildExposurePaths(exposureGeom.pts, (p) => p.typhoon_dist_nm, xOfExpUtc, yOfExpDist, exposureGeom.gapMs).map(
+                        (d, i) => (
+                          <path key={`edist-${i}`} d={d} fill="none" stroke="#d97706" strokeWidth="2.0" />
+                        ),
+                      )}
+                      {buildExposurePaths(exposureGeom.pts, (p) => p.r34_ratio, xOfExpUtc, yOfExpRatio, exposureGeom.gapMs).map(
+                        (d, i) => (
+                          <path key={`erat-${i}`} d={d} fill="none" stroke="#7c3aed" strokeWidth="1.7" strokeDasharray="3 2" />
+                        ),
+                      )}
+                    </g>
+                  )}
+
+                  {/* 当前全局 UTC 播放头 */}
+                  {curAtMs >= exposureGeom.startMs && curAtMs <= exposureGeom.endMs && (
+                    <line
+                      x1={xOfExpUtc(curAtMs)}
+                      x2={xOfExpUtc(curAtMs)}
+                      y1={expB1Top}
+                      y2={expSvgH - 16}
+                      stroke="#0f766e"
+                      strokeWidth="1.7"
+                    />
+                  )}
+
+                  {/* X轴 UTC 时间 */}
+                  <text x={expPadL} y={expSvgH - 3} textAnchor="start" className="vts-svg-axis">
+                    {formatUtcShort(exposureGeom.startMs)}
+                  </text>
+                  <text x={expPadL + expPlotW / 2} y={expSvgH - 3} textAnchor="middle" className="vts-svg-axis">
+                    {formatUtcShort(exposureGeom.startMs + exposureGeom.spanMs / 2)}
+                  </text>
+                  <text x={svgW - expPadR} y={expSvgH - 3} textAnchor="end" className="vts-svg-axis">
+                    {formatUtcShort(exposureGeom.endMs)}
+                  </text>
+
+                  {/* 共享游标垂线 */}
+                  {activeExpHover && (
+                    <line
+                      x1={activeExpHover.x}
+                      x2={activeExpHover.x}
+                      y1={expB1Top}
+                      y2={expSvgH - 16}
+                      stroke="#f59e0b"
+                      strokeWidth="1.4"
+                      strokeDasharray="2 2"
+                    />
+                  )}
+                </svg>
+
+                {activeExpHover && (
+                  <div className="vts-profile-hover-readout vts-mono">
+                    <span>{activeExpHover.pt.time_utc.slice(5, 19)} UTC</span>
+                    <span>航速 {fmtFixed(activeExpHover.pt.speed, 1, 'kn')}</span>
+                    <span>航向 {fmtFixed(activeExpHover.pt.course, 0, '°')}</span>
+                    <span className="warn-text">
+                      风 {activeExpHover.pt.wind_speed_kt != null ? `${activeExpHover.pt.wind_speed_kt}kt` : '-'}
+                    </span>
+                    <span className="ok-text">
+                      浪 {activeExpHover.pt.swh_m != null ? `${activeExpHover.pt.swh_m}m` : '-'}
+                      {activeExpHover.pt.swell_height_m != null ? `/涌${activeExpHover.pt.swell_height_m}m` : ''}
+                    </span>
+                    {activeExpHover.pt.typhoon_dist_nm != null && (
+                      <span>
+                        台风 {activeExpHover.pt.typhoon_dist_nm}nm
+                        {activeExpHover.pt.r34_ratio != null ? ` (比${activeExpHover.pt.r34_ratio})` : ''}
+                      </span>
+                    )}
+                    {activeExpHover.pt.era5_time && <span>ERA5 {activeExpHover.pt.era5_time.slice(11, 16)}</span>}
+                  </div>
+                )}
+              </div>
+            </>
+          )}
         </div>
       )}
 
