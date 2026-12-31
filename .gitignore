@@ -19,3 +19,4 @@ workspace/
 *.sqlite3-wal
 node_modules/
 frontend/dist/
+native/opens100_bridge/build/

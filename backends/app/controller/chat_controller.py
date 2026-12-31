@@ -91,6 +91,7 @@ async def ask_stream(
         body.question,
         body.request_id,
         options=body.options.model_dump() if body.options else None,
+        map_context=body.map_context,
     )
     return create_sse_response(chat.stream_job(jid), request=request)
 

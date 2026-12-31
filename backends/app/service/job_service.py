@@ -32,6 +32,7 @@ class _JobRecord:
     question: str
     options: dict[str, Any]
     request_id: str | None = None
+    map_context: dict[str, Any] | None = None
     status: str = "running"
     stream_events: deque[tuple[int, AgentEvent]] = field(
         default_factory=lambda: deque(maxlen=MAX_STREAM_EVENTS)
@@ -117,6 +118,7 @@ class JobService:
         request_id: str | None = None,
         *,
         options: AnswerOptions | dict[str, Any] | None = None,
+        map_context: dict[str, Any] | None = None,
     ) -> str:
         """校验幂等性与并发配额后，创建异步后台问答任务并返回 job_id。"""
         cleaned = (question or "").strip()
@@ -137,7 +139,14 @@ class JobService:
             raise AppError(ErrorCode.CONFLICT, f"最多同时运行 {MAX_CONCURRENT_JOBS} 个任务")
 
         jid = uuid.uuid4().hex
-        job = _JobRecord(id=jid, session=sid, question=cleaned, options=opts, request_id=request_id)
+        job = _JobRecord(
+            id=jid,
+            session=sid,
+            question=cleaned,
+            options=opts,
+            request_id=request_id,
+            map_context=dict(map_context) if map_context else None,
+        )
         self._jobs[jid] = job
         self._publish(job, AgentEvent.stage_event("accepted", job_id=jid))
 
@@ -165,6 +174,7 @@ class JobService:
                     job.session,
                     job.question,
                     options=job.options,
+                    map_context=job.map_context,
                     on_event=observer.wrap_event_sink(lambda ev: None if job.done else self._publish(job, ev)),
                     request_id=job.request_id or job.id,
                     persist=False,

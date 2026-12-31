@@ -1,3 +1,5 @@
+import type { MapAction } from './types/vts';
+
 export interface AnswerOptions { model: string; thinking: boolean; web_search: boolean; skills: string[] }
 export interface SkillOption { name: string; description: string }
 export interface Session { id: string; title: string }
@@ -13,6 +15,7 @@ export interface Answer {
   question: string; answer: string; status?: string; answer_mode?: string;
   validation?: string; citations?: Source[];
   artifacts?: Artifact[];
+  map_overlays?: MapAction[];
   tool_calls?: {tool?: string; error?: string; assessment?: string}[];
   service_warnings?: Record<string, string>;
   context_stats?: { request_id?: string };

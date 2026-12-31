@@ -21,6 +21,7 @@ COMMANDS: dict[str, tuple[str, str, str]] = {
     "embed": (".ingestion.indexer", "embed_main", "向量化并发布完整批次"),
     "import": (".ingestion.indexer", "import_main", "导入已发布的向量批次"),
     "database": (".repository.postgres_repo", "main", "初始化或检查 PostgreSQL 知识库"),
+    "chart": (".repository.chart_repo", "main", "构建或检查 IHO S-100 电子海图空间索引（OpenS100-skia）"),
     "catalog-sync": (
         ".cli",
         "catalog_sync_main",

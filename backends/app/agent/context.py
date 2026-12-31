@@ -19,7 +19,7 @@ HARD_TOKEN_LIMIT = 96_000
 COMPACT_TRIGGER_STEPS = 24
 RECENT_RAW_WINDOW = 8
 MAX_SHELL_PREVIEW_CHARS = 2_400
-MAX_DATA_PREVIEW_CHARS = 3_600
+MAX_DATA_PREVIEW_CHARS = 8_000
 MAX_TEXT_TOOL_PREVIEW_CHARS = 16_000
 MAX_SUMMARY_CHARS = 8_000
 MAX_CONSECUTIVE_FAILURES = 3
@@ -126,7 +126,7 @@ def build_observation_card(
 
     card["status"] = "ok"
     is_ais = name.startswith("ais__")
-    is_data = is_ais or name.startswith("weather__")
+    is_data = is_ais or name.startswith(("weather__", "chart__", "routing__"))
     if sources:
         card["sources"] = [
             {
@@ -184,6 +184,7 @@ class AgentContextManager:
     active_skills: dict[str, str] = field(default_factory=dict)
     evidence: list[dict[str, Any]] = field(default_factory=list)
     observations: list[dict[str, Any]] = field(default_factory=list)
+    map_overlays: list[dict[str, Any]] = field(default_factory=list)
     working_steps: list[dict[str, Any]] = field(default_factory=list)
     tool_turns: list[tuple[int, list[dict[str, Any]]]] = field(default_factory=list)
     compacted_memory: dict[str, Any] | None = None
@@ -413,6 +414,23 @@ class AgentContextManager:
     # 消息拼装、Token 预算与滚动记忆压缩
     # ------------------------------------------------------------------
 
+    def _build_dynamic_prompt(self, current_time: str) -> str:
+        """构建末尾动态上下文提示词（时间、已激活技能、压缩记忆与循环熔断提醒）。"""
+        parts = [f"当前 UTC 时间：{current_time}"]
+        if self.active_skills:
+            parts.append("已激活工作流技能（适用时请严格遵循）：\n" + self.skill_instructions)
+        if self.compacted_memory is not None:
+            parts.append(
+                "历史压缩记忆（compacted_memory）：\n"
+                + json.dumps(self.compacted_memory, ensure_ascii=False, sort_keys=True)
+            )
+        if self.consecutive_failures >= 2:
+            parts.append(
+                f"【循环提醒】已连续出现 {self.consecutive_failures} 次失败或无效操作，"
+                "请切换策略、修正参数，或直接停止调用工具并如实说明情况。"
+            )
+        return "<runtime_context>\n" + "\n\n".join(parts) + "\n</runtime_context>"
+
     def build_tool_messages(
         self,
         system_prompt: str,
@@ -420,7 +438,7 @@ class AgentContextManager:
         current_time: str,
         extra_context: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
-        """按 KV-Cache 友好顺序拼装消息（静态提示 -> 历史对话 -> 当前任务与技能 -> 工具回合）。"""
+        """按“开头纯静态 -> 中间只追加 -> 末尾动态提示词”拼装消息，最大化前缀 KV-Cache 命中率。"""
         sys_text = system_prompt
         if extra_context:
             sys_text += "\n\n可用背景信息：\n" + json.dumps(extra_context, ensure_ascii=False, sort_keys=True)
@@ -430,30 +448,12 @@ class AgentContextManager:
             if msg.get("role") in ("user", "assistant"):
                 messages.append({"role": msg["role"], "content": str(msg.get("content") or "")})
 
-        user_parts = [f"当前 UTC 时间：{current_time}"]
-        if self.active_skills:
-            user_parts.append("已激活工作流技能（适用时请严格遵循）：\n" + self.skill_instructions)
-        user_parts.append(f"用户问题：{self.question}")
-        if self.compacted_memory is not None:
-            user_parts.append(
-                "历史压缩记忆（compacted_memory）：\n"
-                + json.dumps(self.compacted_memory, ensure_ascii=False, sort_keys=True)
-            )
-        messages.append({"role": "user", "content": "\n\n".join(user_parts)})
+        messages.append({"role": "user", "content": self.question})
 
         for _, turn in self.tool_turns:
             messages.extend(turn)
 
-        if self.consecutive_failures >= 2:
-            messages.append(
-                {
-                    "role": "user",
-                    "content": (
-                        f"【循环提醒】已连续出现 {self.consecutive_failures} 次失败或无效操作，"
-                        "请切换策略、修正参数，或直接停止调用工具并如实说明情况。"
-                    ),
-                }
-            )
+        messages.append({"role": "user", "content": self._build_dynamic_prompt(current_time)})
         return messages
 
     def working_tokens(

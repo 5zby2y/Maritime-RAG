@@ -12,6 +12,7 @@ from ..common.exceptions import error_message
 from ..common.models import ToolCallRequest
 from ..tools.registry import ToolRegistry, tool_sources
 from .context import AgentContextManager, DedupMode, is_shell_tool, shell_failed
+from .map_actions import MAX_MAP_OVERLAYS, extract_map_action
 
 MAX_SINGLE_TOOL_TIMEOUT = 180.0
 MAX_PARALLEL_TOOLS = 4
@@ -81,11 +82,12 @@ class ToolExecutor:
         arguments: dict[str, Any],
         *,
         allowed_names: set[str],
+        call_id: str = "",
         timeout: float = MAX_SINGLE_TOOL_TIMEOUT,
         semaphore: asyncio.Semaphore | None = None,
     ) -> tuple[Any | None, list[dict[str, Any]], str | None]:
         """调用单个工具并返回 (output, sources, error)。"""
-        self._emit("tool_running", tool=name, arguments=arguments)
+        self._emit("tool_running", tool=name, call_id=call_id, arguments=arguments)
         try:
             async with semaphore or nullcontext():
                 output = await self.tools.call(
@@ -103,13 +105,14 @@ class ToolExecutor:
         call: ToolCallRequest,
         error: str,
         *,
+        call_id: str = "",
         emit_failure: bool,
     ) -> dict[str, Any]:
         args = call.arguments if isinstance(call.arguments, dict) else {}
         card = ctx.record_step(call.name, args, error=error)
         ctx.observations.append({"tool": call.name, "error": error})
         if emit_failure:
-            self._emit("tool_failed", tool=call.name, error=error)
+            self._emit("tool_failed", tool=call.name, call_id=call_id, error=error)
         return card
 
     def _record_result(
@@ -120,11 +123,12 @@ class ToolExecutor:
         sources: list[dict[str, Any]],
         run_error: str | None,
         *,
+        call_id: str = "",
         dedup_mode: DedupMode,
         mutates_ws: bool,
     ) -> tuple[dict[str, Any], bool]:
         if run_error is not None:
-            return self._record_error(ctx, call, run_error, emit_failure=True), False
+            return self._record_error(ctx, call, run_error, call_id=call_id, emit_failure=True), False
 
         name = call.name
         args = call.arguments or {}
@@ -146,9 +150,15 @@ class ToolExecutor:
         obs: dict[str, Any] = {"tool": name, "arguments": args}
         if failed_shell:
             obs["error"] = card.get("error") or "Shell 执行失败"
-            self._emit("tool_failed", tool=name, error=obs["error"])
+            self._emit("tool_failed", tool=name, call_id=call_id, error=obs["error"])
         else:
-            self._emit("tool_complete", tool=name, sources=len(added))
+            self._emit("tool_complete", tool=name, call_id=call_id, sources=len(added))
+            map_action = extract_map_action(name, args, output)
+            if map_action is not None:
+                ctx.map_overlays.append(map_action)
+                if len(ctx.map_overlays) > MAX_MAP_OVERLAYS:
+                    ctx.map_overlays = ctx.map_overlays[-MAX_MAP_OVERLAYS:]
+                self._emit("map_action", map_action=map_action)
         if added:
             obs["sources"] = len(added)
         if artifacts:
@@ -202,14 +212,15 @@ class ToolExecutor:
 
         async def run_one(idx: int, timeout: float, sem: asyncio.Semaphore | None = None) -> bool:
             call = calls[idx]
+            cid = call.id or f"call_{idx}"
             output, sources, run_error = await self.invoke_one(
                 call.name, call.arguments or {},
-                allowed_names=allowed_names, timeout=timeout, semaphore=sem,
+                allowed_names=allowed_names, call_id=cid, timeout=timeout, semaphore=sem,
             )
             dedup_mode, mutates_ws = policies[idx]
             card, ok = self._record_result(
                 ctx, call, output, sources, run_error,
-                dedup_mode=dedup_mode, mutates_ws=mutates_ws,
+                call_id=cid, dedup_mode=dedup_mode, mutates_ws=mutates_ws,
             )
             cards[idx] = card
             return ok

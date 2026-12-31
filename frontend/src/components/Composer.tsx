@@ -1,6 +1,7 @@
 import { useEffect, type RefObject } from 'react';
 import type { ChatState } from '../types';
 import type { ChatActions } from '../lib/chat';
+import { useVtsStore, vtsStore } from '../lib/vtsStore';
 import Icon from './Icon';
 
 interface Props {
@@ -11,6 +12,7 @@ interface Props {
 export default function Composer({state, chat, input, showBottom, onSend, onBottom}: Props) {
   const locked = state.phase !== 'ready';
   const active = !!state.job;
+  const { mapContext } = useVtsStore();
   useEffect(() => {
     if (input.current) {
       input.current.style.height = 'auto';
@@ -21,6 +23,21 @@ export default function Composer({state, chat, input, showBottom, onSend, onBott
       <div className="composer-area">
         <div className="status-row"><span id="status" role="status" aria-live="polite">{state.status}</span>{showBottom && <button className="text-button" onClick={onBottom}>回到最新 ↓</button>}</div>
         <form className="composer" onSubmit={e => { e.preventDefault(); onSend(); }}>
+          {mapContext && (
+            <div className="map-context-chip-row" aria-label="已关联海图上下文">
+              <span className="map-context-chip">
+                <Icon name="map"/>
+                <span>已关联：{mapContext.label}</span>
+                <button
+                  type="button"
+                  aria-label="解除海图上下文关联"
+                  onClick={() => vtsStore.setMapContext(null)}
+                >
+                  ×
+                </button>
+              </span>
+            </div>
+          )}
           <label className="sr-only" htmlFor="question">输入海事问题</label>
           <textarea id="question" ref={input} rows={2} maxLength={2000} required disabled={locked} placeholder="输入问题，查找海事资料或调用工具…" value={state.draft} onChange={e => chat.setDraft(e.target.value)} onKeyDown={e => {
             if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) { e.preventDefault(); onSend(); }

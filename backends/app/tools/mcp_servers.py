@@ -1,8 +1,8 @@
-"""Streamable HTTP MCP 服务端统一挂载与生命周期管理（/mcp/ais/、/mcp/weather/ 与 /mcp/deepseek/）。
+"""Streamable HTTP MCP 服务端统一挂载与生命周期管理（/mcp/ais/、/mcp/weather/、/mcp/chart/、/mcp/routing/ 与 /mcp/deepseek/）。
 
 职责边界：
 - 本模块只负责“装配与挂载”MCP 子应用到 FastAPI，不编写具体业务工具逻辑；
-- 具体工具分别定义在 `tools/mcp/ais_tool.py`、`tools/mcp/weather_tool.py` 与 `tools/mcp/web_tool.py`。
+- 具体工具分别定义在 `tools/mcp/ais_tool.py`、`tools/mcp/weather_tool.py`、`tools/mcp/chart_tool.py`、`tools/mcp/routing_tool.py` 与 `tools/mcp/web_tool.py`。
 """
 
 from __future__ import annotations
@@ -19,6 +19,8 @@ from mcp.server import MCPServer
 from ..config.settings import Settings
 from ..repository.ais_repo import reset_workspace_scope, set_workspace_scope
 from .mcp.ais_tool import build_ais_server
+from .mcp.chart_tool import build_chart_server
+from .mcp.routing_tool import build_routing_server
 from .mcp.weather_tool import build_weather_server
 from .mcp.web_tool import build_web_server
 
@@ -71,6 +73,8 @@ def mount_mcp_servers(
     *,
     ais_repo: Any | None = None,
     weather_repo: Any | None = None,
+    chart_repo: Any | None = None,
+    routing_service: Any | None = None,
     web_client: Any | None = None,
     prefix: str = "/mcp",
 ) -> dict[str, MCPServer]:
@@ -80,6 +84,8 @@ def mount_mcp_servers(
         api: 主 FastAPI 应用实例。
         ais_repo: 纯 AIS 只读仓储；传入时挂载 `/mcp/ais/`。
         weather_repo: 海洋气象与台风只读仓储；传入时挂载 `/mcp/weather/`。
+        chart_repo: IHO S-100 电子海图只读仓储；传入时挂载 `/mcp/chart/`。
+        routing_service: S-100 确定性路径规划与安全护栏服务；传入时挂载 `/mcp/routing/`。
         web_client: 联网搜索与抓网页客户端；传入时挂载 `/mcp/deepseek/`。
         prefix: 统一 URL 前缀，默认 `/mcp`。
     """
@@ -89,6 +95,10 @@ def mount_mcp_servers(
         servers["ais"] = build_ais_server(ais_repo)
     if weather_repo is not None:
         servers["weather"] = build_weather_server(weather_repo)
+    if chart_repo is not None:
+        servers["chart"] = build_chart_server(chart_repo)
+    if routing_service is not None:
+        servers["routing"] = build_routing_server(routing_service)
     if web_client is not None:
         servers["deepseek"] = build_web_server(web_client)
 

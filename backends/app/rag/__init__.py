@@ -1,4 +1,4 @@
-"""海事 RAG 检索、重排与逐字引文校验核心模块导出（按需延迟加载，避免引入重型数据库依赖）。"""
+"""海事 RAG 检索、重排与证据整理核心模块导出（按需延迟加载，避免引入重型数据库依赖）。"""
 
 from __future__ import annotations
 
@@ -7,13 +7,10 @@ from typing import Any
 
 _EXPORTS: dict[str, tuple[str, str]] = {
     "CITATION_TAG_RE": (".citation", "CITATION_TAG_RE"),
-    "normalized_quote": (".citation", "normalized_quote"),
+    "STRUCTURED_DATA_TYPES": (".citation", "STRUCTURED_DATA_TYPES"),
+    "extract_cited_ids": (".citation", "extract_cited_ids"),
     "prepare_evidence": (".citation", "prepare_evidence"),
-    "quote_choices": (".citation", "quote_choices"),
-    "render_answer": (".citation", "render_answer"),
-    "restore_selected_quotes": (".citation", "restore_selected_quotes"),
-    "validate_answer": (".citation", "validate_answer"),
-    "validate_claim_consistency": (".citation", "validate_claim_consistency"),
+    "strip_unknown_citations": (".citation", "strip_unknown_citations"),
     "COMPARISON_RE": (".query_rewriter", "COMPARISON_RE"),
     "LexicalTerm": (".query_rewriter", "LexicalTerm"),
     "build_lexical_terms": (".query_rewriter", "build_lexical_terms"),

@@ -131,7 +131,7 @@ class SessionRepository:
                 (sid,),
             ):
                 parsed = _parse_turn_result(row["result"])
-                if not parsed or parsed.get("status") == "invalid":
+                if not parsed:
                     continue
                 question = str(row["question"] or "")
                 answer = str(parsed.get("answer") or "")

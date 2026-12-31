@@ -19,6 +19,11 @@ ENV_FILE = BACKEND_ROOT / ".env"                           # 本地开发环境�
 DATA_DIR = PROJECT_ROOT / "data"                           # 项目数据根目录（PDF、切片、向量、AIS 等）
 DEFAULT_AIS_DATA_DIR = DATA_DIR / "ais"                    # 默认 AIS Parquet 数据目录
 DEFAULT_WEATHER_DATA_DIR = DATA_DIR / "weather"            # 默认海洋气象（ERA5）与台风数据目录
+DEFAULT_CHART_DATA_DIR = DATA_DIR / "chart"                # 默认 IHO S-100 电子海图数据目录（s101/s102）
+DEFAULT_OPENS100_BRIDGE_BIN = (
+    PROJECT_ROOT / "native" / "opens100_bridge" / "build" / "opens100_bridge.exe"
+)
+DEFAULT_OPENS100_FC_PATH = DEFAULT_CHART_DATA_DIR / "fc" / "S-101_FC.xml"
 GENERATED_DIR = DATA_DIR / "generated"                     # Agent 生成并发布供前端下载的附件目录
 WORKSPACE_DIR = PROJECT_ROOT / "workspace"                 # Agent Shell / 文件工具的隔离工作区根目录
 DEFAULT_SESSIONS_DB = DATA_DIR / "chat" / "sessions.sqlite3"  # 会话与历史问答 SQLite 数据库路径
@@ -44,6 +49,9 @@ class Settings(BaseSettings):
     db_connect_timeout: int = 10
     ais_data_dir: Path = DEFAULT_AIS_DATA_DIR
     weather_data_dir: Path = DEFAULT_WEATHER_DATA_DIR
+    chart_data_dir: Path = DEFAULT_CHART_DATA_DIR
+    opens100_bridge_bin: Path = DEFAULT_OPENS100_BRIDGE_BIN
+    opens100_fc_path: Path = DEFAULT_OPENS100_FC_PATH
 
     deepseek_api_key: SecretStr = SecretStr("")
     deepseek_base_url: str = "https://api.deepseek.com"

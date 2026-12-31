@@ -66,6 +66,7 @@ class AskRequest(BaseModel):
     question: Annotated[StrictStr, Field(min_length=1, max_length=2000)]
     request_id: Identifier | None = None  # 前端幂等键，防止网络重发创建重复任务
     options: AnswerOptions | None = None
+    map_context: dict[str, Any] | None = None  # 海图大屏当前选中的结构化对象上下文
 
 
 class SessionRequest(BaseModel):

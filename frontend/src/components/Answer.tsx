@@ -171,8 +171,7 @@ function SourceCard({ source, prefix }: { source: Source; prefix: string }) {
 }
 
 function getAnswerBadge(answer: Answer): [string, boolean] {
-  if (answer.validation === 'failed' || answer.status === 'invalid') return ['引用未通过校验', true];
-  if (answer.validation === 'passed') return ['引用原文已校验', false];
+  if (answer.validation === 'evidence_grounded') return ['知识库依据', false];
   if (answer.validation === 'web_grounded') return ['联网资料参考', false];
   if (answer.status === 'insufficient') return ['证据不足', true];
   if (answer.answer_mode === 'tools') return ['工具分析', false];

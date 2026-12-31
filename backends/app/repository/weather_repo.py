@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import re
 import threading
+from collections import OrderedDict
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta
@@ -30,9 +31,66 @@ MAX_WEATHER_POINTS = 168
 MS_TO_KT = 1.9438444924406
 
 _BEAUFORT_MS = (0.3, 1.6, 3.4, 5.5, 8.0, 10.8, 13.9, 17.2, 20.8, 24.5, 28.5, 32.7)
+_COMPASS_16 = ("N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE", "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW")
 _ERA5_FILE_RE = re.compile(r"^(oper|wave)_(\d{4})_(\d{2})\.nc$", re.IGNORECASE)
+_ERA5_HOUR_CACHE_SIZE = 24
 _STORM_KEYS = ("sid", "name", "basin", "start_time", "end_time", "peak_wind_kt", "min_pres_hpa")
 _NETCDF_LOCK = threading.Lock()  # libnetcdf/HDF5 默认非线程安全，读取 .nc 时统一串行保护
+
+
+def _compass_16(deg: float) -> str:
+    return _COMPASS_16[int(((deg % 360.0) + 11.25) // 22.5) % 16]
+
+
+def _bilinear_sample(lats: np.ndarray, lons: np.ndarray, grid: np.ndarray, lat: float, lon: float) -> float | None:
+    """在北→南降序 lats 与西→东升序 lons 的 2D 网格上做双线性插值，自动跳过陆地 NaN。"""
+    n_lat, n_lon = grid.shape
+    if n_lat == 0 or n_lon == 0:
+        return None
+    if lat > float(lats[0]) + 0.5 or lat < float(lats[-1]) - 0.5 or lon < float(lons[0]) - 0.5 or lon > float(lons[-1]) + 0.5:
+        return None
+    neg_lats = -lats
+    r_hi = int(np.searchsorted(neg_lats, -lat))
+    r0 = max(0, min(n_lat - 1, r_hi - 1))
+    r1 = max(0, min(n_lat - 1, r_hi))
+    c_hi = int(np.searchsorted(lons, lon))
+    c0 = max(0, min(n_lon - 1, c_hi - 1))
+    c1 = max(0, min(n_lon - 1, c_hi))
+
+    y0, y1 = float(lats[r0]), float(lats[r1])
+    x0, x1 = float(lons[c0]), float(lons[c1])
+    ty = 0.0 if abs(y1 - y0) < 1e-9 else max(0.0, min(1.0, (lat - y0) / (y1 - y0)))
+    tx = 0.0 if abs(x1 - x0) < 1e-9 else max(0.0, min(1.0, (lon - x0) / (x1 - x0)))
+
+    corners = (
+        (grid[r0, c0], (1.0 - ty) * (1.0 - tx)),
+        (grid[r0, c1], (1.0 - ty) * tx),
+        (grid[r1, c0], ty * (1.0 - tx)),
+        (grid[r1, c1], ty * tx),
+    )
+    w_sum = 0.0
+    v_sum = 0.0
+    for val, w in corners:
+        fv = float(val)
+        if math.isfinite(fv) and w > 0:
+            v_sum += fv * w
+            w_sum += w
+    if w_sum <= 1e-9:
+        nr = r0 if abs(lat - y0) <= abs(lat - y1) else r1
+        nc = c0 if abs(lon - x0) <= abs(lon - x1) else c1
+        fv = float(grid[nr, nc])
+        return fv if math.isfinite(fv) else None
+    return v_sum / w_sum
+
+
+def _bilinear_angle_deg(lats: np.ndarray, lons: np.ndarray, deg_grid: np.ndarray, lat: float, lon: float) -> float | None:
+    """对角度网格（0~360°）按 sin/cos 分量双线性插值，避免跨越 0°/360° 产生 180° 错误均值。"""
+    rad = np.deg2rad(deg_grid)
+    s_val = _bilinear_sample(lats, lons, np.sin(rad), lat, lon)
+    c_val = _bilinear_sample(lats, lons, np.cos(rad), lat, lon)
+    if s_val is None or c_val is None or (abs(s_val) < 1e-9 and abs(c_val) < 1e-9):
+        return None
+    return round((math.degrees(math.atan2(s_val, c_val)) + 360.0) % 360.0, 1)
 
 
 def _wind_from_uv(u10: float, v10: float) -> tuple[float, float, float, int]:
@@ -86,6 +144,48 @@ class WeatherRepository:
     ) -> None:
         self._weather_dir = Path(weather_dir).expanduser()
         self._ais_data_dir = Path(ais_data_dir).expanduser()
+        self._era5_coverage_cache: dict[str, Any] | None = None
+        self._era5_hour_cache: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
+        self._cache_lock = threading.Lock()
+
+    def get_era5_coverage(self) -> dict[str, Any] | None:
+        """读取并缓存本地 ERA5 风浪 NetCDF 的真实经纬度边界与 UTC 时间覆盖范围。"""
+        if self._era5_coverage_cache is not None:
+            return dict(self._era5_coverage_cache)
+        files = self._era5_files("oper") + self._era5_files("wave")
+        if not files:
+            return None
+        min_lon = min_lat = float("inf")
+        max_lon = max_lat = float("-inf")
+        min_ts: str | None = None
+        max_ts: str | None = None
+        for fp in files:
+            try:
+                with _NETCDF_LOCK, xr.open_dataset(fp, engine="netcdf4") as ds:
+                    if "longitude" in ds.coords and "latitude" in ds.coords:
+                        min_lon = min(min_lon, float(ds.longitude.min()))
+                        max_lon = max(max_lon, float(ds.longitude.max()))
+                        min_lat = min(min_lat, float(ds.latitude.min()))
+                        max_lat = max(max_lat, float(ds.latitude.max()))
+                    t_coord = next((c for c in ds.coords if "time" in str(c).lower()), None)
+                    if t_coord is not None and ds[t_coord].size > 0:
+                        t0 = str(ds[t_coord].values[0])[:19].replace("T", " ")
+                        t1 = str(ds[t_coord].values[-1])[:19].replace("T", " ")
+                        if min_ts is None or t0 < min_ts:
+                            min_ts = t0
+                        if max_ts is None or t1 > max_ts:
+                            max_ts = t1
+            except Exception:  # noqa: BLE001
+                continue
+        if not (math.isfinite(min_lon) and math.isfinite(max_lon) and math.isfinite(min_lat) and math.isfinite(max_lat)):
+            return None
+        cov = {
+            "bbox": [round(min_lon, 3), round(min_lat, 3), round(max_lon, 3), round(max_lat, 3)],
+            "time_range": {"min_time": min_ts, "max_time": max_ts},
+            "file_count": len(files),
+        }
+        self._era5_coverage_cache = cov
+        return dict(cov)
 
     def _era5_files(self, kind: str, months: set[tuple[int, int]] | None = None) -> list[Path]:
         edir = self._weather_dir / "era5"
@@ -164,7 +264,7 @@ class WeatherRepository:
             conds.append("upper(basin) = upper($basin)")
             params["basin"] = basin.strip()
         if name:
-            conds.append("name ILIKE $name_like ESCAPE '\\'")
+            conds.append("(name ILIKE $name_like ESCAPE '\\' OR sid ILIKE $name_like ESCAPE '\\')")
             params["name_like"] = f"%{escape_like(name.strip())}%"
 
         with self._duckdb_conn() as conn:
@@ -305,6 +405,348 @@ class WeatherRepository:
         if is_area:
             return self._summarize_area_weather(oper_ds, wave_ds, lat, q_lat, lon, q_lon, step_hours)
         return self._summarize_point_weather(oper_ds, wave_ds, lat, lon, step_hours)
+
+    # ------------------------------------------------------------------
+    # Round 2A (B01-B06): ERA5 整点网格缓存、风浪场切片与单点实时查询
+    # ------------------------------------------------------------------
+
+    def _load_era5_hour_grid(self, kind: str, target_dt: datetime) -> dict[str, Any] | None:
+        """按整点 UTC 时间加载并 LRU 缓存 ERA5 2D 网格（北→南降序 lat，西→东升序 lon）。"""
+        hour_dt = (target_dt + timedelta(minutes=30)).replace(minute=0, second=0, microsecond=0)
+        hour_key = hour_dt.isoformat(sep=" ")
+        cache_key = (kind, hour_key)
+        with self._cache_lock:
+            cached = self._era5_hour_cache.get(cache_key)
+            if cached is not None:
+                self._era5_hour_cache.move_to_end(cache_key)
+                return cached
+
+        files = self._era5_files(kind, {(hour_dt.year, hour_dt.month)})
+        if not files:
+            return None
+
+        target_np = np.datetime64(hour_dt)
+        loaded: dict[str, Any] | None = None
+        for fp in files:
+            with _NETCDF_LOCK, xr.open_dataset(fp, engine="netcdf4") as ds:
+                t_coord = next((c for c in ds.coords if "time" in str(c).lower()), None)
+                if t_coord is None or ds[t_coord].size == 0:
+                    continue
+                t_vals = ds[t_coord].values
+                diffs = np.abs((t_vals - target_np) / np.timedelta64(1, "s"))
+                best_idx = int(np.argmin(diffs))
+                if float(diffs[best_idx]) > 3600.0:
+                    continue
+                matched_ts = str(t_vals[best_idx])[:19].replace("T", " ")
+                sub = ds.isel({t_coord: best_idx})
+                lats = np.asarray(sub["latitude"].values, dtype=np.float32)
+                lons = np.asarray(sub["longitude"].values, dtype=np.float32)
+                flip_lat = lats.size >= 2 and float(lats[0]) < float(lats[-1])
+                flip_lon = lons.size >= 2 and float(lons[0]) > float(lons[-1])
+                if flip_lat:
+                    lats = lats[::-1].copy()
+                if flip_lon:
+                    lons = lons[::-1].copy()
+
+                arrays: dict[str, np.ndarray] = {}
+                want_vars = ("u10", "v10", "msl") if kind == "oper" else ("swh", "shts", "mdts")
+                for var in want_vars:
+                    if var not in sub.data_vars:
+                        continue
+                    arr = np.asarray(sub[var].values, dtype=np.float32)
+                    if flip_lat:
+                        arr = arr[::-1, :]
+                    if flip_lon:
+                        arr = arr[:, ::-1]
+                    arrays[var] = arr.copy()
+                loaded = {"matched_time": matched_ts, "lats": lats, "lons": lons, "arrays": arrays}
+                break
+
+        if loaded is None:
+            return None
+
+        with self._cache_lock:
+            self._era5_hour_cache[cache_key] = loaded
+            self._era5_hour_cache.move_to_end(cache_key)
+            while len(self._era5_hour_cache) > _ERA5_HOUR_CACHE_SIZE:
+                self._era5_hour_cache.popitem(last=False)
+        return loaded
+
+    def get_era5_field(
+        self,
+        field: str,
+        at_time: str,
+        *,
+        min_lon: float | None = None,
+        min_lat: float | None = None,
+        max_lon: float | None = None,
+        max_lat: float | None = None,
+        max_dim: int = 84,
+        arrow_target: int = 16,
+    ) -> dict[str, Any]:
+        """返回指定 UTC 时刻与视野的 ERA5 风场/有效波高/涌浪色斑格网及方向箭头矢量。"""
+        field_clean = (field or "").strip().lower()
+        if field_clean not in ("wind", "wave", "swell"):
+            raise ValueError("field 必须是 wind、wave 或 swell")
+        at_dt = parse_utc_timestamp(at_time, "at_time")
+        if at_dt is None:
+            raise ValueError("at_time 不能为空")
+        max_dim = max(16, min(160, int(max_dim)))
+        arrow_target = max(6, min(28, int(arrow_target)))
+
+        kind = "oper" if field_clean == "wind" else "wave"
+        grid_pack = self._load_era5_hour_grid(kind, at_dt)
+        if grid_pack is None:
+            cov = self.get_era5_coverage()
+            return {
+                "field": field_clean,
+                "coverage_status": "outside_time_range",
+                "requested_time": at_dt.isoformat(sep=" "),
+                "matched_time": None,
+                "era5_time_range": cov.get("time_range") if cov else None,
+                "bbox": None,
+                "rows": 0,
+                "cols": 0,
+                "values": [],
+                "vectors": [],
+                "stats": {"min": None, "max": None, "mean": None},
+            }
+
+        lats: np.ndarray = grid_pack["lats"]
+        lons: np.ndarray = grid_pack["lons"]
+        arrays: dict[str, np.ndarray] = grid_pack["arrays"]
+
+        d_min_lon, d_max_lon = float(lons[0]), float(lons[-1])
+        d_min_lat, d_max_lat = float(lats[-1]), float(lats[0])
+
+        q_min_lon = max(d_min_lon, float(min_lon)) if min_lon is not None else d_min_lon
+        q_max_lon = min(d_max_lon, float(max_lon)) if max_lon is not None else d_max_lon
+        q_min_lat = max(d_min_lat, float(min_lat)) if min_lat is not None else d_min_lat
+        q_max_lat = min(d_max_lat, float(max_lat)) if max_lat is not None else d_max_lat
+
+        if q_min_lon >= q_max_lon or q_min_lat >= q_max_lat:
+            return {
+                "field": field_clean,
+                "coverage_status": "outside_coverage",
+                "requested_time": at_dt.isoformat(sep=" "),
+                "matched_time": grid_pack["matched_time"],
+                "bbox": None,
+                "rows": 0,
+                "cols": 0,
+                "values": [],
+                "vectors": [],
+                "stats": {"min": None, "max": None, "mean": None},
+            }
+
+        lat_idx = np.where((lats >= q_min_lat - 0.5) & (lats <= q_max_lat + 0.5))[0]
+        lon_idx = np.where((lons >= q_min_lon - 0.5) & (lons <= q_max_lon + 0.5))[0]
+        if lat_idx.size < 2 or lon_idx.size < 2:
+            return {
+                "field": field_clean,
+                "coverage_status": "outside_coverage",
+                "requested_time": at_dt.isoformat(sep=" "),
+                "matched_time": grid_pack["matched_time"],
+                "bbox": None,
+                "rows": 0,
+                "cols": 0,
+                "values": [],
+                "vectors": [],
+                "stats": {"min": None, "max": None, "mean": None},
+            }
+
+        r_step = max(1, math.ceil(lat_idx.size / max_dim))
+        c_step = max(1, math.ceil(lon_idx.size / max_dim))
+        r_sel = lat_idx[::r_step]
+        if r_sel[-1] != lat_idx[-1]:
+            r_sel = np.append(r_sel, lat_idx[-1])
+        c_sel = lon_idx[::c_step]
+        if c_sel[-1] != lon_idx[-1]:
+            c_sel = np.append(c_sel, lon_idx[-1])
+
+        sub_lats = lats[r_sel]
+        sub_lons = lons[c_sel]
+        out_bbox = [
+            round(float(sub_lons[0]), 4),
+            round(float(sub_lats[-1]), 4),
+            round(float(sub_lons[-1]), 4),
+            round(float(sub_lats[0]), 4),
+        ]
+
+        vectors: list[dict[str, Any]] = []
+        vector_source: str | None = None
+        if field_clean == "wind":
+            u_sub = arrays["u10"][np.ix_(r_sel, c_sel)]
+            v_sub = arrays["v10"][np.ix_(r_sel, c_sel)]
+            mag_grid = np.hypot(u_sub, v_sub) * MS_TO_KT
+            unit = "kt"
+            vector_source = "wind_10m"
+            ar = max(1, math.ceil(r_sel.size / arrow_target))
+            ac = max(1, math.ceil(c_sel.size / arrow_target))
+            for ri in range(0, r_sel.size, ar):
+                for ci in range(0, c_sel.size, ac):
+                    u_v = float(u_sub[ri, ci])
+                    v_v = float(v_sub[ri, ci])
+                    if not (math.isfinite(u_v) and math.isfinite(v_v)):
+                        continue
+                    spd_kt = math.hypot(u_v, v_v) * MS_TO_KT
+                    flow_deg = (math.degrees(math.atan2(u_v, v_v)) + 360.0) % 360.0
+                    from_deg = (flow_deg + 180.0) % 360.0
+                    vectors.append({
+                        "lon": round(float(sub_lons[ci]), 3),
+                        "lat": round(float(sub_lats[ri]), 3),
+                        "flow_deg": round(flow_deg, 1),
+                        "from_deg": round(from_deg, 1),
+                        "mag": round(spd_kt, 1),
+                    })
+        else:
+            var_key = "swh" if field_clean == "wave" else "shts"
+            mag_grid = arrays[var_key][np.ix_(r_sel, c_sel)]
+            unit = "m"
+            mdts_sub = arrays["mdts"][np.ix_(r_sel, c_sel)] if "mdts" in arrays else None
+            if mdts_sub is not None:
+                vector_source = "total_swell"
+                ar = max(1, math.ceil(r_sel.size / arrow_target))
+                ac = max(1, math.ceil(c_sel.size / arrow_target))
+                for ri in range(0, r_sel.size, ar):
+                    for ci in range(0, c_sel.size, ac):
+                        mv = float(mag_grid[ri, ci])
+                        dv = float(mdts_sub[ri, ci])
+                        if not (math.isfinite(mv) and math.isfinite(dv)):
+                            continue
+                        flow_deg = (dv + 180.0) % 360.0
+                        vectors.append({
+                            "lon": round(float(sub_lons[ci]), 3),
+                            "lat": round(float(sub_lats[ri]), 3),
+                            "flow_deg": round(flow_deg, 1),
+                            "from_deg": round(dv % 360.0, 1),
+                            "mag": round(mv, 2),
+                        })
+
+        flat_vals: list[float | None] = []
+        valid_vals: list[float] = []
+        for val in mag_grid.ravel():
+            fv = float(val)
+            if math.isfinite(fv):
+                rv = round(fv, 2)
+                flat_vals.append(rv)
+                valid_vals.append(rv)
+            else:
+                flat_vals.append(None)
+
+        stats = {
+            "min": round(min(valid_vals), 2) if valid_vals else None,
+            "max": round(max(valid_vals), 2) if valid_vals else None,
+            "mean": round(sum(valid_vals) / len(valid_vals), 2) if valid_vals else None,
+        }
+
+        return {
+            "field": field_clean,
+            "unit": unit,
+            "vector_source": vector_source,
+            "coverage_status": "covered",
+            "requested_time": at_dt.isoformat(sep=" "),
+            "matched_time": grid_pack["matched_time"],
+            "bbox": out_bbox,
+            "rows": int(r_sel.size),
+            "cols": int(c_sel.size),
+            "values": flat_vals,
+            "vectors": vectors,
+            "stats": stats,
+        }
+
+    def get_era5_point(self, lat: float, lon: float, at_time: str) -> dict[str, Any]:
+        """单点毫秒级查询指定经纬度与 UTC 时刻的风速风向、气压、有效波高与涌浪。"""
+        if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+            raise ValueError("经纬度超出合法范围")
+        at_dt = parse_utc_timestamp(at_time, "at_time")
+        if at_dt is None:
+            raise ValueError("at_time 不能为空")
+
+        oper = self._load_era5_hour_grid("oper", at_dt)
+        wave = self._load_era5_hour_grid("wave", at_dt)
+        if oper is None and wave is None:
+            cov = self.get_era5_coverage()
+            return {
+                "coverage_status": "outside_time_range",
+                "lat": round(float(lat), 5),
+                "lon": round(float(lon), 5),
+                "requested_time": at_dt.isoformat(sep=" "),
+                "matched_time": None,
+                "era5_time_range": cov.get("time_range") if cov else None,
+                "wind": None,
+                "pressure_hpa": None,
+                "wave": None,
+                "swell": None,
+            }
+
+        ref = oper or wave
+        assert ref is not None
+        r_lats, r_lons = ref["lats"], ref["lons"]
+        if lat < float(r_lats[-1]) - 0.5 or lat > float(r_lats[0]) + 0.5 or lon < float(r_lons[0]) - 0.5 or lon > float(r_lons[-1]) + 0.5:
+            return {
+                "coverage_status": "outside_coverage",
+                "lat": round(float(lat), 5),
+                "lon": round(float(lon), 5),
+                "requested_time": at_dt.isoformat(sep=" "),
+                "matched_time": ref["matched_time"],
+                "wind": None,
+                "pressure_hpa": None,
+                "wave": None,
+                "swell": None,
+            }
+
+        wind_info: dict[str, Any] | None = None
+        pressure_hpa: float | None = None
+        if oper is not None:
+            o_lats, o_lons, o_arrs = oper["lats"], oper["lons"], oper["arrays"]
+            u10 = _bilinear_sample(o_lats, o_lons, o_arrs["u10"], lat, lon) if "u10" in o_arrs else None
+            v10 = _bilinear_sample(o_lats, o_lons, o_arrs["v10"], lat, lon) if "v10" in o_arrs else None
+            if u10 is not None and v10 is not None:
+                spd_ms, spd_kt, from_deg, bft = _wind_from_uv(u10, v10)
+                to_deg = round((from_deg + 180.0) % 360.0, 1)
+                wind_info = {
+                    "speed_ms": spd_ms,
+                    "speed_kt": spd_kt,
+                    "direction_from_deg": from_deg,
+                    "direction_to_deg": to_deg,
+                    "compass_16": _compass_16(from_deg),
+                    "beaufort": bft,
+                }
+            if "msl" in o_arrs:
+                msl_pa = _bilinear_sample(o_lats, o_lons, o_arrs["msl"], lat, lon)
+                if msl_pa is not None:
+                    pressure_hpa = round(msl_pa / 100.0, 1)
+
+        wave_info: dict[str, Any] | None = None
+        swell_info: dict[str, Any] | None = None
+        if wave is not None:
+            w_lats, w_lons, w_arrs = wave["lats"], wave["lons"], wave["arrays"]
+            swh = _bilinear_sample(w_lats, w_lons, w_arrs["swh"], lat, lon) if "swh" in w_arrs else None
+            if swh is not None:
+                wave_info = {"swh_m": round(swh, 2)}
+            shts = _bilinear_sample(w_lats, w_lons, w_arrs["shts"], lat, lon) if "shts" in w_arrs else None
+            mdts = _bilinear_angle_deg(w_lats, w_lons, w_arrs["mdts"], lat, lon) if "mdts" in w_arrs else None
+            if shts is not None or mdts is not None:
+                swell_info = {
+                    "shts_m": round(shts, 2) if shts is not None else None,
+                    "mdts_deg": mdts,
+                    "flow_deg": round((mdts + 180.0) % 360.0, 1) if mdts is not None else None,
+                    "compass_16": _compass_16(mdts) if mdts is not None else None,
+                }
+
+        note = "该位置位于陆地或近岸掩膜区，仅提供 10m 风场与气压" if (wind_info is not None and wave_info is None) else None
+        return {
+            "coverage_status": "covered",
+            "lat": round(float(lat), 5),
+            "lon": round(float(lon), 5),
+            "requested_time": at_dt.isoformat(sep=" "),
+            "matched_time": ref["matched_time"],
+            "wind": wind_info,
+            "pressure_hpa": pressure_hpa,
+            "wave": wave_info,
+            "swell": swell_info,
+            "note": note,
+        }
 
     @staticmethod
     def _summarize_point_weather(
@@ -535,6 +977,7 @@ class WeatherRepository:
                 conn,
                 "SELECT mmsi, max(ship_class) AS ship_class, min(updatetime) AS first_seen, max(updatetime) AS last_seen, "
                 "round(avg(speed), 2) AS avg_speed, round(min(dist_nm), 2) AS closest_distance_nm, "
+                "round(arg_min(lat, dist_nm), 5) AS lat, round(arg_min(lon, dist_nm), 5) AS lon, "
                 "max(CASE WHEN matched_port <> 'Open_Sea' THEN matched_port END) AS matched_port, "
                 "max(destination) AS destination, max(CASE WHEN port_event <> 'Open_Sea' THEN 1 ELSE 0 END) AS was_in_port "
                 "FROM _impacted GROUP BY mmsi ORDER BY closest_distance_nm ASC LIMIT $limit",

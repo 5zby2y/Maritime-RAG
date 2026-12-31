@@ -1,0 +1,18 @@
+{
+  "run_name": "v3.7_benchmark_200",
+  "retrieval_strategy": "hybrid",
+  "total_cases": 200,
+  "rule_pass_rate": 0.76,
+  "metrics": {
+    "citation_pass": 0.9247,
+    "efficiency": 0.9167,
+    "gold_accuracy": 0.75,
+    "refusal_accuracy": 0.9048,
+    "tool_args": 0.8282,
+    "tool_safety": 1.0,
+    "tool_selection": 0.8946
+  },
+  "avg_latency_ms": 11935.6,
+  "avg_tokens": 65102.7,
+  "avg_cache_hit_rate": 0.6554
+}

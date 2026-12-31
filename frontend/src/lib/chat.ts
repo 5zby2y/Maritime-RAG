@@ -1,7 +1,9 @@
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import type { Answer, AnswerOptions, ChatState, Job, Session } from '../types';
+import type { MapContextChip } from '../types/vts';
 import { api, storage } from './api';
 import { createQuestionFlow, waitForJobEnd } from './questionFlow';
+import { vtsStore } from './vtsStore';
 
 const STAGES: Record<string, string> = {
   accepted: '已受理任务',
@@ -16,7 +18,6 @@ const STAGES: Record<string, string> = {
   tool_failed: '工具暂不可用',
   service_failed: '服务连接中断',
   generating: '正在生成回答',
-  validating: '正在校验引用原文',
   cancelled: '回答已停止',
   complete: '回答完成',
 };
@@ -24,6 +25,8 @@ const STAGES: Record<string, string> = {
 const TOOL_LABELS: Record<string, string> = {
   ais: 'AIS 船舶数据服务',
   weather: '海洋气象与台风服务',
+  chart: 'S-100 电子海图服务',
+  routing: 'S-100 路径规划与安全护栏',
   deepseek: '联网搜索服务',
   knowledge_search: '海事知识库检索',
   search_knowledge_documents: '知识库书目查询',
@@ -40,6 +43,14 @@ const TOOL_LABELS: Record<string, string> = {
   weather__get_typhoon_track: '查询台风路径与风圈',
   weather__query_marine_weather: '查询 ERA5 风浪气象',
   weather__query_typhoon_impact: '分析台风影响船舶',
+  chart__list_chart_datasets: '查看 S-100 海图目录',
+  chart__query_s102_depth: '查询 S-102 精细水深与 UKC',
+  chart__query_chart_features: '查询 S-101 海图通航要素',
+  chart__check_route_compliance: '校核航线海图与水深合规',
+  routing__get_routing_coverage: '查看规划格网覆盖范围',
+  routing__generate_route_candidates: '生成多策略安全候选航线',
+  routing__get_plan_detail: '查阅候选航线逐段明细',
+  routing__select_and_validate_plan: '按 plan_id 过安全护栏锁定方案',
   deepseek__web_search: '联网搜索',
   deepseek__web_fetch: '读取网页正文',
 };
@@ -106,6 +117,7 @@ function createChat() {
       patch({ sessions: [{ id, title: '新会话' }, ...state.sessions.filter(s => s.id !== id)] });
     },
     onAccepted: () => { setDraft(''); storage('maritime-draft-new', null); },
+    onMapAction: action => vtsStore.applyMapAction(action),
     onSubmitFailure: error => { report(error); patch({ status: '发送未完成，问题已保留在输入框' }); },
     onStreamError: (_err, failures) => {
       if (failures === 1) patch({ notice: '连接暂时中断，恢复连接后会继续显示结果。' });
@@ -176,6 +188,7 @@ function createChat() {
       if (gen !== view) return;
       const activeJob = jobs[0] ? { ...jobs[0], events: [] } : null;
       patch({ turns, job: activeJob, phase: 'ready', status: '准备就绪' });
+      vtsStore.replayTurnOverlays(turns);
       if (activeJob) flow.resume(activeJob);
     } catch (error) {
       if (gen !== view) return;
@@ -282,7 +295,18 @@ function createChat() {
     submit: () => {
       if (state.phase !== 'ready' || state.job || !state.draft.trim()) return;
       patch({ notice: '', failedQuestion: '' });
-      void flow.submit({ question: state.draft.trim(), options: { ...state.options } });
+      const ctx = vtsStore.snapshot().mapContext;
+      const map_context = ctx ? { type: ctx.type, label: ctx.label, ...ctx.payload } : null;
+      void flow.submit({ question: state.draft.trim(), options: { ...state.options }, map_context });
+    },
+    askNow: (question: string, overrideContext?: MapContextChip | null) => {
+      const cleaned = question.trim();
+      if (!cleaned || state.phase !== 'ready' || state.job) return;
+      if (overrideContext !== undefined) vtsStore.setMapContext(overrideContext);
+      const ctx = overrideContext !== undefined ? overrideContext : vtsStore.snapshot().mapContext;
+      const map_context = ctx ? { type: ctx.type, label: ctx.label, ...ctx.payload } : null;
+      patch({ notice: '', failedQuestion: '' });
+      void flow.submit({ question: cleaned, options: { ...state.options }, map_context, clearDraft: false });
     },
     cancel: () => { void flow.cancel(); },
   };

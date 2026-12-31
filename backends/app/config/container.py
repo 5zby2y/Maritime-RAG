@@ -14,9 +14,11 @@ if TYPE_CHECKING:
     from ..client.web_client import WebClient
     from ..rag.retriever import HybridRetriever
     from ..repository.ais_repo import AISRepository
+    from ..repository.chart_repo import ChartRepository
     from ..repository.weather_repo import WeatherRepository
     from ..service.chat_service import ChatService
     from ..service.knowledge_service import KnowledgeService
+    from ..service.routing_service import RoutingService
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +34,8 @@ class AppContainer:
     agent_runtime: AgentRuntime | None = None
     ais_repo: AISRepository | None = None
     weather_repo: WeatherRepository | None = None
+    chart_repo: ChartRepository | None = None
+    routing_service: RoutingService | None = None
     web_client: WebClient | None = None
 
     async def aclose(self) -> None:

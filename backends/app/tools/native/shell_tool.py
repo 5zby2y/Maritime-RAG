@@ -21,10 +21,30 @@ _MAX_CAPTURE_BYTES = 16_000
 _PIPE_DRAIN_TIMEOUT = 5.0
 
 SHELL_DESCRIPTION = (
-    "在 workspace 内执行 Shell 命令或 Python 脚本（预装 pandas/pyarrow/numpy/matplotlib/PIL）。"
+    "在 workspace 内执行 Shell 命令或 Python 脚本（预装 pandas/pyarrow/numpy/matplotlib/PIL，"
+    "已通过 MPLCONFIGDIR 预配置中文字体含 sans-serif/monospace）。"
     "适用于数据处理、格式转换、统计计算、AIS CSV 绘图及报告生成；查法规、查 AIS、联网、看目录或读文本时优先用对应专用工具。"
+    "matplotlib 绘图含表格时请用 ax.table 或分列坐标排版，保存时加 bbox_inches='tight' 与 pad_inches=0.25 防止右侧文字裁切。"
     "交付给用户的生成文件须写入 return_files；返回 exit_code、timed_out、stdout、stderr、artifacts 及 file_errors。"
 )
+
+_MPL_CONFIG_DIR = WORKSPACE_DIR / ".mplconfig"
+_MPL_RC_CONTENT = (
+    "font.family: sans-serif\n"
+    "font.sans-serif: Microsoft YaHei, SimHei, SimSun, Noto Sans CJK SC, DejaVu Sans\n"
+    "font.serif: SimSun, Microsoft YaHei, DejaVu Serif\n"
+    "font.monospace: SimSun, SimHei, Microsoft YaHei, DejaVu Sans Mono\n"
+    "axes.unicode_minus: False\n"
+)
+
+
+def _ensure_mpl_config_dir() -> str:
+    """在 workspace/.mplconfig 下写入支持中文字体（含等宽字体）的 matplotlibrc，避免绘图中出现中文方框。"""
+    _MPL_CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    rc_file = _MPL_CONFIG_DIR / "matplotlibrc"
+    if not rc_file.is_file() or rc_file.read_text(encoding="utf-8") != _MPL_RC_CONTENT:
+        rc_file.write_text(_MPL_RC_CONTENT, encoding="utf-8")
+    return str(_MPL_CONFIG_DIR.resolve())
 
 
 def sanitize_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
@@ -78,10 +98,12 @@ async def _run_shell(argv: list[str], work_dir: Path, *, timeout: int = 30) -> d
         if os.name == "nt"
         else {"start_new_session": True}
     )
+    env = sanitize_env()
+    env.setdefault("MPLCONFIGDIR", _ensure_mpl_config_dir())
     process = await asyncio.create_subprocess_exec(
         *argv,
         cwd=work_dir,
-        env=sanitize_env(),
+        env=env,
         stdin=subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,

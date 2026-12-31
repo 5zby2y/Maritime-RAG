@@ -23,7 +23,7 @@ from ..rag.retriever import HybridRetriever
 
 ToolHandler = Callable[[Any], Awaitable[Any]]
 ToolSource = Literal["native", "mcp"]
-ToolCategory = Literal["skill", "shell", "knowledge", "files", "ais", "weather", "web", "general"]
+ToolCategory = Literal["skill", "shell", "knowledge", "files", "ais", "weather", "chart", "routing", "web", "general"]
 
 _TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _EVIDENCE_CATEGORIES: frozenset[str] = frozenset({"knowledge", "web", "ais", "weather"})
@@ -37,6 +37,10 @@ def _infer_mcp_category(name: str, server: str | None) -> ToolCategory:
         return "ais"
     if server == "weather" or name.startswith("weather__"):
         return "weather"
+    if server == "chart" or name.startswith("chart__"):
+        return "chart"
+    if server == "routing" or name.startswith("routing__"):
+        return "routing"
     if server == "deepseek" or name.endswith(("__web_search", "__web_fetch")):
         return "web"
     return "general"
@@ -271,7 +275,7 @@ def tool_sources(output: Any, name: str, *, category: ToolCategory | None = None
         output.get("error") or output.get("ok") is False or output.get("status") == "error"
     ):
         return []
-    if category in {"skill", "shell", "files"} or name in _NON_EVIDENCE_TOOLS:
+    if category in {"skill", "shell", "files", "chart", "routing"} or name in _NON_EVIDENCE_TOOLS:
         return []
 
     if isinstance(output, dict) and isinstance(output.get("sources"), list):

@@ -2,7 +2,7 @@
 
 用法示例：
   python -m eval.run_agent_eval --limit 5                         # 快速试跑前 5 题（含自动拉起本地 MCP）
-  python -m eval.run_agent_eval --ragas --run-name v3.0_hybrid    # 全量评测 + Ragas 指标
+  python -m eval.run_agent_eval --concurrency 4 --run-name v3.6_benchmark_200 # 4 并发全量评测
   python -m eval.run_agent_eval --ragas --langfuse --sync-dataset # 同步题库与全部评分到 Langfuse
   python -m eval.run_agent_eval --category ais_tool weather_tool  # 仅测 AIS 与气象工具题
 """
@@ -270,7 +270,6 @@ async def run_evaluation(args: argparse.Namespace) -> dict[str, Any]:
                         "answer": result.get("answer", ""),
                         "status": result.get("status"),
                         "validation": result.get("validation"),
-                        "validation_errors": result.get("validation_errors"),
                         "route": result.get("route"),
                         "tools_used": [c.get("tool") for c in (result.get("tool_calls") or ()) if c.get("tool")],
                         "rule_eval": {"overall_pass": rule_res.overall_pass, "notes": rule_res.notes},

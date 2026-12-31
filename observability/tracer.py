@@ -53,45 +53,82 @@ def flush_traces() -> None:
 
 
 class AgentTraceObserver:
-    """外挂式 Agent 生命周期观察者：监听 AgentEvent 流，零侵入记录工具与阶段 Span。"""
+    """外挂式 Agent 生命周期观察者：按 call_id 精确关联并发工具 Span，并记录单次 LLM 调用与阶段耗时。"""
 
     def __init__(self, client: Any = None, root_span: Any = None) -> None:
         self._client = client
         self._root = root_span
-        self._open_tools: dict[str, deque[Any]] = {}
+        self._open_by_id: dict[str, Any] = {}
+        self._open_by_name: dict[str, deque[Any]] = {}
         self._stage_span: Any = None
+        self._llm_generations_recorded = 0
         self.trace_id: str | None = root_span.trace_id if root_span is not None else None
 
+    def _pop_tool_span(self, tool: str, call_id: str) -> Any | None:
+        if call_id and call_id in self._open_by_id:
+            return self._open_by_id.pop(call_id)
+        q = self._open_by_name.get(tool)
+        return q.popleft() if q else None
+
     def on_event(self, event: Any) -> None:
-        """响应标准 AgentEvent（仅关注阶段与工具事件，忽略高频 token 增量）。"""
+        """响应标准 AgentEvent（仅关注阶段、工具与 llm_call 事件，忽略高频 token 增量）。"""
         if self._client is None or event.type != "stage":
             return
         stage, data = event.stage, event.data
 
         if stage == "tool_running":
             tool = str(data.get("tool") or "tool")
-            span = self._client.start_observation(name=tool, as_type="tool", input=data.get("arguments"))
-            self._open_tools.setdefault(tool, deque()).append(span)
+            call_id = str(data.get("call_id") or "")
+            span = self._client.start_observation(
+                name=tool,
+                as_type="tool",
+                input=data.get("arguments"),
+                metadata={"call_id": call_id} if call_id else None,
+            )
+            if call_id:
+                self._open_by_id[call_id] = span
+            else:
+                self._open_by_name.setdefault(tool, deque()).append(span)
         elif stage in ("tool_complete", "tool_failed"):
-            q = self._open_tools.get(str(data.get("tool") or "tool"))
-            if q:
-                span = q.popleft()
+            tool = str(data.get("tool") or "tool")
+            call_id = str(data.get("call_id") or "")
+            if span := self._pop_tool_span(tool, call_id):
                 if stage == "tool_failed":
                     span.update(level="ERROR", status_message=str(data.get("error") or "tool failed"))
                 else:
                     span.update(output={"sources": data.get("sources", 0)})
                 span.end()
-        elif stage in ("planning", "generating", "validating", "compacting"):
+        elif stage == "llm_call":
+            prompt_tok = int(data.get("prompt_tokens") or 0)
+            comp_tok = int(data.get("completion_tokens") or 0)
+            gen = self._client.start_observation(
+                name=f"llm_{data.get('phase') or 'call'}",
+                as_type="generation",
+                model=str(data.get("model") or ""),
+                usage_details={
+                    "input": prompt_tok,
+                    "output": comp_tok,
+                    "total": prompt_tok + comp_tok,
+                    "input_cached": int(data.get("cache_hit_tokens") or 0),
+                },
+                metadata={"latency_ms": data.get("latency_ms"), "phase": data.get("phase")},
+            )
+            gen.end()
+            self._llm_generations_recorded += 1
+        elif stage in ("planning", "generating", "validating", "compacting_context"):
             self._close_stage()
             self._stage_span = self._client.start_observation(name=stage, as_type="span", metadata=data or None)
 
     def wrap_event_sink(self, downstream: Callable[[Any], None] | None = None) -> Callable[[Any], None]:
-        """组合外部事件回调，使业务侧只需透传单个 on_event。"""
+        """组合外部事件回调，并彻底隔离追踪异常，避免影响主业务事件转发。"""
         if self._client is None:
             return downstream or (lambda _ev: None)
 
         def _sink(event: Any) -> None:
-            self.on_event(event)
+            try:
+                self.on_event(event)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("可观测事件记录异常（已隔离）：%s", exc)
             if downstream is not None:
                 downstream(event)
 
@@ -104,53 +141,62 @@ class AgentTraceObserver:
 
     def _close_pending(self) -> None:
         self._close_stage()
-        for q in self._open_tools.values():
+        for span in self._open_by_id.values():
+            span.end()
+        self._open_by_id.clear()
+        for q in self._open_by_name.values():
             while q:
                 q.popleft().end()
-        self._open_tools.clear()
+        self._open_by_name.clear()
 
     def finish(self, result: dict[str, Any] | None = None, *, error: str | None = None) -> None:
-        """在问答结束时回填根 Span 输出、Token 用量汇总与 trace_id。"""
+        """在问答结束时回填根 Span 输出、Token 用量与 trace_id。"""
         if self._client is None or self._root is None:
             return
-        self._close_pending()
-        if error:
-            self._root.update(level="ERROR", status_message=error)
-            return
-        if not result:
-            return
+        try:
+            self._close_pending()
+            if error:
+                self._root.update(level="ERROR", status_message=error)
+                return
+            if not result:
+                return
 
-        stats = result.setdefault("context_stats", {})
-        if self.trace_id:
-            stats["trace_id"] = self.trace_id
+            stats = result.setdefault("context_stats", {})
+            if self.trace_id:
+                stats["trace_id"] = self.trace_id
 
-        prompt_tok = int(stats.get("prompt_tokens") or 0)
-        comp_tok = int(stats.get("completion_tokens") or 0)
-        if prompt_tok or comp_tok:
-            gen = self._client.start_observation(
-                name="llm_summary",
-                as_type="generation",
-                model=str(result.get("model") or ""),
-                usage_details={
-                    "input": prompt_tok,
-                    "output": comp_tok,
-                    "total": prompt_tok + comp_tok,
-                    "input_cached": int(stats.get("cache_hit_tokens") or 0),
+            model_name = str((result.get("request_options") or {}).get("model") or result.get("model") or "")
+            prompt_tok = int(stats.get("prompt_tokens") or 0)
+            comp_tok = int(stats.get("completion_tokens") or 0)
+            # 若运行期间未采集到单次 llm_call 事件，再兜底写入一次汇总 generation 避免重复计费
+            if self._llm_generations_recorded == 0 and (prompt_tok or comp_tok):
+                gen = self._client.start_observation(
+                    name="llm_summary",
+                    as_type="generation",
+                    model=model_name,
+                    usage_details={
+                        "input": prompt_tok,
+                        "output": comp_tok,
+                        "total": prompt_tok + comp_tok,
+                        "input_cached": int(stats.get("cache_hit_tokens") or 0),
+                    },
+                    metadata={k: stats.get(k) for k in ("planner_calls", "auxiliary_calls", "synthesis_calls", "ttft_ms")},
+                )
+                gen.end()
+
+            self._root.update(
+                output={
+                    "answer": str(result.get("answer") or "")[:2000],
+                    "status": result.get("status"),
+                    "validation": result.get("validation"),
+                    "route": result.get("route"),
+                    "model": model_name,
+                    "citations": len(result.get("citations") or ()),
                 },
-                metadata={k: stats.get(k) for k in ("planner_calls", "auxiliary_calls", "synthesis_calls", "ttft_ms")},
+                metadata=stats,
             )
-            gen.end()
-
-        self._root.update(
-            output={
-                "answer": str(result.get("answer") or "")[:2000],
-                "status": result.get("status"),
-                "validation": result.get("validation"),
-                "route": result.get("route"),
-                "citations": len(result.get("citations") or ()),
-            },
-            metadata=stats,
-        )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Langfuse finish 上报异常（已隔离）：%s", exc)
 
 
 @contextmanager
@@ -180,7 +226,10 @@ def trace_agent_run(
             obs.finish(error=str(exc))
             raise
         finally:
-            obs._close_pending()
+            try:
+                obs._close_pending()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def report_scores(trace_id: str | None, scores: dict[str, float], *, comment: str = "", settings: Any = None) -> None:

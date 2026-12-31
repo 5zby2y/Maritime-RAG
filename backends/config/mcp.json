@@ -61,6 +61,49 @@
         "query_marine_weather",
         "query_typhoon_impact"
       ]
+    },
+    "chart": {
+      "url": "{mcp_base_url}/chart/",
+      "trust_env": false,
+      "category": "chart",
+      "allowed_tools": [
+        "list_chart_datasets",
+        "query_s102_depth",
+        "query_chart_features",
+        "check_route_compliance"
+      ],
+      "readonly_tools": [
+        "list_chart_datasets",
+        "query_s102_depth",
+        "query_chart_features",
+        "check_route_compliance"
+      ],
+      "retry_tools": [
+        "list_chart_datasets",
+        "query_s102_depth",
+        "query_chart_features",
+        "check_route_compliance"
+      ]
+    },
+    "routing": {
+      "url": "{mcp_base_url}/routing/",
+      "trust_env": false,
+      "category": "routing",
+      "allowed_tools": [
+        "get_routing_coverage",
+        "generate_route_candidates",
+        "get_plan_detail",
+        "select_and_validate_plan"
+      ],
+      "readonly_tools": [
+        "get_routing_coverage",
+        "generate_route_candidates",
+        "get_plan_detail"
+      ],
+      "retry_tools": [
+        "get_routing_coverage",
+        "get_plan_detail"
+      ]
     }
   }
 }

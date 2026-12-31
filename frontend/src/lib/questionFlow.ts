@@ -1,4 +1,5 @@
 import type { Answer, AnswerOptions, ChatPhase, Job, JobEvent, JobStatus } from '../types';
+import type { MapAction } from '../types/vts';
 import { api, streamSSE, type SSEFrame } from './api';
 
 type FlowError = Error & { status?: number };
@@ -12,6 +13,7 @@ interface FlowConfig {
   setPhase: (phase: ChatPhase) => void;
   onSessionCreated: (session: string) => void;
   onAccepted: () => void;
+  onMapAction?: (action: MapAction) => void;
   onSubmitFailure: (error: FlowError) => void;
   onStreamError: (error: FlowError, failures: number) => void;
   onStreamRecovered: () => void;
@@ -68,6 +70,8 @@ export function createQuestionFlow(cfg: FlowConfig) {
       if (stage === 'accepted' && typeof data.job_id === 'string' && data.job_id) {
         state.job = { ...state.job, id: data.job_id, status };
         if (!state.accepted) { state.accepted = true; onAccepted?.(); }
+      } else if (stage === 'map_action' && data.map_action && typeof data.map_action === 'object') {
+        cfg.onMapAction?.(data.map_action as MapAction);
       } else if (stage === 'answer_reset') {
         state.job = { ...state.job, status, streamingAnswer: '' };
       } else if (stage === 'cancelled') {
@@ -169,7 +173,17 @@ export function createQuestionFlow(cfg: FlowConfig) {
     }
   }
 
-  async function submit({ question, options }: { question: string; options: AnswerOptions }) {
+  async function submit({
+    question,
+    options,
+    map_context,
+    clearDraft = true,
+  }: {
+    question: string;
+    options: AnswerOptions;
+    map_context?: Record<string, unknown> | null;
+    clearDraft?: boolean;
+  }) {
     if (submittingGen !== null || cfg.getJob()) return false;
     abortStream();
     const gen = ++generation;
@@ -200,11 +214,20 @@ export function createQuestionFlow(cfg: FlowConfig) {
       let streamError: FlowError | null = null;
       try {
         await streamSSE('/api/ask/stream', {
-          body: { session, question, request_id, options: { ...options } },
+          body: {
+            session,
+            question,
+            request_id,
+            options: { ...options },
+            ...(map_context ? { map_context } : {}),
+          },
           signal: controller.signal,
           onFrame: frame => {
             if (gen !== generation) return;
-            applyFrame(state, frame, () => { cfg.onAccepted(); cfg.setPhase('ready'); });
+            applyFrame(state, frame, () => {
+              if (clearDraft) cfg.onAccepted();
+              cfg.setPhase('ready');
+            });
           },
         });
       } catch (err) {

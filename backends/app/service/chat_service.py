@@ -91,12 +91,13 @@ class ChatService:
         request_id: str | None = None,
         *,
         options: dict[str, Any] | None = None,
+        map_context: dict[str, Any] | None = None,
     ) -> str:
         opts = validate_answer_options(options)
         async with self._session_lock(sid):
             if not await asyncio.to_thread(self.session_repo.exists, sid):
                 raise AppError(ErrorCode.NOT_FOUND, "会话不存在")
-            return self.jobs.start(sid, question, request_id, options=opts)
+            return self.jobs.start(sid, question, request_id, options=opts, map_context=map_context)
 
     async def list_jobs(
         self, sid: str, request_id: str | None = None

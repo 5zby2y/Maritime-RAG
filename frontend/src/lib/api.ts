@@ -5,6 +5,72 @@ export class ApiError extends Error {
   constructor(message: string, public status: number) { super(message); }
 }
 
+export async function apiDelete<T>(path: string): Promise<T> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 15000);
+  try {
+    const response = await fetch(apiURL(path), {
+      method: 'DELETE',
+      signal: controller.signal,
+      cache: 'no-store',
+      credentials: 'include',
+    });
+    const value = await response.json().catch(() => {
+      throw new ApiError('服务返回了无法读取的数据，请重新连接', response.status);
+    });
+    if (!response.ok) throw new ApiError(value?.error || '删除失败，请重试', response.status);
+    return value as T;
+  } catch (error) {
+    if (error instanceof ApiError) throw error;
+    throw new ApiError('无法连接服务，请检查后端是否仍在运行', 0);
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+export async function apiGet<T>(
+  path: string,
+  opts?: { signal?: AbortSignal; timeoutMs?: number },
+): Promise<T> {
+  const controller = new AbortController();
+  const timeoutMs = opts?.timeoutMs ?? 20000;
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  const externalSignal = opts?.signal;
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      clearTimeout(timeout);
+      throw new DOMException('Request aborted', 'AbortError');
+    }
+    externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+  try {
+    const response = await fetch(apiURL(path), {
+      method: 'GET',
+      signal: controller.signal,
+      cache: 'no-store',
+      credentials: 'include',
+    });
+    const value = await response.json().catch(() => {
+      throw new ApiError('服务返回了无法读取的数据，请重新连接', response.status);
+    });
+    if (!response.ok) throw new ApiError(value?.error || '查询失败，请重试', response.status);
+    return value as T;
+  } catch (error) {
+    if (externalSignal?.aborted) {
+      throw new DOMException('Request aborted', 'AbortError');
+    }
+    if (error instanceof ApiError) throw error;
+    if (error instanceof DOMException && error.name === 'AbortError') {
+      throw new ApiError('查询超时，请缩小海域范围或稍后重试', 408);
+    }
+    throw new ApiError('无法连接服务，请检查后端是否仍在运行', 0);
+  } finally {
+    clearTimeout(timeout);
+    if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
+  }
+}
+
 export async function api<T>(path: string, data?: unknown): Promise<T> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 15000);

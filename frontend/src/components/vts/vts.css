@@ -1,0 +1,3243 @@
+/* ==========================================================================
+   VTS ECDIS Workstation — Daylight Chart Design System
+   Inspired by HiFleet (Icon Rail + Vessel Ops), Windy (Full-bleed Glass + Probe),
+   and Global Fishing Watch (Ocean-Forward + Multi-Ship Track Analysis).
+   ========================================================================== */
+
+.vts-workstation {
+  --vts-surface: rgba(255, 255, 255, 0.9);
+  --vts-surface-solid: #ffffff;
+  --vts-surface-subtle: #f3f7f8;
+  --vts-surface-hover: #eaf2f4;
+  --vts-border: rgba(15, 38, 52, 0.13);
+  --vts-border-strong: rgba(15, 38, 52, 0.22);
+  --vts-text: #102633;
+  --vts-text-secondary: #435e6c;
+  --vts-text-muted: #6e8694;
+  --vts-accent: #0f766e;
+  --vts-accent-hover: #0d635d;
+  --vts-accent-soft: rgba(15, 118, 110, 0.12);
+  --vts-rail-bg: rgba(15, 33, 46, 0.93);
+  --vts-rail-text: #9eb6c4;
+  --vts-rail-active-bg: rgba(20, 184, 166, 0.22);
+  --vts-rail-active-text: #5eead4;
+  --vts-ok-bg: rgba(5, 150, 105, 0.13);
+  --vts-ok-text: #047857;
+  --vts-danger-bg: rgba(220, 38, 38, 0.12);
+  --vts-danger-text: #b91c1c;
+  --vts-warn-bg: rgba(217, 119, 6, 0.14);
+  --vts-warn-text: #b45309;
+  --vts-shadow-sm: 0 4px 14px rgba(10, 28, 42, 0.11);
+  --vts-shadow-md: 0 10px 30px rgba(10, 28, 42, 0.16);
+  --vts-shadow-lg: 0 16px 42px rgba(10, 28, 42, 0.22);
+  --vts-radius-panel: 14px;
+  --vts-radius-card: 9px;
+  --vts-radius-ctrl: 7px;
+
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: #d8ebf4;
+  color: var(--vts-text);
+  font-size: 13px;
+}
+
+.vts-mono {
+  font-family: 'JetBrains Mono', ui-monospace, 'Cascadia Code', Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ===== 全屏海图舞台 ===== */
+.vts-map-stage {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+
+.vts-map-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+/* ===== 左侧 56px 图标导航轨 (HiFleet / GFW) ===== */
+.vts-rail {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  bottom: 12px;
+  width: 56px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 8px 6px;
+  gap: 6px;
+  background: var(--vts-rail-bg);
+  backdrop-filter: blur(14px);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: var(--vts-radius-panel);
+  box-shadow: var(--vts-shadow-md);
+  z-index: 20;
+}
+
+.vts-rail-brand {
+  width: 40px;
+  height: 40px;
+  border-radius: 10px;
+  display: grid;
+  place-items: center;
+  background: linear-gradient(135deg, #0f766e, #14b8a6);
+  color: #ffffff;
+  box-shadow: 0 4px 12px rgba(15, 118, 110, 0.35);
+  margin-bottom: 4px;
+  flex: none;
+}
+
+.vts-rail-brand .icon {
+  width: 21px;
+  height: 21px;
+}
+
+.vts-rail-group {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+}
+
+.vts-rail-sep {
+  width: 26px;
+  height: 1px;
+  background: rgba(255, 255, 255, 0.12);
+  margin: 4px 0;
+}
+
+.vts-rail-spacer {
+  flex: 1;
+}
+
+.vts-rail-btn {
+  position: relative;
+  width: 44px;
+  height: 46px;
+  border-radius: 10px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  background: transparent;
+  color: var(--vts-rail-text);
+  padding: 0;
+  transition: background 0.16s, color 0.16s, transform 0.12s;
+}
+
+.vts-rail-btn .icon {
+  width: 18px;
+  height: 18px;
+  stroke-width: 1.75;
+}
+
+.vts-rail-btn span {
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1;
+  letter-spacing: 0.2px;
+}
+
+.vts-rail-btn:hover {
+  background: rgba(255, 255, 255, 0.09);
+  color: #e6f4f8;
+}
+
+.vts-rail-btn.active {
+  background: var(--vts-rail-active-bg);
+  color: var(--vts-rail-active-text);
+}
+
+.vts-rail-btn.active::before {
+  content: '';
+  position: absolute;
+  left: -6px;
+  top: 10px;
+  bottom: 10px;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: #2dd4bf;
+}
+
+.vts-rail-badge {
+  position: absolute;
+  top: 4px;
+  right: 3px;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: #0f766e;
+  color: #ffffff;
+  font-style: normal;
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 15px;
+  text-align: center;
+  box-shadow: 0 0 0 1.5px rgba(12, 26, 38, 0.9);
+}
+
+/* ===== 单一业务工作抽屉 (332px) ===== */
+.vts-drawer {
+  position: absolute;
+  top: 12px;
+  left: 76px;
+  bottom: 12px;
+  width: 332px;
+  max-width: calc(100vw - 88px);
+  display: flex;
+  flex-direction: column;
+  background: var(--vts-surface);
+  backdrop-filter: blur(16px);
+  border: 1px solid var(--vts-border);
+  border-radius: var(--vts-radius-panel);
+  box-shadow: var(--vts-shadow-md);
+  z-index: 18;
+  overflow: hidden;
+}
+
+.vts-drawer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 13px 14px 11px;
+  border-bottom: 1px solid var(--vts-border);
+  flex: none;
+}
+
+.vts-drawer-title h2 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--vts-text);
+  line-height: 1.25;
+}
+
+.vts-drawer-title span {
+  display: block;
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--vts-text-muted);
+}
+
+.vts-drawer-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+}
+
+.vts-drawer-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px 13px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.vts-section {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.vts-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--vts-text-muted);
+  letter-spacing: 0.2px;
+}
+
+/* ===== 起终点路线框 (类 HiFleet / 高德) ===== */
+.vts-route-box {
+  background: var(--vts-surface-solid);
+  border: 1px solid var(--vts-border);
+  border-radius: var(--vts-radius-card);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.vts-route-point {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 3px 0;
+}
+
+.vts-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  flex: none;
+}
+
+.vts-dot.own {
+  background: #059669;
+  box-shadow: 0 0 0 3px rgba(5, 150, 105, 0.2);
+}
+
+.vts-dot.dest {
+  background: #dc2626;
+  box-shadow: 0 0 0 3px rgba(220, 38, 38, 0.18);
+}
+
+.vts-route-point-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.vts-route-point-info small {
+  font-size: 10px;
+  color: var(--vts-text-muted);
+}
+
+.vts-route-point-info code {
+  font-size: 11.5px;
+  color: var(--vts-text);
+  font-weight: 600;
+}
+
+.vts-route-divider {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-left: 4px;
+}
+
+.vts-route-line {
+  flex: 1;
+  height: 1px;
+  background: var(--vts-border);
+}
+
+.vts-swap-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  display: grid;
+  place-items: center;
+  background: var(--vts-surface-subtle);
+  color: var(--vts-text-secondary);
+  border: 1px solid var(--vts-border);
+}
+
+.vts-swap-btn .icon {
+  width: 13px;
+  height: 13px;
+}
+
+.vts-swap-btn:hover {
+  border-color: var(--vts-accent);
+  color: var(--vts-accent);
+}
+
+/* ===== 渐进披露：本船参数摘要条 ===== */
+.vts-param-summary {
+  background: var(--vts-surface-subtle);
+  border: 1px solid var(--vts-border);
+  border-radius: var(--vts-radius-card);
+  overflow: hidden;
+}
+
+.vts-param-summary-btn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 8px 10px;
+  background: transparent;
+  color: var(--vts-text);
+  text-align: left;
+}
+
+.vts-param-summary-btn:hover {
+  background: var(--vts-surface-hover);
+}
+
+.vts-param-summary-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.vts-param-summary-text strong {
+  font-size: 12px;
+}
+
+.vts-param-summary-text span {
+  font-size: 10.5px;
+  color: var(--vts-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.vts-caret {
+  display: grid;
+  place-items: center;
+  color: var(--vts-text-muted);
+  transition: transform 0.16s;
+}
+
+.vts-caret .icon {
+  width: 15px;
+  height: 15px;
+}
+
+.vts-caret.open {
+  transform: rotate(180deg);
+}
+
+.vts-param-editor {
+  padding: 8px 10px 10px;
+  border-top: 1px solid var(--vts-border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* ===== 通用表单与网格 ===== */
+.vts-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 7px;
+}
+
+.vts-grid-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.vts-grid-4 {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.vts-input-group {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.vts-input-group span {
+  font-size: 10.5px;
+  color: var(--vts-text-muted);
+}
+
+.vts-input-group input,
+.vts-input-group select,
+.vts-search-inline input {
+  width: 100%;
+  min-width: 0;
+  padding: 5px 7px;
+  border-radius: var(--vts-radius-ctrl);
+  border: 1px solid var(--vts-border-strong);
+  background: var(--vts-surface-solid);
+  color: var(--vts-text);
+  font-size: 12px;
+}
+
+.vts-input-group input:focus,
+.vts-input-group select:focus,
+.vts-search-inline input:focus {
+  border-color: var(--vts-accent);
+  outline: none;
+}
+
+.vts-mini-link {
+  background: transparent;
+  padding: 0;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--vts-accent);
+}
+
+.vts-mini-link:hover {
+  text-decoration: underline;
+}
+
+.vts-mini-link.danger {
+  color: var(--vts-danger-text);
+}
+
+/* ===== 统一按钮体系 ===== */
+.vts-btn-primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 8px 14px;
+  border-radius: var(--vts-radius-ctrl);
+  background: var(--vts-accent);
+  color: #ffffff;
+  font-size: 12.5px;
+  font-weight: 600;
+  box-shadow: 0 3px 10px rgba(15, 118, 110, 0.24);
+}
+
+.vts-btn-primary:hover:not(:disabled) {
+  background: var(--vts-accent-hover);
+}
+
+.vts-btn-primary.full {
+  flex: 1;
+}
+
+.vts-btn-primary.sm {
+  padding: 5px 10px;
+  font-size: 11.5px;
+}
+
+.vts-btn-ghost {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 7px 11px;
+  border-radius: var(--vts-radius-ctrl);
+  background: var(--vts-surface-solid);
+  color: var(--vts-text);
+  border: 1px solid var(--vts-border-strong);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.vts-btn-ghost .icon {
+  width: 14px;
+  height: 14px;
+  color: var(--vts-accent);
+}
+
+.vts-btn-ghost:hover:not(:disabled) {
+  border-color: var(--vts-accent);
+  background: var(--vts-surface-hover);
+}
+
+.vts-btn-ghost.sm {
+  padding: 5px 9px;
+  font-size: 11.5px;
+}
+
+.vts-btn-ghost.danger {
+  color: var(--vts-danger-text);
+}
+
+.vts-btn-ghost.danger:hover:not(:disabled) {
+  border-color: var(--vts-danger-text);
+  background: var(--vts-danger-bg);
+}
+
+.vts-chip-btn {
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: var(--vts-surface-subtle);
+  color: var(--vts-text-secondary);
+  border: 1px solid var(--vts-border);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.vts-chip-btn:hover:not(:disabled) {
+  border-color: var(--vts-accent);
+  color: var(--vts-accent);
+}
+
+.vts-chip-btn.primary {
+  background: var(--vts-accent-soft);
+  color: var(--vts-accent);
+  border-color: rgba(15, 118, 110, 0.3);
+  font-weight: 600;
+}
+
+.vts-chip-btn.active.own {
+  background: #059669;
+  color: #ffffff;
+  border-color: #059669;
+}
+
+.vts-chip-btn.active.dest {
+  background: #dc2626;
+  color: #ffffff;
+  border-color: #dc2626;
+}
+
+.vts-chip-btn.danger {
+  color: var(--vts-danger-text);
+}
+
+.vts-chip-btn.danger:hover:not(:disabled) {
+  background: var(--vts-danger-bg);
+  border-color: var(--vts-danger-text);
+}
+
+.vts-icon-btn {
+  width: 32px;
+  height: 32px;
+  border-radius: 7px;
+  display: grid;
+  place-items: center;
+  background: var(--vts-surface-subtle);
+  color: var(--vts-text-secondary);
+  border: 1px solid var(--vts-border);
+  flex: none;
+}
+
+.vts-icon-btn .icon {
+  width: 15px;
+  height: 15px;
+}
+
+.vts-icon-btn.sm {
+  width: 26px;
+  height: 26px;
+}
+
+.vts-icon-btn.sm .icon {
+  width: 14px;
+  height: 14px;
+}
+
+.vts-icon-btn:hover {
+  border-color: var(--vts-accent);
+  color: var(--vts-accent);
+}
+
+.vts-icon-btn.danger:hover {
+  border-color: var(--vts-danger-text);
+  color: var(--vts-danger-text);
+  background: var(--vts-danger-bg);
+}
+
+.vts-close-x {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  display: grid;
+  place-items: center;
+  background: transparent;
+  color: var(--vts-text-muted);
+  font-size: 16px;
+  line-height: 1;
+}
+
+.vts-close-x:hover {
+  background: var(--vts-surface-hover);
+  color: var(--vts-text);
+}
+
+.vts-cta-row,
+.vts-action-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.vts-action-bar > .vts-btn-primary,
+.vts-action-bar > .vts-btn-ghost {
+  flex: 1;
+}
+
+/* ===== 徽标、提示条 ===== */
+.vts-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.vts-pill.ok {
+  background: var(--vts-ok-bg);
+  color: var(--vts-ok-text);
+}
+
+.vts-pill.danger {
+  background: var(--vts-danger-bg);
+  color: var(--vts-danger-text);
+}
+
+.vts-pill.warn {
+  background: var(--vts-warn-bg);
+  color: var(--vts-warn-text);
+}
+
+.vts-count-pill {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--vts-surface-subtle);
+  color: var(--vts-text-muted);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.vts-code {
+  display: inline-block;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--vts-surface-subtle);
+  border: 1px solid var(--vts-border);
+  font-size: 10.5px;
+  color: var(--vts-text-secondary);
+}
+
+.vts-banner {
+  padding: 8px 10px;
+  border-radius: var(--vts-radius-card);
+  font-size: 11.5px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.vts-banner.ok {
+  background: var(--vts-ok-bg);
+  color: var(--vts-ok-text);
+  border: 1px solid rgba(5, 150, 105, 0.28);
+}
+
+.vts-banner.error {
+  background: var(--vts-danger-bg);
+  color: var(--vts-danger-text);
+  border: 1px solid rgba(220, 38, 38, 0.28);
+}
+
+.vts-banner.warn {
+  background: var(--vts-warn-bg);
+  color: var(--vts-warn-text);
+  border: 1px solid rgba(217, 119, 6, 0.34);
+}
+
+.vts-banner-review-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+  padding-top: 5px;
+  border-top: 1px dashed rgba(180, 83, 9, 0.25);
+}
+
+.vts-banner.info {
+  background: var(--vts-accent-soft);
+  color: var(--vts-accent);
+  border: 1px solid rgba(15, 118, 110, 0.28);
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.vts-banner-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.vts-banner-btns {
+  display: inline-flex;
+  gap: 4px;
+}
+
+.vts-banner-sub {
+  font-size: 10.5px;
+  opacity: 0.9;
+}
+
+/* ===== 候选方案对比卡片 (KPI 4格布局) ===== */
+.vts-plan-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.vts-plan-item {
+  position: relative;
+  border-radius: var(--vts-radius-card);
+  background: var(--vts-surface-solid);
+  border: 1px solid var(--vts-border);
+  transition: border-color 0.16s, box-shadow 0.16s;
+  overflow: hidden;
+}
+
+.vts-plan-item.active {
+  border-color: var(--plan-accent, var(--vts-accent));
+  box-shadow: 0 0 0 1px var(--plan-accent, var(--vts-accent)), var(--vts-shadow-sm);
+}
+
+.vts-plan-select {
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  color: var(--vts-text);
+  padding: 9px 26px 9px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.vts-plan-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.vts-plan-swatch {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--plan-accent, var(--vts-accent));
+  flex: none;
+}
+
+.vts-plan-head strong {
+  font-size: 12.5px;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vts-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+  padding: 6px 0;
+  border-top: 1px solid var(--vts-border);
+  border-bottom: 1px solid var(--vts-border);
+}
+
+.vts-kpi-grid > div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.vts-kpi-grid small {
+  font-size: 9.5px;
+  color: var(--vts-text-muted);
+  white-space: nowrap;
+}
+
+.vts-kpi-grid b {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--vts-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.vts-plan-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 10.5px;
+  color: var(--vts-text-muted);
+}
+
+.vts-plan-close {
+  position: absolute;
+  top: 7px;
+  right: 6px;
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--vts-text-muted);
+  font-size: 14px;
+  line-height: 1;
+}
+
+.vts-plan-close:hover {
+  background: var(--vts-danger-bg);
+  color: var(--vts-danger-text);
+}
+
+/* ===== 实体卡片（他船 / 禁航 / AIS / 台风 / 审批） ===== */
+.vts-card-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.vts-entity-card,
+.vts-nogo-item,
+.vts-audit-card {
+  background: var(--vts-surface-solid);
+  border: 1px solid var(--vts-border);
+  border-radius: var(--vts-radius-card);
+  padding: 9px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.vts-entity-card.selected,
+.vts-audit-card.expanded {
+  border-color: var(--vts-accent);
+  box-shadow: 0 0 0 1px var(--vts-accent-soft);
+}
+
+.vts-entity-top {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.vts-inline-title {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--vts-border);
+  background: var(--vts-surface-subtle);
+  color: var(--vts-text);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.vts-entity-top select {
+  padding: 4px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--vts-border);
+  background: var(--vts-surface-subtle);
+  color: var(--vts-text);
+  font-size: 11.5px;
+}
+
+.vts-entity-foot {
+  font-size: 10.5px;
+  color: var(--vts-text-muted);
+}
+
+.vts-draw-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.vts-tool-card {
+  background: var(--vts-surface-solid);
+  border: 1px solid var(--vts-border);
+  border-radius: var(--vts-radius-card);
+  padding: 10px;
+  text-align: left;
+  color: var(--vts-text);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.vts-tool-card:hover {
+  border-color: var(--vts-accent);
+}
+
+.vts-tool-card.active {
+  border-color: #dc2626;
+  background: var(--vts-danger-bg);
+}
+
+.vts-tool-card strong {
+  font-size: 12.5px;
+}
+
+.vts-tool-card small {
+  font-size: 11px;
+  color: var(--vts-text-muted);
+}
+
+.vts-tool-card-trigger {
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.vts-radius-row {
+  margin-top: 4px;
+  padding-top: 7px;
+  border-top: 1px solid var(--vts-border);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--vts-text-muted);
+}
+
+.vts-radius-row input {
+  width: 64px;
+  padding: 3px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--vts-border-strong);
+  background: var(--vts-surface-subtle);
+  color: var(--vts-text);
+  font-size: 11.5px;
+}
+
+.vts-nogo-item {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.vts-nogo-item > div {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  min-width: 0;
+}
+
+.vts-nogo-item strong {
+  font-size: 12px;
+}
+
+.vts-nogo-item small {
+  font-size: 10.5px;
+  color: var(--vts-text-muted);
+}
+
+.vts-search-inline {
+  display: flex;
+  gap: 6px;
+}
+
+.vts-search-inline input {
+  flex: 1;
+}
+
+.vts-vessel-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 360px;
+  overflow-y: auto;
+}
+
+.vts-toggle-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--vts-radius-card);
+  background: var(--vts-surface-solid);
+  border: 1px solid var(--vts-border);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.vts-typhoon-card {
+  width: 100%;
+  text-align: left;
+  padding: 8px 9px;
+  border-radius: var(--vts-radius-card);
+  background: var(--vts-surface-solid);
+  border: 1px solid var(--vts-border);
+  color: var(--vts-text);
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 7px;
+}
+
+.vts-typhoon-card:hover {
+  border-color: var(--vts-accent);
+}
+
+.vts-typhoon-card.active {
+  border-color: #dc2626;
+  background: rgba(220, 38, 38, 0.05);
+}
+
+.vts-typhoon-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.vts-typhoon-meta {
+  display: flex;
+  gap: 10px;
+  font-size: 10.5px;
+  color: var(--vts-text-muted);
+}
+
+/* ===== 审批记录抽屉 ===== */
+.vts-decision-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.vts-segmented {
+  display: inline-flex;
+  background: var(--vts-surface-subtle);
+  border: 1px solid var(--vts-border);
+  border-radius: 7px;
+  padding: 2px;
+  gap: 2px;
+}
+
+.vts-segmented button {
+  padding: 3px 10px;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--vts-text-muted);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.vts-segmented button.active {
+  background: var(--vts-surface-solid);
+  color: var(--vts-text);
+  font-weight: 600;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1);
+}
+
+.vts-audit-top,
+.vts-audit-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.vts-audit-time {
+  font-size: 10.5px;
+  color: var(--vts-text-muted);
+}
+
+.vts-audit-title strong {
+  font-size: 12px;
+}
+
+.vts-audit-title code {
+  font-size: 10px;
+  color: var(--vts-text-muted);
+}
+
+.vts-audit-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--vts-text-secondary);
+}
+
+.vts-audit-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.vts-audit-detail {
+  padding-top: 7px;
+  border-top: 1px dashed var(--vts-border);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--vts-text-secondary);
+}
+
+.vts-audit-kv {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+}
+
+.vts-audit-issue {
+  padding: 4px 7px;
+  border-radius: 5px;
+  background: var(--vts-danger-bg);
+  color: var(--vts-danger-text);
+}
+
+.vts-audit-note {
+  line-height: 1.45;
+}
+
+.vts-pager {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--vts-border);
+  font-size: 11px;
+  color: var(--vts-text-muted);
+}
+
+.vts-pager-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.vts-pager-controls select {
+  padding: 3px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--vts-border-strong);
+  background: var(--vts-surface-solid);
+  color: var(--vts-text);
+  font-size: 11px;
+  margin-right: auto;
+}
+
+.vts-empty-state {
+  padding: 24px 14px;
+  text-align: center;
+  border-radius: var(--vts-radius-card);
+  border: 1px dashed var(--vts-border-strong);
+  background: var(--vts-surface-subtle);
+}
+
+.vts-empty-state p {
+  margin: 0 0 4px;
+  font-weight: 600;
+  color: var(--vts-text);
+}
+
+.vts-empty-state small {
+  color: var(--vts-text-muted);
+  line-height: 1.45;
+}
+
+/* ===== 左上悬浮统一搜索框 (HiFleet) ===== */
+.vts-search-box {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 40px;
+  padding: 0 12px;
+  border-radius: 11px;
+  background: var(--vts-surface);
+  backdrop-filter: blur(14px);
+  border: 1px solid var(--vts-border);
+  box-shadow: var(--vts-shadow-sm);
+}
+
+.vts-search-box:focus-within {
+  border-color: var(--vts-accent);
+  box-shadow: 0 0 0 2px var(--vts-accent-soft), var(--vts-shadow-sm);
+}
+
+.vts-search-box .icon {
+  width: 15px;
+  height: 15px;
+  color: var(--vts-text-muted);
+}
+
+.vts-search-box input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--vts-text);
+  font-size: 12.5px;
+  outline: none;
+}
+
+.vts-search-box input::placeholder {
+  color: var(--vts-text-muted);
+}
+
+.vts-search-clear {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: var(--vts-surface-subtle);
+  color: var(--vts-text-muted);
+  font-size: 14px;
+  line-height: 1;
+}
+
+.vts-search-dropdown {
+  margin-top: 6px;
+  padding: 6px;
+  border-radius: 11px;
+  background: var(--vts-surface);
+  backdrop-filter: blur(16px);
+  border: 1px solid var(--vts-border);
+  box-shadow: var(--vts-shadow-md);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.vts-search-group-label {
+  padding: 4px 8px 2px;
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--vts-text-muted);
+}
+
+.vts-search-opt {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 8px;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--vts-text);
+  font-size: 12px;
+  text-align: left;
+}
+
+.vts-search-opt .icon {
+  width: 14px;
+  height: 14px;
+  color: var(--vts-accent);
+}
+
+.vts-search-opt small {
+  margin-left: auto;
+  font-size: 10.5px;
+  color: var(--vts-text-muted);
+}
+
+.vts-search-opt:hover,
+.vts-search-opt.highlight {
+  background: var(--vts-accent-soft);
+}
+
+/* ===== 右上 AI 副驾驶悬浮胶囊 ===== */
+.vts-float-topright {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  z-index: 16;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.vts-ai-fab {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 40px;
+  padding: 0 15px;
+  border-radius: 999px;
+  background: linear-gradient(135deg, #0f766e, #0d9488);
+  color: #ffffff;
+  border: 1px solid rgba(153, 246, 228, 0.36);
+  font-size: 12.5px;
+  font-weight: 600;
+  box-shadow: 0 6px 20px rgba(15, 118, 110, 0.34);
+  white-space: nowrap;
+}
+
+.vts-ai-fab .icon {
+  width: 15px;
+  height: 15px;
+}
+
+.vts-ai-fab:hover {
+  background: linear-gradient(135deg, #0d635d, #0f766e);
+}
+
+.vts-ai-fab.active {
+  background: var(--vts-surface);
+  color: var(--vts-accent);
+  border-color: var(--vts-accent);
+  box-shadow: var(--vts-shadow-sm);
+}
+
+/* ===== 右侧竖向专业海图工具条 (HiFleet / Windy) ===== */
+.vts-right-tools {
+  position: absolute;
+  top: 64px;
+  right: 12px;
+  z-index: 16;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.vts-tool-stack {
+  display: flex;
+  flex-direction: column;
+  background: var(--vts-surface);
+  backdrop-filter: blur(14px);
+  border: 1px solid var(--vts-border);
+  border-radius: 10px;
+  box-shadow: var(--vts-shadow-sm);
+  overflow: hidden;
+}
+
+.vts-map-tool {
+  width: 38px;
+  height: 38px;
+  display: grid;
+  place-items: center;
+  background: transparent;
+  color: var(--vts-text-secondary);
+}
+
+.vts-map-tool + .vts-map-tool {
+  border-top: 1px solid var(--vts-border);
+}
+
+.vts-map-tool .icon {
+  width: 17px;
+  height: 17px;
+}
+
+.vts-map-tool:hover {
+  background: var(--vts-surface-hover);
+  color: var(--vts-accent);
+}
+
+.vts-map-tool.active {
+  background: var(--vts-accent-soft);
+  color: var(--vts-accent);
+}
+
+/* ===== 底图与电子海图开关样式（图层管理抽屉） ===== */
+.vts-basemap-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.vts-basemap-btn {
+  padding: 6px 5px;
+  border-radius: 8px;
+  background: var(--vts-surface-solid);
+  border: 1px solid var(--vts-border);
+  color: var(--vts-text);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  text-align: center;
+}
+
+.vts-basemap-btn.active {
+  border-color: var(--vts-accent);
+  box-shadow: 0 0 0 1px var(--vts-accent);
+}
+
+.vts-basemap-swatch {
+  width: 100%;
+  height: 28px;
+  border-radius: 5px;
+  border: 1px solid var(--vts-border);
+}
+
+.vts-basemap-swatch.chart {
+  background: linear-gradient(135deg, #b4dfef 55%, #ece8dc 55%);
+}
+
+.vts-basemap-swatch.osm {
+  background: linear-gradient(135deg, #c6e2ee 40%, #f1efe7 40%, #f1efe7 75%, #e8d5b5 75%);
+}
+
+.vts-basemap-btn strong {
+  font-size: 11px;
+}
+
+.vts-basemap-btn small {
+  font-size: 9.5px;
+  color: var(--vts-text-muted);
+  line-height: 1.2;
+}
+
+.vts-layer-switches {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 8px;
+}
+
+.vts-layer-check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--vts-text-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+
+.vts-layer-check input {
+  accent-color: var(--vts-accent);
+}
+
+/* ===== 左下航海 HUD (经纬度 + 水深色带图例) ===== */
+.vts-hud-bottom {
+  position: absolute;
+  left: 76px;
+  bottom: 12px;
+  z-index: 14;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 6px 12px;
+  border-radius: 10px;
+  background: var(--vts-surface);
+  backdrop-filter: blur(12px);
+  border: 1px solid var(--vts-border);
+  box-shadow: var(--vts-shadow-sm);
+  font-size: 11px;
+  color: var(--vts-text-secondary);
+  transition: left 0.2s ease;
+}
+
+.vts-hud-bottom.shifted {
+  left: 418px;
+}
+
+.vts-hud-coords {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.vts-status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #10b981;
+  box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.2);
+}
+
+.vts-depth-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding-left: 10px;
+  border-left: 1px solid var(--vts-border);
+}
+
+.vts-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10.5px;
+  color: var(--vts-text-muted);
+}
+
+.vts-legend-item .sw {
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+  border: 1px solid var(--vts-border);
+}
+
+.vts-legend-item .sw.d2 { background: #96cde3; }
+.vts-legend-item .sw.d5 { background: #b4dfef; }
+.vts-legend-item .sw.d10 { background: #d1edf7; }
+.vts-legend-item .sw.d20 { background: #e7f6fb; }
+
+.vts-hud-meta {
+  padding-left: 10px;
+  border-left: 1px solid var(--vts-border);
+  color: var(--vts-text-muted);
+  font-size: 10.5px;
+}
+
+/* ===== Windy 风格图上锚点探针气泡 (Anchored Probe Popup) ===== */
+.vts-probe-card {
+  position: absolute;
+  width: 308px;
+  max-width: calc(100vw - 24px);
+  border-radius: 12px;
+  background: var(--vts-surface);
+  backdrop-filter: blur(16px);
+  border: 1px solid var(--vts-border-strong);
+  box-shadow: var(--vts-shadow-lg);
+  z-index: 22;
+  overflow: hidden;
+  pointer-events: auto;
+}
+
+.vts-probe-card.anchored.above {
+  transform: translate(-50%, -100%);
+}
+
+.vts-probe-card.anchored.below {
+  transform: translate(-50%, 0);
+}
+
+.vts-probe-card.docked {
+  right: 60px;
+  bottom: 52px;
+}
+
+.vts-probe-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--vts-border);
+  background: var(--vts-surface-subtle);
+}
+
+.vts-probe-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12px;
+}
+
+.vts-probe-badge {
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 700;
+  color: #ffffff;
+}
+
+.vts-probe-badge.depth { background: #0f766e; }
+.vts-probe-badge.typhoon { background: #dc2626; }
+
+.vts-probe-body {
+  padding: 9px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  font-size: 12px;
+}
+
+.vts-probe-feature {
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: var(--vts-surface-subtle);
+  border: 1px solid var(--vts-border);
+}
+
+.vts-probe-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 9px;
+}
+
+.vts-source-tag {
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.vts-source-tag.s102 {
+  background: var(--vts-ok-bg);
+  color: var(--vts-ok-text);
+}
+
+.vts-source-tag.s101 {
+  background: var(--vts-warn-bg);
+  color: var(--vts-warn-text);
+}
+
+.vts-muted-line {
+  margin: 0;
+  font-size: 11px;
+  color: var(--vts-text-muted);
+  line-height: 1.45;
+}
+
+.vts-nearby-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+}
+
+.vts-nearby-list li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--vts-text-secondary);
+}
+
+.vts-probe-actions {
+  display: flex;
+  justify-content: flex-end;
+  padding-top: 2px;
+}
+
+/* ===== 顶部居中绘图引导条与 Toast ===== */
+.vts-draw-banner {
+  position: absolute;
+  top: 62px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 25;
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 7px 13px;
+  border-radius: 999px;
+  background: rgba(12, 27, 40, 0.93);
+  color: #eef8fa;
+  border: 1px solid rgba(94, 234, 212, 0.35);
+  box-shadow: var(--vts-shadow-lg);
+  font-size: 12px;
+}
+
+.vts-draw-banner-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.vts-toast,
+.vts-map-overlay-msg {
+  position: absolute;
+  bottom: 56px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 24;
+  padding: 7px 14px;
+  border-radius: 999px;
+  background: rgba(12, 27, 40, 0.92);
+  color: #edf7f9;
+  font-size: 12px;
+  box-shadow: var(--vts-shadow-md);
+  white-space: nowrap;
+}
+
+.vts-map-overlay-msg.error {
+  background: rgba(153, 27, 27, 0.94);
+}
+
+/* ===== MapLibre 比例尺微调 ===== */
+.vts-workstation .maplibregl-ctrl-bottom-right {
+  bottom: 10px;
+  right: 10px;
+}
+
+.vts-workstation .maplibregl-ctrl-scale {
+  background: var(--vts-surface);
+  color: var(--vts-text-secondary);
+  border-color: var(--vts-text-muted);
+  border-radius: 4px;
+  font-family: 'JetBrains Mono', ui-monospace, monospace;
+  font-size: 10px;
+}
+
+/* ===== 窄屏自适应 ===== */
+@media (max-width: 960px) {
+  .vts-hud-bottom.shifted,
+  .vts-bottom-tray.shifted {
+    left: 76px;
+  }
+
+  .vts-depth-legend,
+  .vts-hud-meta {
+    display: none;
+  }
+}
+
+/* ===== 底部快捷入口（侧边抽屉内） ===== */
+.vts-tray-launchers {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.vts-tray-launchers .vts-chip-btn {
+  text-align: center;
+  padding: 6px 8px;
+}
+
+/* ===== 海图测距浮动读数标签 (Ruler Badge) ===== */
+.vts-measure-badge {
+  position: absolute;
+  transform: translate(-50%, -100%);
+  padding: 4px 9px;
+  border-radius: 6px;
+  background: rgba(15, 23, 42, 0.92);
+  color: #fde68a;
+  border: 1px solid rgba(245, 158, 11, 0.55);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  pointer-events: none;
+  box-shadow: var(--vts-shadow-sm);
+  z-index: 23;
+}
+
+/* ===== 底部统一上下文托盘：水深/UKC 剖面图 + 动态时间轴 (Windy / GFW) ===== */
+.vts-bottom-tray {
+  position: absolute;
+  left: 76px;
+  right: 60px;
+  bottom: 12px;
+  z-index: 19;
+  border-radius: var(--vts-radius-panel);
+  background: var(--vts-surface);
+  backdrop-filter: blur(16px);
+  border: 1px solid var(--vts-border-strong);
+  box-shadow: var(--vts-shadow-lg);
+  overflow: hidden;
+  transition: left 0.2s ease;
+}
+
+.vts-bottom-tray.shifted {
+  left: 418px;
+}
+
+.vts-tray-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--vts-border);
+  background: var(--vts-surface-subtle);
+}
+
+.vts-tray-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
+.vts-tray-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--vts-text-muted);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.vts-tray-tab .icon {
+  width: 14px;
+  height: 14px;
+}
+
+.vts-tray-tab:hover {
+  background: var(--vts-surface-hover);
+  color: var(--vts-text);
+}
+
+.vts-tray-tab.active {
+  background: var(--vts-accent-soft);
+  color: var(--vts-accent);
+}
+
+.vts-tray-summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 11px;
+  color: var(--vts-text-secondary);
+  min-width: 0;
+  margin-left: auto;
+}
+
+.vts-tray-summary .ok-text,
+.vts-profile-hover-readout .ok-text {
+  color: var(--vts-ok-text);
+  font-weight: 700;
+}
+
+.vts-tray-summary .warn-text,
+.vts-profile-hover-readout .warn-text {
+  color: var(--vts-danger-text);
+  font-weight: 700;
+}
+
+.vts-tray-loading {
+  padding: 28px 16px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--vts-text-muted);
+}
+
+/* ----- SVG 水深/UKC 剖面图 ----- */
+.vts-profile-wrap {
+  padding: 6px 12px 8px;
+}
+
+.vts-profile-chart-area {
+  position: relative;
+  width: 100%;
+  height: 116px;
+}
+
+.vts-profile-svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+  cursor: crosshair;
+}
+
+.vts-svg-axis {
+  fill: var(--vts-text-muted);
+  font-size: 9px;
+  font-family: 'JetBrains Mono', ui-monospace, monospace;
+}
+
+.vts-svg-req {
+  fill: #dc2626;
+  font-size: 9.5px;
+  font-weight: 600;
+  font-family: 'JetBrains Mono', ui-monospace, monospace;
+}
+
+.vts-profile-hover-readout {
+  position: absolute;
+  top: 4px;
+  left: 42px;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 3px 9px;
+  border-radius: 6px;
+  background: var(--vts-surface-solid);
+  border: 1px solid var(--vts-border-strong);
+  box-shadow: var(--vts-shadow-sm);
+  font-size: 11px;
+  color: var(--vts-text);
+  pointer-events: none;
+}
+
+/* ----- 统一动态时间轴播放器 ----- */
+.vts-timeline-wrap {
+  padding: 12px 14px 12px;
+}
+
+.vts-timeline-controls {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.vts-play-btn {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: var(--vts-accent);
+  color: #ffffff;
+  box-shadow: 0 3px 10px rgba(15, 118, 110, 0.3);
+  flex: none;
+}
+
+.vts-play-btn .icon {
+  width: 16px;
+  height: 16px;
+  fill: currentColor;
+}
+
+.vts-play-btn:hover {
+  background: var(--vts-accent-hover);
+}
+
+.vts-scrubber-box {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.vts-scrubber-track {
+  position: relative;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--vts-surface-subtle);
+  border: 1px solid var(--vts-border);
+}
+
+.vts-scrubber-fill {
+  position: absolute;
+  top: 0;
+  left: 0;
+  bottom: 0;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--vts-accent), #2dd4bf);
+  pointer-events: none;
+}
+
+.vts-scrubber-track input[type='range'] {
+  position: absolute;
+  inset: -7px 0;
+  width: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+  z-index: 2;
+}
+
+.vts-scrubber-marker {
+  position: absolute;
+  top: 50%;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+  border: 2px solid #ffffff;
+  box-shadow: 0 1px 5px rgba(0, 0, 0, 0.35);
+  z-index: 3;
+}
+
+.vts-scrubber-marker.danger {
+  background: #dc2626;
+}
+
+.vts-scrubber-marker.warn {
+  background: #f59e0b;
+}
+
+.vts-scrubber-labels {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 10.5px;
+  color: var(--vts-text-muted);
+}
+
+.vts-speed-group {
+  display: inline-flex;
+  background: var(--vts-surface-subtle);
+  border: 1px solid var(--vts-border);
+  border-radius: 7px;
+  padding: 2px;
+  gap: 2px;
+  flex: none;
+}
+
+.vts-speed-btn {
+  padding: 3px 7px;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--vts-text-muted);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.vts-speed-btn.active {
+  background: var(--vts-surface-solid);
+  color: var(--vts-accent);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
+}
+
+
+/* ==========================================================================
+   Round 1 (A01-A07) HiFleet 船位态势 + GFW 轨迹分析与多船对比样式扩展
+   ========================================================================== */
+
+.vts-rail-dot {
+  position: absolute;
+  top: 7px;
+  right: 7px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #2dd4bf;
+  box-shadow: 0 0 0 2px rgba(12, 26, 38, 0.9);
+}
+
+/* 左上悬浮搜索 + 历史数据 UTC 时刻标牌 */
+.vts-float-top-left {
+  position: absolute;
+  top: 12px;
+  left: 76px;
+  z-index: 19;
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 8px;
+  max-width: calc(100vw - 260px);
+  transition: left 0.2s ease;
+}
+
+.vts-float-top-left.shifted {
+  left: 418px;
+  max-width: calc(100vw - 600px);
+}
+
+.vts-float-search-wrap {
+  position: relative;
+  width: 310px;
+  max-width: 100%;
+}
+
+.vts-utc-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 38px;
+  padding: 0 11px;
+  border-radius: 10px;
+  background: var(--vts-surface);
+  backdrop-filter: blur(14px);
+  border: 1px solid var(--vts-border-strong);
+  box-shadow: var(--vts-shadow-sm);
+  color: var(--vts-text);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.vts-utc-pill:hover {
+  border-color: var(--vts-accent);
+}
+
+.vts-hist-tag {
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: rgba(217, 119, 6, 0.16);
+  color: #b45309;
+  font-size: 10.5px;
+  font-weight: 700;
+}
+
+.vts-utc-count {
+  padding-left: 7px;
+  border-left: 1px solid var(--vts-border);
+  color: var(--vts-accent);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.vts-mini-spin {
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  border: 2px solid var(--vts-border-strong);
+  border-top-color: var(--vts-accent);
+  animation: vts-spin 0.7s linear infinite;
+}
+
+@keyframes vts-spin {
+  to { transform: rotate(360deg); }
+}
+
+.vts-hud-timeline-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  margin-left: 6px;
+  border-radius: 6px;
+  background: var(--vts-accent-soft);
+  color: var(--vts-accent);
+  border: 1px solid rgba(15, 118, 110, 0.25);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.vts-hud-timeline-btn .icon {
+  width: 13px;
+  height: 13px;
+}
+
+/* 悬停紧凑船舶/聚合提示卡片 (HiFleet) */
+.vts-hover-tooltip {
+  position: absolute;
+  z-index: 26;
+  min-width: 196px;
+  max-width: 260px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  background: rgba(15, 29, 41, 0.94);
+  color: #f1f5f9;
+  border: 1px solid rgba(94, 234, 212, 0.28);
+  box-shadow: var(--vts-shadow-md);
+  pointer-events: none;
+  font-size: 11.5px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.vts-hover-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.vts-hover-head span {
+  font-size: 10.5px;
+  color: #94a3b8;
+  margin-left: auto;
+}
+
+.vts-hover-meta {
+  display: flex;
+  gap: 9px;
+  font-size: 11px;
+  color: #cbd5e1;
+}
+
+.vts-hover-foot {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 10px;
+  color: #94a3b8;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  padding-top: 3px;
+}
+
+.vts-swatch-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: none;
+}
+
+/* AIS KPI 条与工具栏 */
+.vts-ais-kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  padding: 8px 9px;
+  border-radius: var(--vts-radius-card);
+  background: var(--vts-surface-solid);
+  border: 1px solid var(--vts-border);
+}
+
+.vts-ais-kpi-strip > div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.vts-ais-kpi-strip small {
+  font-size: 10px;
+  color: var(--vts-text-muted);
+}
+
+.vts-ais-kpi-strip b {
+  font-size: 12.5px;
+  color: var(--vts-text);
+}
+
+.vts-toolbar-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.vts-toolbar-row .vts-chip-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.vts-toolbar-row .vts-chip-btn .icon {
+  width: 13px;
+  height: 13px;
+}
+
+.vts-compact-select {
+  margin-left: auto;
+  max-width: 156px;
+  padding: 4px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--vts-border-strong);
+  background: var(--vts-surface-solid);
+  color: var(--vts-text);
+  font-size: 11px;
+}
+
+/* 多条件筛选面板 */
+.vts-filter-box {
+  padding: 9px 10px;
+  border-radius: var(--vts-radius-card);
+  background: var(--vts-surface-subtle);
+  border: 1px solid var(--vts-border);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.vts-filter-group {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.vts-filter-group small {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--vts-text-muted);
+}
+
+.vts-filter-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.vts-filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 7px;
+  border-radius: 6px;
+  background: var(--vts-surface-solid);
+  border: 1px solid var(--vts-border);
+  color: var(--vts-text-secondary);
+  font-size: 11px;
+}
+
+.vts-filter-chip i {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
+
+.vts-filter-chip em {
+  font-style: normal;
+  font-size: 10px;
+  color: var(--vts-text-muted);
+}
+
+.vts-filter-chip.active {
+  background: var(--vts-accent-soft);
+  border-color: var(--vts-accent);
+  color: var(--vts-accent);
+  font-weight: 600;
+}
+
+.vts-filter-foot {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding-top: 6px;
+  border-top: 1px solid var(--vts-border);
+}
+
+.vts-inline-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--vts-text-secondary);
+  cursor: pointer;
+}
+
+.vts-stat-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--vts-surface-solid);
+  border: 1px solid var(--vts-border);
+  font-size: 10.5px;
+  color: var(--vts-text-secondary);
+}
+
+.vts-stat-chip i {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
+
+/* 船舶列表行 v2 */
+.vts-vessel-row-v2 {
+  width: 100%;
+  text-align: left;
+  padding: 8px 9px;
+  border-radius: 8px;
+  background: var(--vts-surface-solid);
+  border: 1px solid var(--vts-border);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  transition: border-color 0.14s, background 0.14s;
+}
+
+.vts-vessel-row-v2:hover {
+  border-color: var(--vts-accent);
+  background: var(--vts-surface-hover);
+}
+
+.vts-vr-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.vts-vr-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--vts-text);
+}
+
+.vts-mini-pin-tag {
+  padding: 0 5px;
+  border-radius: 4px;
+  background: rgba(124, 58, 237, 0.13);
+  color: #6d28d9;
+  font-size: 9.5px;
+  font-weight: 600;
+}
+
+.vts-vr-speed {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--vts-accent);
+}
+
+.vts-vr-sub {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 10.5px;
+  color: var(--vts-text-muted);
+}
+
+/* 统一船舶详情卡片 */
+.vts-vessel-card-nav {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.vts-back-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: var(--vts-surface-subtle);
+  border: 1px solid var(--vts-border);
+  color: var(--vts-text-secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.vts-back-btn .icon {
+  width: 14px;
+  height: 14px;
+}
+
+.vts-back-btn:hover {
+  border-color: var(--vts-accent);
+  color: var(--vts-accent);
+}
+
+.vts-card-mmsi-tag {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--vts-text);
+}
+
+.vts-vessel-hero {
+  padding: 10px;
+  border-radius: var(--vts-radius-card);
+  background: var(--vts-surface-solid);
+  border: 1px solid var(--vts-border-strong);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.vts-vessel-hero-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.vts-ship-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--vts-text);
+}
+
+.vts-ship-badge i {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--ship-color, #475569);
+}
+
+.vts-vessel-meta-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--vts-border);
+  font-size: 11px;
+}
+
+.vts-vessel-meta-rows > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.vts-vessel-meta-rows span {
+  color: var(--vts-text-muted);
+  flex: none;
+}
+
+.vts-vessel-meta-rows b {
+  color: var(--vts-text);
+  text-align: right;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.vts-absent-box {
+  padding: 8px 9px;
+  border-radius: 8px;
+  background: var(--vts-warn-bg);
+  border: 1px solid rgba(217, 119, 6, 0.28);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  font-size: 11.5px;
+  color: var(--vts-warn-text);
+}
+
+.vts-absent-box p {
+  margin: 0;
+  line-height: 1.45;
+}
+
+.vts-avail-dates {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.vts-date-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.vts-vessel-actions-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.vts-vessel-actions-grid .vts-chip-btn {
+  text-align: center;
+  padding: 5px 4px;
+}
+
+.vts-chip-btn.active-pin {
+  background: rgba(124, 58, 237, 0.14);
+  color: #6d28d9;
+  border-color: rgba(124, 58, 237, 0.35);
+  font-weight: 600;
+}
+
+.vts-subcard {
+  padding: 9px 10px;
+  border-radius: var(--vts-radius-card);
+  background: var(--vts-surface-subtle);
+  border: 1px solid var(--vts-border);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.vts-preset-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.vts-custom-time-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.vts-empty-actions {
+  display: flex;
+  justify-content: center;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+/* 我的船舶（固定多船卡片） */
+.vts-pin-card {
+  padding: 8px 9px;
+  border-radius: var(--vts-radius-card);
+  background: var(--vts-surface-solid);
+  border: 1px solid var(--vts-border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.vts-pin-card.dimmed {
+  opacity: 0.58;
+}
+
+.vts-pin-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.vts-pin-color {
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+  flex: none;
+}
+
+.vts-pin-mmsi {
+  background: transparent;
+  padding: 0;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--vts-text);
+}
+
+.vts-pin-mmsi:hover {
+  color: var(--vts-accent);
+  text-decoration: underline;
+}
+
+.vts-pin-class {
+  font-size: 10.5px;
+  color: var(--vts-text-muted);
+}
+
+.vts-pin-btns {
+  margin-left: auto;
+  display: inline-flex;
+  gap: 4px;
+}
+
+.vts-pin-meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 10.5px;
+  color: var(--vts-text-secondary);
+}
+
+.vts-pin-actions {
+  display: flex;
+  gap: 5px;
+}
+
+/* 台风卡片内部选择区 */
+.vts-typhoon-select {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  background: transparent;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+/* 图层管理图例与开关 */
+.vts-layer-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.vts-legend-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px 8px;
+}
+
+.vts-legend-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--vts-text-secondary);
+}
+
+.vts-legend-row i {
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+  flex: none;
+}
+
+/* 底部多船航速曲线图例栏 */
+.vts-speed-chart-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.vts-speed-legend {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 11px;
+}
+
+.vts-speed-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--vts-text-secondary);
+}
+
+.vts-speed-legend-item i {
+  width: 9px;
+  height: 9px;
+  border-radius: 2px;
+}
+
+@media (max-width: 960px) {
+  .vts-float-top-left.shifted {
+    display: none;
+  }
+}
+
+/* 船位面板：中文 UTC 日历与时刻选择器 */
+.vts-time-card {
+  padding: 8px 9px;
+  border-radius: var(--vts-radius-card);
+  background: var(--vts-surface-subtle);
+  border: 1px solid var(--vts-border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.vts-time-card-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.vts-cal-root {
+  position: relative;
+  width: 100%;
+}
+
+.vts-cal-trigger {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 9px;
+  border-radius: var(--vts-radius-ctrl);
+  border: 1px solid var(--vts-border-strong);
+  background: var(--vts-surface-solid);
+  color: var(--vts-text);
+  font-size: 11.5px;
+  text-align: left;
+}
+
+.vts-cal-trigger .icon {
+  width: 14px;
+  height: 14px;
+  color: var(--vts-accent);
+  flex: none;
+}
+
+.vts-cal-trigger > span:nth-child(2) {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: 600;
+}
+
+.vts-cal-trigger:hover:not(:disabled),
+.vts-cal-trigger.open {
+  border-color: var(--vts-accent);
+  box-shadow: 0 0 0 2px var(--vts-accent-soft);
+}
+
+.vts-cal-popover {
+  position: absolute;
+  top: calc(100% + 5px);
+  left: 0;
+  right: 0;
+  z-index: 40;
+  padding: 10px;
+  border-radius: 11px;
+  background: var(--vts-surface-solid);
+  border: 1px solid var(--vts-border-strong);
+  box-shadow: var(--vts-shadow-lg);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.vts-cal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12.5px;
+  color: var(--vts-text);
+}
+
+.vts-cal-nav {
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  background: var(--vts-surface-subtle);
+  border: 1px solid var(--vts-border);
+  color: var(--vts-text);
+  font-size: 16px;
+  line-height: 1;
+  display: grid;
+  place-items: center;
+}
+
+.vts-cal-nav:hover:not(:disabled) {
+  border-color: var(--vts-accent);
+  color: var(--vts-accent);
+}
+
+.vts-cal-weekdays,
+.vts-cal-grid {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 3px;
+  text-align: center;
+}
+
+.vts-cal-weekdays span {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--vts-text-muted);
+  padding: 2px 0;
+}
+
+.vts-cal-blank {
+  height: 26px;
+}
+
+.vts-cal-day {
+  height: 26px;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--vts-text);
+  font-size: 11.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.vts-cal-day:hover:not(:disabled) {
+  background: var(--vts-accent-soft);
+  color: var(--vts-accent);
+}
+
+.vts-cal-day.selected {
+  background: var(--vts-accent);
+  color: #ffffff;
+  font-weight: 700;
+}
+
+.vts-cal-day:disabled {
+  opacity: 0.26;
+}
+
+.vts-cal-time-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 7px;
+  border-top: 1px solid var(--vts-border);
+  font-size: 11.5px;
+  color: var(--vts-text-secondary);
+}
+
+.vts-cal-time-selects {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.vts-cal-time-selects select {
+  padding: 3px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--vts-border-strong);
+  background: var(--vts-surface-subtle);
+  color: var(--vts-text);
+  font-size: 11.5px;
+}
+
+.vts-cal-time-selects em {
+  font-style: normal;
+  font-weight: 700;
+  color: var(--vts-text-muted);
+}
+
+.vts-cal-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.vts-time-quick-row {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.vts-time-quick-row .vts-chip-btn {
+  padding: 3px 2px;
+  text-align: center;
+  font-size: 10.5px;
+}
+
+.vts-time-range-hint {
+  font-size: 10px;
+  color: var(--vts-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 区域分析：矩形 / 多边形模式选择卡 */
+.vts-area-mode-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 7px;
+}
+
+.vts-area-mode-card {
+  padding: 9px 9px;
+  border-radius: var(--vts-radius-card);
+  background: var(--vts-surface-solid);
+  border: 1px solid var(--vts-border-strong);
+  color: var(--vts-text);
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  transition: border-color 0.14s, background 0.14s, box-shadow 0.14s;
+}
+
+.vts-area-mode-card strong {
+  font-size: 12px;
+}
+
+.vts-area-mode-card small {
+  font-size: 10.5px;
+  color: var(--vts-text-muted);
+  line-height: 1.3;
+}
+
+.vts-area-mode-card:hover {
+  border-color: #0284c7;
+  background: rgba(2, 132, 199, 0.05);
+}
+
+.vts-area-mode-card.active {
+  border-color: #0284c7;
+  background: rgba(2, 132, 199, 0.12);
+  box-shadow: 0 0 0 1px #0284c7;
+}
+
+.vts-area-mode-card.active strong {
+  color: #0369a1;
+}
+
+/* M12 数据有效覆盖范围卡片 */
+.vts-cov-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.vts-cov-card {
+  padding: 7px 9px;
+  border-radius: var(--vts-radius-card);
+  background: var(--vts-surface-solid);
+  border: 1px solid var(--vts-border);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.vts-cov-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.vts-cov-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  min-width: 0;
+}
+
+.vts-cov-title i {
+  width: 9px;
+  height: 9px;
+  border-radius: 3px;
+  flex: none;
+}
+
+.vts-cov-meta {
+  font-size: 10.5px;
+  color: var(--vts-text-muted);
+}
+
+/* ==========================================================================
+   Round 1 收尾 (A10 分组 + A06 双曲线) & Round 2A (B01-B12 气象与台风专题)
+   ========================================================================== */
+
+.vts-probe-badge.weather {
+  background: #7c3aed;
+}
+
+.vts-segmented.full {
+  width: 100%;
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
+}
+
+.vts-weather-ctrl-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.vts-weather-ctrl-row .vts-chip-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.vts-weather-ctrl-row .vts-chip-btn .icon {
+  width: 13px;
+  height: 13px;
+}
+
+.vts-weather-sliders {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--vts-border);
+}
+
+.vts-slider-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--vts-text-secondary);
+}
+
+.vts-slider-row input[type='range'] {
+  flex: 1;
+  accent-color: var(--vts-accent);
+}
+
+.vts-slider-row code {
+  min-width: 34px;
+  text-align: right;
+  font-size: 11px;
+  color: var(--vts-text);
+}
+
+.vts-unit-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--vts-text-secondary);
+}
+
+.vts-weather-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--vts-border);
+}
+
+.vts-weather-ramp {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+}
+
+.vts-ramp-stop {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10px;
+  color: var(--vts-text-secondary);
+}
+
+.vts-ramp-stop i {
+  width: 9px;
+  height: 9px;
+  border-radius: 2px;
+  border: 1px solid rgba(15, 23, 42, 0.14);
+}
+
+/* B2 台风快捷操作与强度色标 */
+.vts-typhoon-actions-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.vts-typhoon-actions-grid .vts-chip-btn {
+  text-align: center;
+  padding: 5px 3px;
+}
+
+.vts-ty-legend {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px 8px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--vts-border);
+}
+
+.vts-ty-legend-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--vts-text-secondary);
+}
+
+.vts-ty-legend-chip i {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+
+/* A10 我的船舶自定义关注分组 */
+.vts-group-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 8px 9px;
+  border-radius: var(--vts-radius-card);
+  background: var(--vts-surface-subtle);
+  border: 1px solid var(--vts-border);
+}
+
+.vts-group-pill-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+}
+
+.vts-group-del {
+  width: 18px;
+  height: 22px;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--vts-text-muted);
+  font-size: 13px;
+  line-height: 1;
+  display: grid;
+  place-items: center;
+}
+
+.vts-group-del:hover {
+  background: var(--vts-danger-bg);
+  color: var(--vts-danger-text);
+}
+
+.vts-pin-group-select {
+  margin-left: auto;
+  padding: 2px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--vts-border-strong);
+  background: var(--vts-surface-subtle);
+  color: var(--vts-text-secondary);
+  font-size: 10.5px;
+  max-width: 112px;
+}
+
+/* A06 双曲线加高视图 & B12 台风强度右纵轴 */
+.vts-profile-chart-area.tall {
+  height: 142px;
+}
+
+.vts-svg-axis-right {
+  fill: #7c3aed;
+  font-size: 9px;
+  font-weight: 600;
+  font-family: 'JetBrains Mono', ui-monospace, monospace;
+}

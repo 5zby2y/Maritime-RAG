@@ -32,14 +32,14 @@ from .context import AgentContextManager
 from .executor import ToolExecutor, to_openai_tools
 from .prompts import PLAN_PROMPT
 from .skills import SkillLoader
-from .synthesizer import AnswerSynthesizer, has_strict_primary_evidence
+from .synthesizer import AnswerSynthesizer, is_regulatory_question
 
 logger = logging.getLogger(__name__)
 
 MAX_PLANNER_ROUNDS = 16
 MAX_PLANNER_CALLS = 20
 MAX_PLANNER_SECONDS = 240.0
-MAX_SYNTHESIS_SECONDS = 120.0
+MAX_SYNTHESIS_SECONDS = 180.0
 MCP_SCHEMA_CACHE_TTL = 300.0
 
 _SAFE_SCOPE_RE = re.compile(r"[^A-Za-z0-9_-]+")
@@ -85,16 +85,28 @@ def _normalize_raw_tool_calls(
 
 
 class _TrackedAuxClient:
-    """轻量包装辅助模型客户端，自动统计 RAG 规划/精排调用次数与 Token 用量。"""
+    """轻量包装辅助模型客户端，自动统计 RAG 规划/精排调用次数、Token 用量并发送 llm_call 事件。"""
 
-    def __init__(self, inner: AsyncLLMClient, ctx: AgentContextManager) -> None:
+    def __init__(self, inner: AsyncLLMClient, ctx: AgentContextManager, on_stage: Callable[..., None] | None = None) -> None:
         self._inner = inner
         self._ctx = ctx
+        self._on_stage = on_stage
 
     async def complete_json(self, *args: Any, **kwargs: Any) -> Any:
         self._ctx.auxiliary_calls += 1
+        t0 = time.perf_counter()
         resp = await self._inner.complete_json(*args, **kwargs)
         self._ctx.record_usage(resp.usage)
+        if self._on_stage is not None:
+            self._on_stage(
+                "llm_call",
+                phase="auxiliary",
+                model=resp.model,
+                prompt_tokens=resp.usage.prompt_tokens,
+                completion_tokens=resp.usage.completion_tokens,
+                cache_hit_tokens=resp.usage.prompt_cache_hit_tokens,
+                latency_ms=round((time.perf_counter() - t0) * 1000.0, 1),
+            )
         return resp
 
     def __getattr__(self, item: str) -> Any:
@@ -274,15 +286,15 @@ class AgentRuntime:
                     if ctx.compaction_count != prev_compactions:
                         messages = build_messages()
 
-                    # 3. 发起流式规划（已有一手严格证据时暂不提前推草稿正文）
+                    # 3. 发起流式规划（直接实时流式推送思考与正文）
                     tracker.stage("planning", round=ctx.current_turn_index + 1)
-                    defer_answer = has_strict_primary_evidence(ctx.evidence, question=ctx.question)
                     ctx.planner_calls += 1
+                    t_llm = time.perf_counter()
                     final_resp: LLMToolResponse | None = None
                     streamed_answer = False
                     try:
                         async for chunk in client.stream_chat(messages, tools=openai_tools):
-                            if chunk.delta and (chunk.channel == "thinking" or not defer_answer):
+                            if chunk.delta:
                                 if chunk.channel == "answer":
                                     streamed_answer = True
                                 tracker.emit(AgentEvent.token_event(chunk.delta, channel=chunk.channel))
@@ -310,6 +322,15 @@ class AgentRuntime:
                         continue
 
                     ctx.record_usage(final_resp.usage)
+                    tracker.stage(
+                        "llm_call",
+                        phase="planner",
+                        model=final_resp.model,
+                        prompt_tokens=final_resp.usage.prompt_tokens,
+                        completion_tokens=final_resp.usage.completion_tokens,
+                        cache_hit_tokens=final_resp.usage.prompt_cache_hit_tokens,
+                        latency_ms=round((time.perf_counter() - t_llm) * 1000.0, 1),
+                    )
 
                     # 4. 无工具调用：正常结束直接返回正文，非正常截断转兜底合成
                     if not final_resp.tool_calls:
@@ -355,7 +376,7 @@ class AgentRuntime:
     ) -> dict[str, Any]:
         mode = (
             "evidence"
-            if result.get("validation") == "passed" and result.get("citations")
+            if result.get("validation") == "evidence_grounded" and result.get("citations")
             else ("tools" if ctx.observations else "general_knowledge")
         )
         fmt = lambda v: round(v, 1) if v is not None else None  # noqa: E731
@@ -366,6 +387,7 @@ class AgentRuntime:
             tool_calls=ctx.observations,
             evidence=ctx.evidence,
             artifacts=artifacts,
+            map_overlays=list(ctx.map_overlays),
             context_stats={
                 "request_id": request_id,
                 "workspace_scope": workspace_scope,
@@ -408,6 +430,7 @@ class AgentRuntime:
         question: str,
         *,
         options: AnswerOptions | dict[str, Any] | None = None,
+        map_context: dict[str, Any] | None = None,
         on_event: EventSink | None = None,
         request_id: str | None = None,
         persist: bool = True,
@@ -445,7 +468,20 @@ class AgentRuntime:
             activate_skill(skill.name, body)
 
         available_skills = await asyncio.to_thread(self.skill_loader.catalog)
-        extra_ctx = {"available_skills": available_skills} if available_skills else None
+        extra_ctx: dict[str, Any] = {}
+        if available_skills:
+            extra_ctx["available_skills"] = available_skills
+        if map_context:
+            serialized_ctx = json.dumps(map_context, ensure_ascii=False, default=str)
+            if len(serialized_ctx) <= 4000:
+                extra_ctx["active_map_context"] = map_context
+            else:
+                extra_ctx["active_map_context"] = {
+                    "type": map_context.get("type"),
+                    "label": map_context.get("label"),
+                    "summary": serialized_ctx[:3800],
+                }
+        extra_ctx_opt = extra_ctx or None
 
         # 2. 规划循环：在 MCPManager 上下文内挂载原生与 MCP 工具，结束后立即释放 MCP 连接
         service_warnings: dict[str, str] = {}
@@ -462,7 +498,7 @@ class AgentRuntime:
                     loaded_skills=ctx.active_skills,
                     on_skill_loaded=activate_skill,
                     comparison_retriever=make_comparison_retriever(
-                        _TrackedAuxClient(fast_client, ctx)  # type: ignore[arg-type]
+                        _TrackedAuxClient(fast_client, ctx, on_stage=tracker.stage)  # type: ignore[arg-type]
                     ),
                     default_strategy=self.settings.retrieval_strategy,
                     enable_shell=self.settings.enable_shell,
@@ -483,9 +519,18 @@ class AgentRuntime:
                     executor=executor,
                     ctx=ctx,
                     catalog=registry.catalog(include_web=opts.web_search),
-                    extra_ctx=extra_ctx,
+                    extra_ctx=extra_ctx_opt,
                     tracker=tracker,
                 )
+                # 法规类问题若规划轮跳过检索尝试直答，强制补查一次本地法规库，避免凭记忆输出法律结论
+                if not ctx.evidence and not ctx.observations and is_regulatory_question(question):
+                    tracker.stage("answer_reset")
+                    direct_reply = ""
+                    await executor.execute_batch(
+                        [ToolCallRequest(id="reg_fallback_search", name="knowledge_search", arguments={"query": question, "top_k": 5})],
+                        {"knowledge_search"},
+                        ctx,
+                    )
                 service_warnings = dict(mcp_tools.errors)
                 mcp_finished = True
         except Exception as exc:
@@ -493,16 +538,14 @@ class AgentRuntime:
                 raise
             logger.warning("MCP 连接释放异常（已忽略并继续合成回答）：%s", exc)
 
-        # 3. 最终答案合成与引文校验
+        # 3. 最终答案合成与来源整理
         synthesizer = AnswerSynthesizer(
             client,
-            verifier_client=fast_client,
             history=ctx.history,
             on_event=tracker.stage,
             on_token=tracker.emit,
             on_usage=ctx.record_usage,
             on_model_call=lambda: setattr(ctx, "synthesis_calls", ctx.synthesis_calls + 1),
-            on_auxiliary_call=lambda: setattr(ctx, "auxiliary_calls", ctx.auxiliary_calls + 1),
             skill_instructions_provider=lambda: ctx.skill_instructions,
         )
         artifacts = ctx.collect_artifacts()

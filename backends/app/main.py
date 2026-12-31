@@ -18,17 +18,20 @@ from .client.web_client import WebClient
 from .config.container import AppContainer
 from .config.logging import configure_logging
 from .config.settings import DEFAULT_MCP_CONFIG, Settings
-from .controller import chat_controller, knowledge_controller
+from .controller import chart_controller, chat_controller, knowledge_controller, vts_controller
 from .handler.exception_handler import install_exception_handlers
 from .handler.middleware import install_middlewares
 from .rag.retriever import HybridRetriever
 from .repository.ais_repo import AISRepository
+from .repository.chart_repo import ChartRepository
 from .repository.file_storage import LocalFileStorage
+from .repository.plan_store import PlanStore
 from .repository.postgres_repo import DatabaseConfig
 from .repository.session_repo import SessionRepository
 from .repository.weather_repo import WeatherRepository
 from .service.chat_service import ChatService
 from .service.knowledge_service import KnowledgeService
+from .service.routing_service import RoutingService
 from .tools.mcp_servers import (
     collect_mounted_mcp_catalog,
     mcp_lifespan,
@@ -48,6 +51,12 @@ def build_container(settings: Settings | None = None) -> AppContainer:
     runtime = AgentRuntime(
         settings=cfg, session_repo=sessions, retriever=retriever, file_storage=files,
     )
+    chart_repo = ChartRepository(
+        cfg.chart_data_dir,
+        opens100_bridge_bin=cfg.opens100_bridge_bin,
+        opens100_fc_path=cfg.opens100_fc_path,
+    )
+    plan_store = PlanStore()
     return AppContainer(
         settings=cfg,
         agent_runtime=runtime,
@@ -58,6 +67,8 @@ def build_container(settings: Settings | None = None) -> AppContainer:
         ),
         ais_repo=AISRepository(cfg.ais_data_dir),
         weather_repo=WeatherRepository(cfg.weather_data_dir, ais_data_dir=cfg.ais_data_dir),
+        chart_repo=chart_repo,
+        routing_service=RoutingService(chart_repo, plan_store=plan_store),
         web_client=WebClient(cfg),
     )
 
@@ -95,21 +106,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             flush_traces()
 
     # 创建 FastAPI 应用实例，并登记生命周期函数（此时仅创建对象，不监听端口）
-    api = FastAPI(title="Maritime RAG API", version="3.0.0", lifespan=lifespan)
+    api = FastAPI(title="Maritime RAG API", version="3.6.0", lifespan=lifespan)
     # 将依赖容器挂到 app.state 自定义属性，供各接口 Controller 按请求取用
     api.state.container = container
-    # 挂载 AIS / 气象 / 联网 3 个 MCP 子应用，并保存映射供 lifespan 启动与日志打印
+    # 挂载 AIS / 气象 / 电子海图 / 路径规划 / 联网 5 个 MCP 子应用，并保存映射供 lifespan 启动与日志打印
     api.state.mounted_mcp = mount_mcp_servers(
         api, ais_repo=container.ais_repo, weather_repo=container.weather_repo,
+        chart_repo=container.chart_repo, routing_service=container.routing_service,
         web_client=container.web_client,
     )
     # 注册 CORS 跨域与浏览器来源保护中间件
     install_middlewares(api, cfg.cors_origins)
     # 注册全局统一 JSON 异常处理器
     install_exception_handlers(api)
-    # 注册聊天会话/流式问答路由与知识库检索/PDF/附件下载路由
+    # 注册聊天会话/流式问答路由、知识库检索/PDF/附件下载路由、S-100 海图大屏与 VTS 态势路由
     api.include_router(chat_controller.router)
     api.include_router(knowledge_controller.router)
+    api.include_router(chart_controller.router)
+    api.include_router(vts_controller.router)
     return api
 
 

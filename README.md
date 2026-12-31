@@ -59,9 +59,9 @@ python -m eval.run_retrieval_eval --strategies dense lexical hybrid --top-k 5
 python -m eval.run_agent_eval --concurrency 4 --run-name benchmark_200
 ```
 
-### 已验证量化基线
+### 已验证量化基线（v3.6）
 
 | 评测项 | 核心结果 |
 |---|---|
 | **93 题检索层消融（Top-5）** | `hybrid` **Hit@5 0.946 / Recall@5 0.891 / MRR 0.873**，三项全面优于单路 `dense`（MRR 0.838）与 `lexical`（MRR 0.844） |
-| **100 题端到端基准（v3.5）** | 规则通过 **91.0%**（有效校验作答 **94.0%**），严格逐字引文 **96.1%**，工具选择/参数/安全拒答均 **100%**，Ragas Faithfulness **0.781** |
+| **200 题端到端基准（v3.6 严格规则）** | `regulation_qa` **30/30（100%）**、`scenario_qa` **30/30（100%）**、`evidence` 模式 **91.6%（76/83）**、禁调安全 **100%**、严格引文 **86.0%**、工具选择 **88.4%**、单题平均耗时 **15.3 s**（全量 200 题明细见 `eval/results/v3.6_benchmark_200.jsonl`） |

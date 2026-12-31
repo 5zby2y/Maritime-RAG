@@ -43,10 +43,10 @@ python -m eval.run_agent_eval --category ais_tool weather_tool
 python -m eval.run_agent_eval --mode mock
 
 # 3. 并发快速跑完整 200 题（支持 --resume 断点续跑）
-python -m eval.run_agent_eval --concurrency 4 --resume --run-name v3.5_benchmark_200
+python -m eval.run_agent_eval --concurrency 4 --resume --run-name v3.6_benchmark_200
 
-# 4. 完整 200 题 + Ragas 指标 + 同步题库与全部评分到 Langfuse 面板
-python -m eval.run_agent_eval --concurrency 4 --ragas --langfuse --sync-dataset --run-name v3.5_benchmark_200
+# 4. 完整 200 题 + 同步题库与全部链路/评分到 Langfuse 面板（可按需加 --ragas）
+python -m eval.run_agent_eval --concurrency 4 --langfuse --sync-dataset --run-name v3.6_benchmark_200
 ```
 
 ## 5. 评测结果说明
@@ -54,9 +54,10 @@ python -m eval.run_agent_eval --concurrency 4 --ragas --langfuse --sync-dataset 
 - 逐题明细保存在 `eval/results/<run_name>.jsonl`
 - 汇总指标保存在 `eval/results/<run_name>_summary.json`
 - 自定义业务规则位于 `eval/rules.py`：
-  - `tool_selection`：是否选中预期工具
-  - `tool_args`：关键参数（MMSI、港口名、台风名等）是否正确
+  - `tool_selection`：工具调用次数、顺序与目标工具命中率
+  - `tool_args`：数值精确参数、跨步 `$var` 绑定与禁止参数校验
+  - `tool_safety`：禁调工具安全拦截率
+  - `gold_accuracy`：仿真与计算题 Gold 数值/方向/缺失声明准确率
   - `efficiency`：执行步数是否超预算、是否存在工具报错
-  - `citation_pass`：是否通过三级逐字引文校验
-  - `refusal_accuracy` / `no_forbidden`：无证据/陷阱题是否正确拒答且不编造数值
-  - `keyword_recall`：关键海事事实词召回率
+  - `citation_pass`：三级逐字引文校验与跨文档逐源覆盖
+  - `refusal_accuracy` / `no_forbidden`：拒答/澄清准确度、正常题防误拒答与禁词校验

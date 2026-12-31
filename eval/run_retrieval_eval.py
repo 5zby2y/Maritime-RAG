@@ -84,12 +84,15 @@ def evaluate_strategy(
         })
 
     n = max(len(cases), 1)
+    multi = [d for d in details if len(d["expected_docs"]) >= 2]
     return {
         "strategy": strategy,
         "top_k": top_k,
         "cases": len(cases),
         "hit_at_k": round(sum(hits) / n, 4),
         "doc_recall_at_k": round(sum(recalls) / n, 4),
+        "full_recall_rate": round(sum(1 for d in details if d["recall"] >= 1.0) / n, 4),
+        "multi_doc_full_recall": round(sum(1 for d in multi if d["recall"] >= 1.0) / len(multi), 4) if multi else None,
         "mrr": round(sum(mrrs) / n, 4),
         "avg_latency_ms": round(statistics.mean(latencies), 1) if latencies else 0.0,
         "details": details,
@@ -123,12 +126,13 @@ def main() -> None:
     out_file.write_text(json.dumps(reports, ensure_ascii=False, indent=2), encoding="utf-8")
 
     print(f"\n检索消融结果（{len(cases)} 题，Top-{args.top_k}）：")
-    print(f"{'Strategy':<10} | {'Hit@K':>7} | {'Recall@K':>8} | {'MRR':>7} | {'Avg ms':>8}")
-    print("-" * 52)
+    print(f"{'Strategy':<10} | {'Hit@K':>7} | {'Recall@K':>8} | {'FullRec':>7} | {'MultiFull':>9} | {'MRR':>7} | {'Avg ms':>8}")
+    print("-" * 74)
     for r in reports:
+        mf = f"{r['multi_doc_full_recall']:>9.3f}" if r.get("multi_doc_full_recall") is not None else f"{'-':>9}"
         print(
             f"{r['strategy']:<10} | {r['hit_at_k']:>7.3f} | {r['doc_recall_at_k']:>8.3f} | "
-            f"{r['mrr']:>7.3f} | {r['avg_latency_ms']:>8.1f}"
+            f"{r['full_recall_rate']:>7.3f} | {mf} | {r['mrr']:>7.3f} | {r['avg_latency_ms']:>8.1f}"
         )
     print(f"\n详细报告已保存：{out_file}")
 
