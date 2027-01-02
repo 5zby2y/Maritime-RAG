@@ -150,7 +150,7 @@ export default function VtsReportModal({ state, onAskNow }: Props) {
                 </div>
               </div>
 
-              {/* 3. 迷你时间趋势柱图 */}
+              {/* 3. 迷你时间趋势柱图（带完整日期/时刻横轴标签、数值与悬停详情） */}
               {rep.trend.buckets.length > 0 && (
                 <div className="vts-subcard compact">
                   <div className="vts-section-head">
@@ -158,45 +158,55 @@ export default function VtsReportModal({ state, onAskNow }: Props) {
                       交通时间趋势（按{rep.trend.bucket === 'hour' ? '小时' : '天'} · 峰值 {rep.trend.summary.peak_vessels} 艘）
                     </strong>
                     <span className="vts-muted-line vts-mono">
-                      覆盖 {rep.trend.summary.covered_buckets} / 零值 {rep.trend.summary.zero_buckets} / 无数据{' '}
-                      {rep.trend.summary.no_data_buckets}
+                      有效 {rep.trend.summary.covered_buckets} {rep.trend.bucket === 'hour' ? '小时' : '天'} / 零值{' '}
+                      {rep.trend.summary.zero_buckets} / 无数据 {rep.trend.summary.no_data_buckets}
                     </span>
                   </div>
                   {(() => {
                     const bks = rep.trend.buckets;
+                    const isDay = rep.trend.bucket === 'day';
                     const maxV = Math.max(1, ...bks.map((b) => b.vessel_count ?? 0));
-                    const w = 640;
-                    const h = 76;
-                    const cw = w / bks.length;
+                    const labelStep =
+                      bks.length <= 16 ? 1 : bks.length <= 32 ? 2 : Math.max(1, Math.ceil(bks.length / 10));
+                    const showTopVal = bks.length <= 20;
                     return (
-                      <svg className="vts-report-spark" viewBox={`0 0 ${w} ${h}`} preserveAspectRatio="none">
+                      <div className="vts-report-trend-chart" role="img" aria-label="区域交通时间趋势柱状图">
                         {bks.map((b, i) => {
-                          if (b.data_status === 'no_data') {
-                            return (
-                              <rect
-                                key={b.bucket_time}
-                                x={i * cw}
-                                y={4}
-                                width={Math.max(1, cw - 0.5)}
-                                height={h - 10}
-                                fill="rgba(203,213,225,0.45)"
-                              />
-                            );
-                          }
-                          const bh = b.data_status === 'ok' ? Math.max(3, ((b.vessel_count ?? 0) / maxV) * (h - 14)) : 2;
+                          const isNoData = b.data_status === 'no_data';
+                          const isZero = b.data_status === 'zero';
+                          const val = b.vessel_count ?? 0;
+                          const pct = isNoData ? 100 : isZero ? 4 : Math.max(6, (val / maxV) * 100);
+                          const shortLbl = isDay ? b.bucket_time.slice(5, 10) : b.bucket_time.slice(11, 16);
+                          const showLbl = i === 0 || i === bks.length - 1 || i % labelStep === 0;
+                          const tip = isNoData
+                            ? `${b.bucket_time.slice(0, isDay ? 10 : 16)} UTC：无数据`
+                            : `${b.bucket_time.slice(0, isDay ? 10 : 16)} UTC · ${val} 艘 · 活跃 ${b.activity_hours?.toFixed(1) ?? '0'} h · 均速 ${fmtFixed(b.mean_speed_kn, 1, ' kn')}`;
                           return (
-                            <rect
-                              key={b.bucket_time}
-                              x={i * cw + 0.6}
-                              y={h - 6 - bh}
-                              width={Math.max(1.5, cw - 1.2)}
-                              height={bh}
-                              rx={1.5}
-                              fill={b.data_status === 'zero' ? '#94a3b8' : '#0284c7'}
-                            />
+                            <div key={b.bucket_time} className="vts-report-trend-col" title={tip}>
+                              {showTopVal && (
+                                <span className="vts-report-trend-val vts-mono">
+                                  {isNoData ? '—' : val}
+                                </span>
+                              )}
+                              <div className="vts-report-trend-bar-wrap">
+                                <div
+                                  className={
+                                    isNoData
+                                      ? 'vts-report-trend-bar nodata'
+                                      : isZero
+                                        ? 'vts-report-trend-bar zero'
+                                        : 'vts-report-trend-bar ok'
+                                  }
+                                  style={{ height: `${pct.toFixed(1)}%` }}
+                                />
+                              </div>
+                              <span className="vts-report-trend-lbl vts-mono">
+                                {showLbl ? shortLbl : ''}
+                              </span>
+                            </div>
                           );
                         })}
-                      </svg>
+                      </div>
                     );
                   })()}
                 </div>

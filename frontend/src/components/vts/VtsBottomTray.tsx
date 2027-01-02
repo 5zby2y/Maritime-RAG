@@ -15,8 +15,9 @@ import {
 } from '../../lib/mapLayers';
 import { exportTrendCsv } from '../../lib/spatialExport';
 import { vtsStore, type VtsState } from '../../lib/vtsStore';
-import type { AisTrack, AisTrackPoint, TrackWindowPreset, TyphoonTrackPoint, VesselExposurePoint } from '../../types/vts';
+import type { AisTrack, AisTrackPoint, TyphoonTrackPoint, VesselExposurePoint } from '../../types/vts';
 import Icon from '../Icon';
+import VtsGfwTimebar from './VtsGfwTimebar';
 
 interface Props {
   state: VtsState;
@@ -940,35 +941,39 @@ export default function VtsBottomTray({ state }: Props) {
           )}
           {activeTab === 'trend' && state.areaTrendData && (
             <>
-              <span className="ok-text">覆盖 {state.areaTrendData.summary.covered_buckets} 桶</span>
-              {state.areaTrendData.summary.zero_buckets > 0 && (
-                <span>零值 {state.areaTrendData.summary.zero_buckets}</span>
-              )}
+              <span className="ok-text">
+                有效 {state.areaTrendData.summary.covered_buckets}{' '}
+                {state.areaTrendData.bucket === 'day' ? '天' : '小时'}
+              </span>
               {state.areaTrendData.summary.no_data_buckets > 0 && (
                 <span className="warn-text">无数据 {state.areaTrendData.summary.no_data_buckets}</span>
               )}
               <span>峰值 {state.areaTrendData.summary.peak_vessels} 艘</span>
-              <div className="vts-preset-pills">
+              <span className="vts-tray-sep" aria-hidden="true" />
+              <span className="vts-tray-group-lbl">粒度</span>
+              <div className="vts-preset-pills" role="group" aria-label="时间粒度">
                 <button
                   type="button"
                   className={state.areaTrendBucket === 'hour' ? 'vts-pill-mini active' : 'vts-pill-mini'}
                   onClick={() => vtsStore.setAreaTrendBucket('hour')}
                 >
-                  逐时
+                  按小时
                 </button>
                 <button
                   type="button"
                   className={state.areaTrendBucket === 'day' ? 'vts-pill-mini active' : 'vts-pill-mini'}
                   onClick={() => vtsStore.setAreaTrendBucket('day')}
                 >
-                  逐天
+                  按天
                 </button>
               </div>
-              <div className="vts-preset-pills">
+              <span className="vts-tray-sep" aria-hidden="true" />
+              <span className="vts-tray-group-lbl">指标</span>
+              <div className="vts-preset-pills" role="group" aria-label="纵轴统计指标">
                 {(
                   [
                     ['vessels', '船数'],
-                    ['hours', '船时'],
+                    ['hours', '活跃时长'],
                     ['speed', '均速'],
                   ] as const
                 ).map(([mk, ml]) => (
@@ -982,13 +987,14 @@ export default function VtsBottomTray({ state }: Props) {
                   </button>
                 ))}
               </div>
+              <span className="vts-tray-sep" aria-hidden="true" />
               <button
                 type="button"
                 className="vts-pill-mini"
-                title="导出趋势数据 CSV (C20)"
+                title="导出当前趋势数据为 CSV 表格"
                 onClick={() => exportTrendCsv(state.areaTrendData!)}
               >
-                CSV
+                导出 CSV
               </button>
             </>
           )}
@@ -1014,14 +1020,23 @@ export default function VtsBottomTray({ state }: Props) {
                 </span>
               )}
               <div className="vts-preset-pills">
-                {(['6h', '24h', '48h', '72h'] as TrackWindowPreset[]).map((p) => (
+                {(
+                  [
+                    ['6h', '6小时'],
+                    ['24h', '1天'],
+                    ['72h', '3天'],
+                    ['7d', '7天'],
+                    ['15d', '15天'],
+                    ['all', '全部'],
+                  ] as const
+                ).map(([p, lbl]) => (
                   <button
                     key={p}
                     type="button"
                     className={state.aisWindowPreset === p ? 'vts-chip-btn primary' : 'vts-chip-btn'}
                     onClick={() => vtsStore.setAisWindowPreset(p)}
                   >
-                    {p}
+                    {lbl}
                   </button>
                 ))}
               </div>
@@ -1716,7 +1731,7 @@ export default function VtsBottomTray({ state }: Props) {
       {activeTab === 'trend' && (
         <div className="vts-profile-wrap">
           {state.areaTrendLoading && !state.areaTrendData ? (
-            <div className="vts-tray-loading">正在统计研究区域交通时间趋势（UTC 分桶）…</div>
+            <div className="vts-tray-loading">正在统计研究区域交通趋势（长时段约需数秒）…</div>
           ) : state.areaTrendError ? (
             <div className="vts-tray-loading">
               <span>{state.areaTrendError}</span>{' '}
@@ -1725,7 +1740,7 @@ export default function VtsBottomTray({ state }: Props) {
               </button>
             </div>
           ) : !state.areaTrendData || state.areaTrendData.buckets.length === 0 ? (
-            <div className="vts-tray-loading">暂无趋势分桶数据</div>
+            <div className="vts-tray-loading">暂无趋势统计数据</div>
           ) : (
             (() => {
               const td = state.areaTrendData;
@@ -1765,8 +1780,9 @@ export default function VtsBottomTray({ state }: Props) {
                   <div className="vts-speed-legend-bar">
                     <div className="vts-speed-legend vts-mono">
                       <span>单位：{unit}</span>
-                      <span>斜纹灰区 = 无数据 (no_data)</span>
-                      <span>底线灰柱 = 真实零值 (0)</span>
+                      <span>斜纹灰区 = 无数据</span>
+                      <span>底线灰柱 = 0 艘</span>
+                      {state.areaTrendLoading && <span className="ok-text">更新中…</span>}
                     </div>
                     <span className="vts-muted-line">点击柱体跳转该时刻</span>
                   </div>
@@ -1880,7 +1896,7 @@ export default function VtsBottomTray({ state }: Props) {
                       ) : (
                         <>
                           <span className="ok-text">{hovBucket.vessel_count} 艘</span>
-                          <span>船时 {hovBucket.activity_hours?.toFixed(1) ?? '-'} h</span>
+                          <span>活跃时长 {hovBucket.activity_hours?.toFixed(1) ?? '-'} h</span>
                           <span>航程 {hovBucket.distance_nm?.toFixed(1) ?? '-'} nm</span>
                           <span>均速 {fmtFixed(hovBucket.mean_speed_kn, 1, ' kn')}</span>
                         </>
@@ -1888,6 +1904,7 @@ export default function VtsBottomTray({ state }: Props) {
                     </div>
                   )}
                 </div>
+                <VtsGfwTimebar state={state} compact onTogglePlay={toggleUtcPlay} />
                 </>
               );
             })()
@@ -2077,83 +2094,11 @@ export default function VtsBottomTray({ state }: Props) {
               </div>
             </div>
           ) : (
-            <div className="vts-timeline-controls">
-              <button
-                type="button"
-                className="vts-icon-btn sm"
-                title="后退 30 分钟"
-                onClick={() => {
-                  vtsStore.setAisPlaybackPlaying(false);
-                  vtsStore.stepAisTimeMinutes(-30, { unclamped: hasTyphoonChart });
-                }}
-              >
-                <Icon name="stepBack" />
-              </button>
-              <button
-                type="button"
-                className="vts-play-btn"
-                onClick={toggleUtcPlay}
-                aria-label={state.aisPlaybackPlaying ? '暂停 UTC 时间轴' : '播放 UTC 时间轴'}
-              >
-                <Icon name={state.aisPlaybackPlaying ? 'pause' : 'play'} />
-              </button>
-              <button
-                type="button"
-                className="vts-icon-btn sm"
-                title="前进 30 分钟"
-                onClick={() => {
-                  vtsStore.setAisPlaybackPlaying(false);
-                  vtsStore.stepAisTimeMinutes(30, { unclamped: hasTyphoonChart });
-                }}
-              >
-                <Icon name="stepForward" />
-              </button>
-
-              <div className="vts-scrubber-box">
-                <div className="vts-scrubber-track">
-                  <div className="vts-scrubber-fill" style={{ width: `${(utcProgress * 100).toFixed(2)}%` }} />
-                  <input
-                    type="range"
-                    min={0}
-                    max={1000}
-                    value={Math.round(utcProgress * 1000)}
-                    aria-label="全局 UTC 历史时间滑块"
-                    onChange={(e) => {
-                      vtsStore.setAisPlaybackPlaying(false);
-                      const frac = Number(e.target.value) / 1000;
-                      const ms = winStartMs + frac * winSpanMs;
-                      vtsStore.setAisAtTime(formatUtcString(Math.round(ms / 1000) * 1000), {
-                        refreshSnapshot: true,
-                        refreshDetail: true,
-                        keepWindow: true,
-                        unclamped: true,
-                      });
-                    }}
-                  />
-                </div>
-
-                <div className="vts-scrubber-labels vts-mono">
-                  <span>{formatUtcShort(winStartMs)}</span>
-                  <span>
-                    真实时间推进 · 当前视野 {state.aisSnapshot?.total_in_view ?? '-'} 艘
-                  </span>
-                  <span>{formatUtcShort(winEndMs)}</span>
-                </div>
-              </div>
-
-              <div className="vts-speed-group" aria-label="回放倍速">
-                {SPEED_OPTIONS.map((spd) => (
-                  <button
-                    key={spd}
-                    type="button"
-                    className={state.aisPlaybackSpeed === spd ? 'vts-speed-btn active' : 'vts-speed-btn'}
-                    onClick={() => vtsStore.setAisPlaybackSpeed(spd)}
-                  >
-                    {spd}×
-                  </button>
-                ))}
-              </div>
-            </div>
+            <VtsGfwTimebar
+              state={state}
+              onTogglePlay={toggleUtcPlay}
+              speedOptions={SPEED_OPTIONS}
+            />
           )}
         </div>
       )}

@@ -536,15 +536,20 @@ class AISRepository:
         self._snapshot_lock = threading.Lock()
 
     @contextmanager
-    def _readonly_conn(self) -> Iterator[tuple[duckdb.DuckDBPyConnection, dict[str, _DatasetMeta]]]:
+    def _readonly_conn(
+        self,
+        *,
+        timeout_seconds: float | None = None,
+    ) -> Iterator[tuple[duckdb.DuckDBPyConnection, dict[str, _DatasetMeta]]]:
         datasets = _discover_datasets(self._data_dir)
         if not datasets:
             raise ValueError(f"AIS 数据目录 {self._data_dir} 中未找到 Parquet 文件，请检查 AIS_DATA_DIR 配置")
         views = {meta.name: meta.files for meta in datasets.values()}
+        eff_timeout = float(timeout_seconds) if timeout_seconds is not None else STATEMENT_TIMEOUT_SEC
         with open_duckdb_views(
             views,
-            timeout_seconds=STATEMENT_TIMEOUT_SEC,
-            timeout_message=f"AIS 查询超过 {int(STATEMENT_TIMEOUT_SEC)} 秒超时限制，请缩小时间或区域范围",
+            timeout_seconds=eff_timeout,
+            timeout_message=f"AIS 查询超过 {int(eff_timeout)} 秒超时限制，请缩小时间或区域范围",
         ) as conn:
             yield conn, datasets
 

@@ -17,6 +17,7 @@ import type { MapContextChip, TargetShipType } from '../../types/vts';
 import type { Confirmation } from '../ConfirmDialog';
 import Icon from '../Icon';
 import { AreaAnalysisPanel, FleetPanel, LayersPanel, VesselsPanel } from './VtsAisPanels';
+import VtsAvoidancePanel from './VtsAvoidancePanel';
 import VtsWeatherPanel from './VtsWeatherPanel';
 
 interface Props {
@@ -31,7 +32,7 @@ const PANEL_TITLES: Record<string, { title: string; subtitle: string }> = {
   area: { title: '空间分析', subtitle: '自定义区域、密度网格、进出停留与时空对比' },
   fleet: { title: '我的船舶', subtitle: '多船收藏固定 · 轨迹与航速同步对比' },
   weather: { title: '气象海况', subtitle: 'ERA5 风浪涌图层 · 台风专题与同步回放' },
-  route: { title: '航线规划', subtitle: '吴淞口 S-101 航道与 S-102 5m 水深' },
+  route: { title: '航线规划', subtitle: '近岸 S-100 避碰 · 远海台风 CVaR-HRL 避台' },
   decisions: { title: '决策中心', subtitle: 'Safety Shield 校验、人工复核与留痕' },
   layers: { title: '图层管理', subtitle: '底图、船位图例、气象与 S-100 海图' },
 };
@@ -75,7 +76,7 @@ export default function VtsSideDrawer({ state, sessionId, onAskNow, onConfirm }:
           <span>{meta.subtitle}</span>
         </div>
         <div className="vts-drawer-head-actions">
-          {state.activePanel === 'route' && (
+          {state.activePanel === 'route' && state.routeEngineMode === 's100' && (
             <button
               type="button"
               className="vts-chip-btn"
@@ -110,10 +111,35 @@ export default function VtsSideDrawer({ state, sessionId, onAskNow, onConfirm }:
         {/* ===== 4. 气象海况（B1 ERA5 风浪涌图层 + B2 台风专题） ===== */}
         {state.activePanel === 'weather' && <VtsWeatherPanel state={state} onAskNow={onAskNow} />}
 
-        {/* ===== 5. 航线规划（整合 本船航线 / 会遇他船 / 临时禁航） ===== */}
+        {/* ===== 5. 航线规划（双模式：近岸 S-100 避碰 / 远海台风避台） ===== */}
         {state.activePanel === 'route' && (
           <>
-            <div className="vts-segmented" role="tablist" aria-label="航线规划子模块">
+            <div className="vts-segmented full" style={{ marginBottom: 8 }} role="tablist" aria-label="航线规划引擎模式">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={state.routeEngineMode === 's100'}
+                className={state.routeEngineMode === 's100' ? 'active' : ''}
+                onClick={() => vtsStore.setRouteEngineMode('s100')}
+              >
+                近岸 S-100 避碰
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={state.routeEngineMode === 'avoidance'}
+                className={state.routeEngineMode === 'avoidance' ? 'active' : ''}
+                onClick={() => vtsStore.setRouteEngineMode('avoidance')}
+              >
+                远海台风避台
+              </button>
+            </div>
+
+            {state.routeEngineMode === 'avoidance' ? (
+              <VtsAvoidancePanel state={state} onAskNow={onAskNow} />
+            ) : (
+              <>
+                <div className="vts-segmented" role="tablist" aria-label="航线规划子模块">
               <button
                 type="button"
                 role="tab"
@@ -751,6 +777,8 @@ export default function VtsSideDrawer({ state, sessionId, onAskNow, onConfirm }:
                   </div>
                 )}
               </section>
+            )}
+              </>
             )}
           </>
         )}

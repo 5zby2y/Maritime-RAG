@@ -3,6 +3,7 @@ import {
   fmtFixed,
   formatAgeLabel,
   formatUtcShort,
+  formatUtcString,
   getSpatialLegendStops,
   interpolateTrackAtUtc,
   LAYER_GROUPS,
@@ -39,8 +40,8 @@ interface PanelProps {
 }
 
 const BASEMAP_OPTIONS: Array<{ key: BasemapStyle; label: string; desc: string }> = [
-  { key: 'osm', label: 'OSM 街道', desc: '海洋 + 陆上港口地名参考' },
-  { key: 'chart', label: '简洁海图', desc: '海洋优先 · 弱化陆地背景' },
+  { key: 'osm', label: '街道地图', desc: '带陆地与港口地名' },
+  { key: 'chart', label: '简洁海图', desc: '突出海洋与船舶' },
 ];
 
 const S100_OVERLAY_KEYS: LayerToggleKey[] = [
@@ -68,10 +69,32 @@ export function VesselsPanel({ state, onAskNow }: PanelProps) {
   const minTimeUtc = state.aisMeta?.time_range?.min_time;
   const maxTimeUtc = state.aisMeta?.time_range?.max_time;
 
-  function applySelectedTime(utc: string) {
-    if (!utc) return;
-    vtsStore.setAisPlaybackPlaying(false);
-    vtsStore.setAisAtTime(utc, { refreshSnapshot: true, refreshDetail: Boolean(state.selectedVesselMmsi), keepWindow: false, silent: false });
+  function applyRangeStart(nextStart: string) {
+    if (!nextStart) return;
+    const sMs = parseUtcMs(nextStart);
+    const eMs = parseUtcMs(state.aisWindowEnd);
+    const maxMs = parseUtcMs(maxTimeUtc);
+    if (sMs == null) return;
+    let effEnd = state.aisWindowEnd;
+    if (eMs == null || sMs >= eMs) {
+      const targetEndMs = maxMs != null ? Math.min(maxMs, sMs + 24 * 3600_000) : sMs + 24 * 3600_000;
+      effEnd = formatUtcString(Math.max(sMs + 3600_000, targetEndMs));
+    }
+    vtsStore.setAisCustomWindow(nextStart, effEnd);
+  }
+
+  function applyRangeEnd(nextEnd: string) {
+    if (!nextEnd) return;
+    const eMs = parseUtcMs(nextEnd);
+    const sMs = parseUtcMs(state.aisWindowStart);
+    const minMs = parseUtcMs(minTimeUtc);
+    if (eMs == null) return;
+    let effStart = state.aisWindowStart;
+    if (sMs == null || eMs <= sMs) {
+      const targetStartMs = minMs != null ? Math.max(minMs, eMs - 24 * 3600_000) : eMs - 24 * 3600_000;
+      effStart = formatUtcString(Math.min(eMs - 3600_000, targetStartMs));
+    }
+    vtsStore.setAisCustomWindow(effStart, nextEnd);
   }
 
   // ---------- 子视图 A：统一单船详情卡片 ----------
@@ -263,6 +286,26 @@ export function VesselsPanel({ state, onAskNow }: PanelProps) {
                 </button>
                 <button
                   type="button"
+                  className={
+                    state.cleanedTrackOverlay?.mmsi === mmsi ? 'vts-chip-btn primary' : 'vts-chip-btn'
+                  }
+                  disabled={state.cleanedTrackLoading}
+                  onClick={() => void vtsStore.runCleanVesselTrack(mmsi)}
+                >
+                  {state.cleanedTrackLoading ? '清洗中…' : '跳点清洗'}
+                </button>
+                <button
+                  type="button"
+                  className={
+                    state.seakeepingData?.mmsi === mmsi ? 'vts-chip-btn primary' : 'vts-chip-btn'
+                  }
+                  disabled={state.seakeepingLoading}
+                  onClick={() => void vtsStore.runSeakeepingAssessment(mmsi)}
+                >
+                  {state.seakeepingLoading ? '耐波计算…' : '耐波稳性'}
+                </button>
+                <button
+                  type="button"
                   className="vts-chip-btn"
                   onClick={() =>
                     onAskNow(
@@ -286,6 +329,195 @@ export function VesselsPanel({ state, onAskNow }: PanelProps) {
                 </button>
               </div>
             </div>
+
+            {state.cleanedTrackError && (
+              <div className="vts-banner error">{state.cleanedTrackError}</div>
+            )}
+
+            {state.cleanedTrackOverlay && state.cleanedTrackOverlay.mmsi === mmsi && (
+              <div className="vts-subcard compact">
+                <div className="vts-section-head">
+                  <label className="vts-inline-check">
+                    <input
+                      type="checkbox"
+                      checked={state.cleanedTrackVisible}
+                      onChange={(e) => vtsStore.setCleanedTrackVisible(e.target.checked)}
+                    />
+                    <strong>AIS 跳点清洗对比（原轨已保留）</strong>
+                  </label>
+                  <button
+                    type="button"
+                    className="vts-mini-link danger"
+                    onClick={() => vtsStore.clearCleanedTrack()}
+                  >
+                    清除叠加
+                  </button>
+                </div>
+                <div className="vts-grid-cell-kpis vts-mono">
+                  <div>
+                    <small>原始 / 清洗点数</small>
+                    <b>
+                      {state.cleanedTrackOverlay.diagnostics.raw_point_count} →{' '}
+                      {state.cleanedTrackOverlay.diagnostics.cleaned_point_count}
+                    </b>
+                  </div>
+                  <div>
+                    <small>剔除跳点</small>
+                    <b
+                      className={
+                        state.cleanedTrackOverlay.diagnostics.removed_count > 0
+                          ? 'vts-delta-neg'
+                          : ''
+                      }
+                    >
+                      {state.cleanedTrackOverlay.diagnostics.removed_count} 点 (
+                      {state.cleanedTrackOverlay.diagnostics.removed_ratio_pct}%)
+                    </b>
+                  </div>
+                  <div>
+                    <small>清洗前后航程</small>
+                    <b>
+                      {state.cleanedTrackOverlay.diagnostics.raw_distance_nm.toFixed(1)} →{' '}
+                      {state.cleanedTrackOverlay.diagnostics.cleaned_distance_nm.toFixed(1)} nm
+                    </b>
+                  </div>
+                  <div>
+                    <small>转向角 P95 (500m)</small>
+                    <b>
+                      {state.cleanedTrackOverlay.diagnostics.raw_turn_angle_p95.toFixed(1)}° →{' '}
+                      {state.cleanedTrackOverlay.diagnostics.cleaned_turn_angle_p95.toFixed(1)}°
+                    </b>
+                  </div>
+                </div>
+                <div className="vts-method-note vts-mono">
+                  初筛：{state.cleanedTrackOverlay.diagnostics.screen_reason} · 绿虚线=清洗轨 · 红圆点=剔除跳点 · 算法 {state.cleanedTrackOverlay.algorithm_version}
+                </div>
+              </div>
+            )}
+
+            {state.seakeepingError && (
+              <div className="vts-banner error">{state.seakeepingError}</div>
+            )}
+
+            {state.seakeepingData && state.seakeepingData.mmsi === mmsi && state.seakeepingData.status === 'ok' && (
+              <div className="vts-subcard compact">
+                <div className="vts-section-head">
+                  <label className="vts-inline-check">
+                    <input
+                      type="checkbox"
+                      checked={state.seakeepingVisible}
+                      onChange={(e) => vtsStore.setSeakeepingVisible(e.target.checked)}
+                    />
+                    <strong>IMO 耐波稳性与阻力功评估</strong>
+                  </label>
+                  <button
+                    type="button"
+                    className="vts-mini-link danger"
+                    onClick={() => vtsStore.clearSeakeeping()}
+                  >
+                    清除
+                  </button>
+                </div>
+                <div className="vts-grid-cell-kpis vts-mono">
+                  <div>
+                    <small>IMO C1 骑浪 / C2 共振</small>
+                    <b
+                      className={
+                        (state.seakeepingData.imo_stability?.total_violation_hours ?? 0) > 0
+                          ? 'vts-delta-neg'
+                          : 'vts-delta-pos'
+                      }
+                    >
+                      {state.seakeepingData.imo_stability?.c1_surf_riding_hours.toFixed(1) ?? '0.0'}h /{' '}
+                      {state.seakeepingData.imo_stability?.c2_resonance_roll_hours.toFixed(1) ?? '0.0'}h
+                    </b>
+                  </div>
+                  <div>
+                    <small>峰值 T_R/T_E 比值</small>
+                    <b>
+                      {state.seakeepingData.imo_stability?.max_t_r_over_t_e != null
+                        ? state.seakeepingData.imo_stability.max_t_r_over_t_e.toFixed(2)
+                        : '—'}
+                    </b>
+                  </div>
+                  <div>
+                    <small>波浪失速(均/峰)</small>
+                    <b>
+                      {state.seakeepingData.speed_and_fuel?.mean_speed_loss_pct != null
+                        ? `${state.seakeepingData.speed_and_fuel.mean_speed_loss_pct.toFixed(1)}% / ${state.seakeepingData.speed_and_fuel.max_speed_loss_pct?.toFixed(1) ?? '—'}%`
+                        : '—'}
+                    </b>
+                  </div>
+                  <div>
+                    <small>油耗代理 (三次方)</small>
+                    <b>
+                      {state.seakeepingData.speed_and_fuel?.estimated_fuel_proxy_tons != null
+                        ? `${state.seakeepingData.speed_and_fuel.estimated_fuel_proxy_tons.toFixed(2)} t`
+                        : '—'}
+                    </b>
+                  </div>
+                </div>
+
+                {state.seakeepingData.resistance_work?.status === 'ok' ? (
+                  <div className="vts-method-note vts-mono" style={{ marginTop: 6 }}>
+                    有效推进阻力功 (ITTC/Fujiwara/SNNM)：总{' '}
+                    <b>{state.seakeepingData.resistance_work.total_effective_work_kwh?.toFixed(0)} kWh</b>（静水{' '}
+                    {state.seakeepingData.resistance_work.water_kwh?.toFixed(0)} · 风{' '}
+                    {state.seakeepingData.resistance_work.air_kwh?.toFixed(0)} · 浪{' '}
+                    {state.seakeepingData.resistance_work.wave_kwh?.toFixed(0)}）
+                    {state.seakeepingData.resistance_work.domain_warnings.length > 0 && (
+                      <div style={{ color: '#b45309', marginTop: 2 }}>
+                        适用域提示：{state.seakeepingData.resistance_work.domain_warnings.join('、')}
+                      </div>
+                    )}
+                    {state.seakeepingData.resistance_work.assumption_notice && (
+                      <div style={{ marginTop: 2 }}>
+                        {state.seakeepingData.resistance_work.assumption_notice}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="vts-method-note">
+                    阻力功：{state.seakeepingData.resistance_work?.message || '当前时段缺少真实 mwp 波周期覆盖'}
+                  </div>
+                )}
+
+                {state.seakeepingData.data_coverage && (
+                  <div className="vts-method-note vts-mono">
+                    波向/波周期实测覆盖 {state.seakeepingData.data_coverage.mwd_mwp_coverage_pct}% · 台风核心风场修正{' '}
+                    {state.seakeepingData.data_coverage.typhoon_core_wind_corrected_points} 点 · 风险事件{' '}
+                    {state.seakeepingData.risk_events.length} 处
+                  </div>
+                )}
+
+                {state.seakeepingData.risk_events.length > 0 && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginTop: 6 }}>
+                    {state.seakeepingData.risk_events.slice(0, 5).map((ev) => (
+                      <button
+                        key={`${ev.time_utc}_${ev.lon}_${ev.lat}`}
+                        type="button"
+                        className="vts-chip-btn"
+                        style={{ justifyContent: 'space-between', width: '100%' }}
+                        onClick={() => vtsStore.flyToPoint(ev.lon, ev.lat, 9.5)}
+                      >
+                        <span>
+                          {ev.c1_surf_riding && ev.c2_resonance_roll
+                            ? 'C1+C2'
+                            : ev.c1_surf_riding
+                              ? 'C1 骑浪'
+                              : 'C2 共振'}
+                          {' · '}
+                          {ev.time_utc.slice(5, 16)}
+                        </span>
+                        <span className="vts-mono" style={{ fontSize: 11 }}>
+                          SWH {ev.swh_m?.toFixed(1) ?? '—'}m · T_R/T_E {ev.t_r_over_t_e?.toFixed(2) ?? '—'}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* 轨迹时间窗快捷预设 + 自定义 UTC 区间 */}
             <div className="vts-subcard">
@@ -480,12 +712,12 @@ export function VesselsPanel({ state, onAskNow }: PanelProps) {
         </button>
       </div>
 
-      {/* 历史观测时刻选择器（UTC） */}
+      {/* 起止时间范围选择器（UTC，与底部 GFW 时间轴双向同步） */}
       <div className="vts-time-card">
         <div className="vts-section-head">
           <span className="vts-time-card-label">
-            <span className="vts-hist-tag">历史时刻</span>
-            <span>观测时间 (UTC)</span>
+            <span className="vts-hist-tag">时间范围</span>
+            <span>起点 / 终点 (UTC)</span>
           </span>
           <button
             type="button"
@@ -496,78 +728,28 @@ export function VesselsPanel({ state, onAskNow }: PanelProps) {
           </button>
         </div>
 
-        <UtcDateTimePicker
-          value={state.aisAtTime}
-          min={minTimeUtc}
-          max={maxTimeUtc}
-          disabled={state.aisSnapshotLoading}
-          label="选择历史 AIS 观测时间 (UTC)"
-          onChange={applySelectedTime}
-        />
+        <div className="vts-input-group">
+          <span>起点</span>
+          <UtcDateTimePicker
+            value={state.aisWindowStart}
+            min={minTimeUtc}
+            max={maxTimeUtc}
+            disabled={state.aisSnapshotLoading}
+            label="选择起始时间 (UTC)"
+            onChange={applyRangeStart}
+          />
+        </div>
 
-        <div className="vts-time-quick-row">
-          <button
-            type="button"
-            className="vts-chip-btn"
+        <div className="vts-input-group">
+          <span>终点</span>
+          <UtcDateTimePicker
+            value={state.aisWindowEnd}
+            min={minTimeUtc}
+            max={maxTimeUtc}
             disabled={state.aisSnapshotLoading}
-            onClick={() => {
-              vtsStore.setAisPlaybackPlaying(false);
-              vtsStore.stepAisTimeMinutes(-24 * 60);
-            }}
-          >
-            -1天
-          </button>
-          <button
-            type="button"
-            className="vts-chip-btn"
-            disabled={state.aisSnapshotLoading}
-            onClick={() => {
-              vtsStore.setAisPlaybackPlaying(false);
-              vtsStore.stepAisTimeMinutes(-60);
-            }}
-          >
-            -1时
-          </button>
-          <button
-            type="button"
-            className="vts-chip-btn"
-            disabled={state.aisSnapshotLoading}
-            onClick={() => {
-              vtsStore.setAisPlaybackPlaying(false);
-              vtsStore.stepAisTimeMinutes(60);
-            }}
-          >
-            +1时
-          </button>
-          <button
-            type="button"
-            className="vts-chip-btn"
-            disabled={state.aisSnapshotLoading}
-            onClick={() => {
-              vtsStore.setAisPlaybackPlaying(false);
-              vtsStore.stepAisTimeMinutes(24 * 60);
-            }}
-          >
-            +1天
-          </button>
-          {state.aisMeta?.time_range?.max_time && (
-            <button
-              type="button"
-              className="vts-chip-btn primary"
-              disabled={state.aisSnapshotLoading}
-              title={`跳至数据集最新有记录时刻 (${state.aisMeta.time_range.max_time} UTC)`}
-              onClick={() => {
-                vtsStore.setAisPlaybackPlaying(false);
-                vtsStore.setAisAtTime(state.aisMeta!.time_range.max_time, {
-                  refreshSnapshot: true,
-                  keepWindow: false,
-                  silent: false,
-                });
-              }}
-            >
-              最新
-            </button>
-          )}
+            label="选择结束时间 (UTC)"
+            onChange={applyRangeEnd}
+          />
         </div>
 
         {state.aisMeta?.time_range && (
@@ -2362,36 +2544,36 @@ export function LayersPanel({ state }: { state: VtsState }) {
       </div>
 
       <div className="vts-section-head">
-        <span>船舶与态势图层</span>
+        <span>地图叠加层</span>
       </div>
       <div className="vts-layer-stack">
-        <label className="vts-toggle-row">
+        <label className="vts-toggle-row" title="控制地图上是否显示船舶图标与远景数量聚合">
           <input
             type="checkbox"
             checked={state.aisLayerVisible}
             onChange={(e) => vtsStore.setAisLayerVisible(e.target.checked)}
           />
-          <span>历史 AIS 船位与聚合气泡</span>
+          <span>显示海上船舶</span>
         </label>
-        <label className="vts-toggle-row">
+        <label className="vts-toggle-row" title="勾选后轨迹按航速快慢分段变色；取消则单色显示">
           <input
             type="checkbox"
             checked={state.aisTrackSpeedColor}
             onChange={(e) => vtsStore.setAisTrackSpeedColor(e.target.checked)}
           />
-          <span>单船轨迹按航速分段着色</span>
+          <span>轨迹按航速变色</span>
         </label>
-        <label className="vts-toggle-row">
+        <label className="vts-toggle-row" title="控制已选台风的路径线与风圈是否在地图上显示">
           <input
             type="checkbox"
             checked={state.typhoonVisible}
             onChange={(e) => vtsStore.setTyphoonVisible(e.target.checked)}
           />
-          <span>独立台风路径与四象限风圈</span>
+          <span>显示台风与风圈</span>
         </label>
         <div className="vts-subcard">
           <div className="vts-section-head">
-            <span>ERA5 气象图层</span>
+            <span>海洋气象图层</span>
           </div>
           <div className="vts-segmented full">
             {(
@@ -2417,7 +2599,7 @@ export function LayersPanel({ state }: { state: VtsState }) {
 
       <div className="vts-subcard">
         <div className="vts-section-head">
-          <span>船型配色图例</span>
+          <span>船型颜色</span>
         </div>
         <div className="vts-legend-grid">
           {Object.entries(SHIP_CLASS_COLORS).map(([cls, color]) => (
@@ -2431,7 +2613,7 @@ export function LayersPanel({ state }: { state: VtsState }) {
 
       <div className="vts-subcard">
         <div className="vts-section-head">
-          <span>轨迹航速分段色带</span>
+          <span>轨迹航速颜色</span>
         </div>
         <div className="vts-legend-grid">
           {SPEED_COLOR_BANDS.map((b) => (
@@ -2444,16 +2626,16 @@ export function LayersPanel({ state }: { state: VtsState }) {
       </div>
 
       <div className="vts-section-head">
-        <span>数据有效覆盖范围</span>
+        <span>数据覆盖范围</span>
       </div>
       <div className="vts-layer-stack">
-        <label className="vts-toggle-row">
+        <label className="vts-toggle-row" title="在地图上画出 AIS、气象与海图各自的有效数据范围框">
           <input
             type="checkbox"
             checked={state.showDataCoverage}
             onChange={(e) => vtsStore.setShowDataCoverage(e.target.checked)}
           />
-          <span>在海图上叠加各类数据覆盖范围外框</span>
+          <span>显示数据边界框</span>
         </label>
         {state.dataCoverage.length > 0 && (
           <div className="vts-cov-list">
@@ -2488,7 +2670,7 @@ export function LayersPanel({ state }: { state: VtsState }) {
       </div>
 
       <div className="vts-section-head">
-        <span>吴淞口 S-100 电子海图要素</span>
+        <span>吴淞口海图要素</span>
       </div>
       <div className="vts-layer-switches">
         {S100_OVERLAY_KEYS.map((key) => (

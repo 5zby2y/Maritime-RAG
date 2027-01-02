@@ -81,7 +81,7 @@ function CorridorShiftCard({
   return (
     <div className="vts-subcard compact">
       <div className="vts-section-head">
-        <strong>航路空间偏移分析 (C18)</strong>
+        <strong>航路偏移分析</strong>
         <div className="vts-preset-pills">
           <button
             type="button"
@@ -227,7 +227,7 @@ function DeltaSummaryBlock({
               onChange={(e) => vtsStore.setDeltaLayerVisible(e.target.checked)}
             />
             <strong>
-              叠加密度变化热力图 (C16){diff.delta_normalized_by_duration ? ' · 日均' : ''}
+              叠加密度变化热力图{diff.delta_normalized_by_duration ? ' · 日均' : ''}
             </strong>
           </label>
           <span className="vts-muted-line vts-mono">
@@ -407,7 +407,7 @@ export function SpatialCompareTab({ state, onAskNow }: Props) {
           className={kind === 'typhoon' ? 'active' : ''}
           onClick={() => vtsStore.setCompareKind('typhoon')}
         >
-          台风前后 (C17)
+          台风前后
         </button>
         <button
           type="button"
@@ -416,7 +416,7 @@ export function SpatialCompareTab({ state, onAskNow }: Props) {
           className={kind === 'periods' ? 'active' : ''}
           onClick={() => vtsStore.setCompareKind('periods')}
         >
-          双时段 (C14)
+          双时段
         </button>
         <button
           type="button"
@@ -425,13 +425,25 @@ export function SpatialCompareTab({ state, onAskNow }: Props) {
           className={kind === 'areas' ? 'active' : ''}
           onClick={() => vtsStore.setCompareKind('areas')}
         >
-          双区域 (C15)
+          双区域
         </button>
       </div>
 
       {/* 公共网格指标与步长参数（台风/双时段共用） */}
       {kind !== 'areas' && (
         <div className="vts-subcard compact">
+          <div className="vts-section-head">
+            <span>对比指标</span>
+            <label className="vts-inline-check">
+              <input
+                type="checkbox"
+                disabled={!state.analysisRect}
+                checked={useCurrentArea && Boolean(state.analysisRect)}
+                onChange={(e) => setUseCurrentArea(e.target.checked)}
+              />
+              <span>{state.analysisRect ? '限定当前研究区' : '全海域（未绘区）'}</span>
+            </label>
+          </div>
           <div className="vts-grid-metric-tabs">
             {COMPARE_METRICS.map((m) => (
               <button
@@ -444,29 +456,19 @@ export function SpatialCompareTab({ state, onAskNow }: Props) {
               </button>
             ))}
           </div>
-          <div className="vts-grid-2">
-            <label className="vts-input-group">
-              <span>对比网格步长</span>
-              <select
-                value={state.compareCellDeg}
-                onChange={(e) => vtsStore.setCompareCellDeg(Number(e.target.value))}
-              >
-                {STEP_OPTS.map((d) => (
-                  <option key={d} value={d}>
-                    {d}°
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label className="vts-inline-check" style={{ alignSelf: 'end', paddingBottom: 6 }}>
-              <input
-                type="checkbox"
-                disabled={!state.analysisRect}
-                checked={useCurrentArea && Boolean(state.analysisRect)}
-                onChange={(e) => setUseCurrentArea(e.target.checked)}
-              />
-              <span>{state.analysisRect ? '限定当前研究区' : '全海域 (未绘区)'}</span>
-            </label>
+          <div className="vts-time-pair-row" style={{ marginTop: 6 }}>
+            <span className="vts-pair-tag">网格</span>
+            <select
+              style={{ flex: 1 }}
+              value={state.compareCellDeg}
+              onChange={(e) => vtsStore.setCompareCellDeg(Number(e.target.value))}
+            >
+              {STEP_OPTS.map((d) => (
+                <option key={d} value={d}>
+                  {d}°（约 {Math.round(d * 60)} nm）
+                </option>
+              ))}
+            </select>
           </div>
         </div>
       )}
@@ -563,23 +565,41 @@ export function SpatialCompareTab({ state, onAskNow }: Props) {
                     </button>
                   )}
                 </div>
-                <div className="vts-grid-2">
-                  <UtcDateTimePicker value={tyBeforeStart} min={minTimeUtc} max={maxTimeUtc} onChange={setTyBeforeStart} label="前·起始" />
-                  <UtcDateTimePicker value={tyBeforeEnd} min={minTimeUtc} max={maxTimeUtc} onChange={setTyBeforeEnd} label="前·结束" />
+                <div className="vts-time-pair-stack">
+                  <div className="vts-time-pair-row">
+                    <span className="vts-pair-tag">起</span>
+                    <UtcDateTimePicker value={tyBeforeStart} min={minTimeUtc} max={maxTimeUtc} onChange={setTyBeforeStart} label="台风前·起始" />
+                  </div>
+                  <div className="vts-time-pair-row">
+                    <span className="vts-pair-tag">止</span>
+                    <UtcDateTimePicker value={tyBeforeEnd} min={minTimeUtc} max={maxTimeUtc} onChange={setTyBeforeEnd} label="台风前·结束" />
+                  </div>
                 </div>
-                <div className="vts-section-head" style={{ marginTop: 4 }}>
+                <div className="vts-section-head" style={{ marginTop: 6 }}>
                   <span>台风影响中（UTC）</span>
                 </div>
-                <div className="vts-grid-2">
-                  <UtcDateTimePicker value={tyDuringStart} min={minTimeUtc} max={maxTimeUtc} onChange={setTyDuringStart} label="中·起始" />
-                  <UtcDateTimePicker value={tyDuringEnd} min={minTimeUtc} max={maxTimeUtc} onChange={setTyDuringEnd} label="中·结束" />
+                <div className="vts-time-pair-stack">
+                  <div className="vts-time-pair-row">
+                    <span className="vts-pair-tag">起</span>
+                    <UtcDateTimePicker value={tyDuringStart} min={minTimeUtc} max={maxTimeUtc} onChange={setTyDuringStart} label="台风中·起始" />
+                  </div>
+                  <div className="vts-time-pair-row">
+                    <span className="vts-pair-tag">止</span>
+                    <UtcDateTimePicker value={tyDuringEnd} min={minTimeUtc} max={maxTimeUtc} onChange={setTyDuringEnd} label="台风中·结束" />
+                  </div>
                 </div>
-                <div className="vts-section-head" style={{ marginTop: 4 }}>
+                <div className="vts-section-head" style={{ marginTop: 6 }}>
                   <span>台风影响后（UTC）</span>
                 </div>
-                <div className="vts-grid-2">
-                  <UtcDateTimePicker value={tyAfterStart} min={minTimeUtc} max={maxTimeUtc} onChange={setTyAfterStart} label="后·起始" />
-                  <UtcDateTimePicker value={tyAfterEnd} min={minTimeUtc} max={maxTimeUtc} onChange={setTyAfterEnd} label="后·结束" />
+                <div className="vts-time-pair-stack">
+                  <div className="vts-time-pair-row">
+                    <span className="vts-pair-tag">起</span>
+                    <UtcDateTimePicker value={tyAfterStart} min={minTimeUtc} max={maxTimeUtc} onChange={setTyAfterStart} label="台风后·起始" />
+                  </div>
+                  <div className="vts-time-pair-row">
+                    <span className="vts-pair-tag">止</span>
+                    <UtcDateTimePicker value={tyAfterEnd} min={minTimeUtc} max={maxTimeUtc} onChange={setTyAfterEnd} label="台风后·结束" />
+                  </div>
                 </div>
               </>
             )}
@@ -800,37 +820,55 @@ export function SpatialCompareTab({ state, onAskNow }: Props) {
         </>
       )}
 
-      {/* ==================== C14: 同区域双时段对比 ==================== */}
+      {/* ==================== 同区域双时段对比 ==================== */}
       {kind === 'periods' && (
         <>
           <div className="vts-subcard compact">
-            <div className="vts-section-head">
-              <span>基期 A（UTC）</span>
-              <button
-                type="button"
-                className="vts-mini-link"
-                onClick={() => {
-                  setStartA('2023-07-23 00:00:00');
-                  setEndA('2023-07-25 00:00:00');
-                  setStartB('2023-07-26 00:00:00');
-                  setEndB('2023-07-28 00:00:00');
-                }}
-              >
-                填入杜苏芮前/中示例
-              </button>
+            <div className="vts-period-box">
+              <div className="vts-section-head">
+                <strong>时段 A · 基准期 (UTC)</strong>
+                <button
+                  type="button"
+                  className="vts-mini-link"
+                  onClick={() => {
+                    setStartA('2023-07-23 00:00:00');
+                    setEndA('2023-07-25 00:00:00');
+                    setStartB('2023-07-26 00:00:00');
+                    setEndB('2023-07-28 00:00:00');
+                  }}
+                >
+                  填入杜苏芮示例
+                </button>
+              </div>
+              <div className="vts-time-pair-stack">
+                <div className="vts-time-pair-row">
+                  <span className="vts-pair-tag">起</span>
+                  <UtcDateTimePicker value={startA} min={minTimeUtc} max={maxTimeUtc} onChange={setStartA} label="时段 A 起始" />
+                </div>
+                <div className="vts-time-pair-row">
+                  <span className="vts-pair-tag">止</span>
+                  <UtcDateTimePicker value={endA} min={minTimeUtc} max={maxTimeUtc} onChange={setEndA} label="时段 A 结束" />
+                </div>
+              </div>
             </div>
-            <div className="vts-grid-2">
-              <UtcDateTimePicker value={startA} min={minTimeUtc} max={maxTimeUtc} onChange={setStartA} label="A 起始" />
-              <UtcDateTimePicker value={endA} min={minTimeUtc} max={maxTimeUtc} onChange={setEndA} label="A 结束" />
+
+            <div className="vts-period-box">
+              <div className="vts-section-head">
+                <strong>时段 B · 对比期 (UTC)</strong>
+              </div>
+              <div className="vts-time-pair-stack">
+                <div className="vts-time-pair-row">
+                  <span className="vts-pair-tag">起</span>
+                  <UtcDateTimePicker value={startB} min={minTimeUtc} max={maxTimeUtc} onChange={setStartB} label="时段 B 起始" />
+                </div>
+                <div className="vts-time-pair-row">
+                  <span className="vts-pair-tag">止</span>
+                  <UtcDateTimePicker value={endB} min={minTimeUtc} max={maxTimeUtc} onChange={setEndB} label="时段 B 结束" />
+                </div>
+              </div>
             </div>
-            <div className="vts-section-head" style={{ marginTop: 4 }}>
-              <span>对比期 B（UTC）</span>
-            </div>
-            <div className="vts-grid-2">
-              <UtcDateTimePicker value={startB} min={minTimeUtc} max={maxTimeUtc} onChange={setStartB} label="B 起始" />
-              <UtcDateTimePicker value={endB} min={minTimeUtc} max={maxTimeUtc} onChange={setEndB} label="B 结束" />
-            </div>
-            <div className="vts-action-bar">
+
+            <div className="vts-action-bar" style={{ marginTop: 4 }}>
               <button
                 type="button"
                 className="vts-btn-primary sm"

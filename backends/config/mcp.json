@@ -39,6 +39,61 @@
         "query_port_activity"
       ]
     },
+    "spatial": {
+      "url": "{mcp_base_url}/spatial/",
+      "trust_env": false,
+      "category": "spatial",
+      "allowed_tools": [
+        "query_spatial_grid",
+        "query_area_flow_dwell",
+        "compare_typhoon_stages"
+      ],
+      "readonly_tools": [
+        "query_spatial_grid",
+        "query_area_flow_dwell",
+        "compare_typhoon_stages"
+      ],
+      "retry_tools": [
+        "query_spatial_grid",
+        "query_area_flow_dwell"
+      ]
+    },
+    "analytics": {
+      "url": "{mcp_base_url}/analytics/",
+      "trust_env": false,
+      "category": "analytics",
+      "allowed_tools": [
+        "list_research_models",
+        "clean_ais_track_jumps",
+        "assess_vessel_seakeeping"
+      ],
+      "readonly_tools": [
+        "list_research_models",
+        "clean_ais_track_jumps",
+        "assess_vessel_seakeeping"
+      ],
+      "retry_tools": [
+        "list_research_models",
+        "clean_ais_track_jumps",
+        "assess_vessel_seakeeping"
+      ]
+    },
+    "avoidance": {
+      "url": "{mcp_base_url}/avoidance/",
+      "trust_env": false,
+      "category": "avoidance",
+      "allowed_tools": [
+        "list_avoidance_scenarios",
+        "plan_typhoon_avoidance"
+      ],
+      "readonly_tools": [
+        "list_avoidance_scenarios",
+        "plan_typhoon_avoidance"
+      ],
+      "retry_tools": [
+        "list_avoidance_scenarios"
+      ]
+    },
     "weather": {
       "url": "{mcp_base_url}/weather/",
       "trust_env": false,

@@ -135,4 +135,59 @@ def extract_map_action(
             "vessels": vessels[:80],
         }
 
+    if tool_name == "analytics__clean_ais_track_jumps":
+        cleaned = output.get("cleaned_points")
+        if not isinstance(cleaned, list) or not cleaned:
+            return None
+        return {
+            "action": "set_cleaned_track",
+            "mode": "ais",
+            "clean_id": output.get("clean_id"),
+            "mmsi": str(output.get("mmsi") or arguments.get("mmsi") or ""),
+            "algorithm_version": output.get("algorithm_version"),
+            "time_window": output.get("time_window"),
+            "diagnostics": output.get("diagnostics") or {},
+            "cleaned_points": cleaned[:300],
+            "removed_points": (output.get("removed_points") or [])[:200],
+        }
+
+    if tool_name == "analytics__assess_vessel_seakeeping":
+        if output.get("status") != "ok":
+            return None
+        return {
+            "action": "set_seakeeping_risk",
+            "mode": "ais",
+            "mmsi": str(output.get("mmsi") or arguments.get("mmsi") or ""),
+            "time_window": output.get("time_window"),
+            "imo_stability": output.get("imo_stability"),
+            "speed_and_fuel": output.get("speed_and_fuel"),
+            "resistance_work": output.get("resistance_work"),
+            "risk_events": (output.get("risk_events") or [])[:100],
+        }
+
+    if tool_name == "spatial__compare_typhoon_stages":
+        if output.get("status") != "ok" or not output.get("bbox"):
+            return None
+        return {
+            "action": "set_spatial_typhoon_compare",
+            "mode": "ais",
+            "storm": output.get("storm"),
+            "bbox": output.get("bbox"),
+            "impact_detection": output.get("impact_detection"),
+            "stages": output.get("stages"),
+        }
+
+    if tool_name == "avoidance__plan_typhoon_avoidance":
+        if output.get("status") != "ok" or not isinstance(output.get("plans"), list):
+            return None
+        return {
+            "action": "set_typhoon_avoidance",
+            "mode": "s100",
+            "bbox": output.get("bbox"),
+            "scenario": output.get("scenario"),
+            "comparison_summary": output.get("comparison_summary"),
+            "plans": output.get("plans"),
+            "typhoon_track": output.get("typhoon_track") or [],
+        }
+
     return None

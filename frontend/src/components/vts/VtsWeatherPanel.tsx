@@ -4,9 +4,6 @@ import {
   formatWindByUnit,
   getWeatherLegendStops,
   parseUtcMs,
-  RING_STATUS_META,
-  shipClassColor,
-  shipClassLabel,
   TYPHOON_INTENSITY_LEGEND,
   typhoonIntensityOf,
 } from '../../lib/mapLayers';
@@ -14,8 +11,6 @@ import { vtsStore, type VtsState } from '../../lib/vtsStore';
 import type {
   Era5FieldMode,
   MapContextChip,
-  TyphoonFilterMode,
-  TyphoonScreenMode,
   WindUnit,
 } from '../../types/vts';
 import Icon from '../Icon';
@@ -50,23 +45,21 @@ const BASIN_OPTIONS: Array<{ value: string; label: string }> = [
 
 const YEAR_OPTIONS = ['', '2025', '2024', '2023', '2022'] as const;
 
-const FILTER_MODES: Array<{ key: TyphoonFilterMode; label: string }> = [
-  { key: 'r34', label: 'R34 圈内' },
-  { key: 'r50', label: 'R50 圈内' },
-  { key: 'r64', label: 'R64 圈内' },
-  { key: 'radius', label: '指定半径' },
-];
-
-function formatQuad(ne?: number | null, se?: number | null, sw?: number | null, nw?: number | null): string | null {
+function buildQuadRow(
+  label: string,
+  ne?: number | null,
+  se?: number | null,
+  sw?: number | null,
+  nw?: number | null,
+): { label: string; ne: string; se: string; sw: string; nw: string } | null {
   const vals = [ne, se, sw, nw];
   if (!vals.some((v) => typeof v === 'number' && v > 0)) return null;
   const f = (v?: number | null) => (typeof v === 'number' && v > 0 ? `${Math.round(v)}` : '-');
-  return `NE ${f(ne)} / SE ${f(se)} / SW ${f(sw)} / NW ${f(nw)} nm`;
+  return { label, ne: f(ne), se: f(se), sw: f(sw), nw: f(nw) };
 }
 
 export default function VtsWeatherPanel({ state, onAskNow }: Props) {
   const [searchDraft, setSearchDraft] = useState(state.typhoonSearch);
-  const [radiusDraft, setRadiusDraft] = useState(String(state.typhoonMaxDistanceNm));
 
   const curAtMs = parseUtcMs(state.aisAtTime);
   const liveSynced = useMemo(() => {
@@ -91,21 +84,10 @@ export default function VtsWeatherPanel({ state, onAskNow }: Props) {
   const fieldData = state.weatherFieldData;
   const isWind = state.weatherField === 'wind';
   const activeLegend = state.weatherField !== 'none' ? getWeatherLegendStops(state.weatherField, state.windUnit) : [];
-  const screen = state.typhoonScreenData;
 
   function runTyphoonSearch() {
     void vtsStore.loadTyphoons({ q: searchDraft, force: true });
   }
-
-  function applyRadius() {
-    const num = Number.parseFloat(radiusDraft);
-    if (Number.isFinite(num) && num >= 10 && num <= 600) {
-      vtsStore.setTyphoonMaxDistanceNm(num);
-    }
-  }
-
-  const pageFrom = screen && screen.total_matched > 0 ? (screen.page - 1) * screen.page_size + 1 : 0;
-  const pageTo = screen && screen.total_matched > 0 ? Math.min(screen.total_matched, pageFrom + screen.returned_count - 1) : 0;
 
   return (
     <section className="vts-section">
@@ -289,7 +271,7 @@ export default function VtsWeatherPanel({ state, onAskNow }: Props) {
                 </div>
                 <div>
                   <small>中心气压</small>
-                  <b className="vts-mono">{displayNode.min_pres_hpa != null ? `${displayNode.min_pres_hpa}` : '-'}</b>
+                  <b className="vts-mono">{displayNode.min_pres_hpa != null ? `${displayNode.min_pres_hpa} hPa` : '-'}</b>
                 </div>
                 <div>
                   <small>移动速度</small>
@@ -312,25 +294,40 @@ export default function VtsWeatherPanel({ state, onAskNow }: Props) {
                     {displayNode.lat.toFixed(2)}°N, {displayNode.lon.toFixed(2)}°E
                   </b>
                 </div>
-                {formatQuad(displayNode.r34_ne, displayNode.r34_se, displayNode.r34_sw, displayNode.r34_nw) && (
-                  <div>
-                    <span>R34 (7级圈)</span>
-                    <b>{formatQuad(displayNode.r34_ne, displayNode.r34_se, displayNode.r34_sw, displayNode.r34_nw)}</b>
-                  </div>
-                )}
-                {formatQuad(displayNode.r50_ne, displayNode.r50_se, displayNode.r50_sw, displayNode.r50_nw) && (
-                  <div>
-                    <span>R50 (10级圈)</span>
-                    <b>{formatQuad(displayNode.r50_ne, displayNode.r50_se, displayNode.r50_sw, displayNode.r50_nw)}</b>
-                  </div>
-                )}
-                {formatQuad(displayNode.r64_ne, displayNode.r64_se, displayNode.r64_sw, displayNode.r64_nw) && (
-                  <div>
-                    <span>R64 (12级圈)</span>
-                    <b>{formatQuad(displayNode.r64_ne, displayNode.r64_se, displayNode.r64_sw, displayNode.r64_nw)}</b>
-                  </div>
-                )}
               </div>
+
+              {(() => {
+                const rows = [
+                  buildQuadRow('R34 (7级)', displayNode.r34_ne, displayNode.r34_se, displayNode.r34_sw, displayNode.r34_nw),
+                  buildQuadRow('R50 (10级)', displayNode.r50_ne, displayNode.r50_se, displayNode.r50_sw, displayNode.r50_nw),
+                  buildQuadRow('R64 (12级)', displayNode.r64_ne, displayNode.r64_se, displayNode.r64_sw, displayNode.r64_nw),
+                ].filter((r): r is NonNullable<typeof r> => r !== null);
+                if (!rows.length) return null;
+                return (
+                  <table className="vts-typhoon-radii-table vts-mono" aria-label="四象限风圈半径（海里）">
+                    <thead>
+                      <tr>
+                        <th>风圈 (nm)</th>
+                        <th>NE</th>
+                        <th>SE</th>
+                        <th>SW</th>
+                        <th>NW</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {rows.map((r) => (
+                        <tr key={r.label}>
+                          <td>{r.label}</td>
+                          <td>{r.ne}</td>
+                          <td>{r.se}</td>
+                          <td>{r.sw}</td>
+                          <td>{r.nw}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                );
+              })()}
             </>
           )}
 
@@ -380,416 +377,6 @@ export default function VtsWeatherPanel({ state, onAskNow }: Props) {
               </span>
             ))}
           </div>
-        </div>
-      )}
-
-      {/* ===== B4: 台风影响船舶与四象限风圈筛查 (B20-B26) ===== */}
-      {state.selectedTyphoon && (
-        <div className="vts-subcard">
-          <div className="vts-section-head">
-            <label className="vts-inline-check">
-              <input
-                type="checkbox"
-                checked={state.typhoonIncludeImpact}
-                onChange={(e) => vtsStore.setTyphoonIncludeImpact(e.target.checked)}
-              />
-              <span><strong>台风影响船舶筛查 (B20–B26)</strong></span>
-            </label>
-            {state.typhoonScreenLoading && <span className="vts-mini-spin" aria-hidden="true" />}
-          </div>
-
-          {state.typhoonIncludeImpact && (
-            <>
-              {/* 明确区分：当前帧(moment) vs 期间曾进入(period) */}
-              <div className="vts-segmented full" role="tablist" aria-label="台风选船口径">
-                {(
-                  [
-                    { key: 'moment', label: '当前帧在场 (B20)' },
-                    { key: 'period', label: '期间曾进入 (B21)' },
-                  ] as Array<{ key: TyphoonScreenMode; label: string }>
-                ).map((m) => (
-                  <button
-                    key={m.key}
-                    type="button"
-                    role="tab"
-                    aria-selected={state.typhoonScreenMode === m.key}
-                    className={state.typhoonScreenMode === m.key ? 'active' : ''}
-                    onClick={() => vtsStore.setTyphoonScreenMode(m.key)}
-                  >
-                    {m.label}
-                  </button>
-                ))}
-              </div>
-
-              {/* R34 / R50 / R64 四象限风圈 或 自定义海里半径 */}
-              <div className="vts-filter-chips">
-                {FILTER_MODES.map((fm) => (
-                  <button
-                    key={fm.key}
-                    type="button"
-                    className={state.typhoonFilterMode === fm.key ? 'vts-filter-chip active' : 'vts-filter-chip'}
-                    onClick={() => vtsStore.setTyphoonFilterMode(fm.key)}
-                  >
-                    <span>{fm.label}</span>
-                  </button>
-                ))}
-              </div>
-
-              {/* 公共缺报断线阈值（期间筛查 / 单船沿途气象 / 多船对比 / 轨迹严格共用同一参数） */}
-              <div className="vts-unit-row">
-                <span>缺报断线阈值</span>
-                <div className="vts-preset-pills">
-                  {([15, 30, 60, 120] as const).map((gm) => (
-                    <button
-                      key={gm}
-                      type="button"
-                      className={state.aisGapMinutes === gm ? 'vts-chip-btn primary' : 'vts-chip-btn'}
-                      onClick={() => vtsStore.setAisGapMinutes(gm)}
-                    >
-                      {gm}m
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              {state.typhoonFilterMode === 'radius' && (
-                <div className="vts-search-inline">
-                  <input
-                    type="number"
-                    min={10}
-                    max={600}
-                    step={10}
-                    className="vts-mono"
-                    value={radiusDraft}
-                    onChange={(e) => setRadiusDraft(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') applyRadius();
-                    }}
-                    placeholder="距离半径 (nm)"
-                  />
-                  <button type="button" className="vts-btn-primary sm" onClick={applyRadius}>
-                    应用半径(nm)
-                  </button>
-                </div>
-              )}
-
-              {/* 错误、超出覆盖、超期、零命中分别呈现，绝不将异常折叠为空 */}
-              {state.typhoonScreenError && (
-                <div className="vts-banner error">
-                  <div className="vts-banner-row">
-                    <strong>筛查计算失败</strong>
-                    <button
-                      type="button"
-                      className="vts-chip-btn"
-                      onClick={() => void vtsStore.fetchTyphoonScreening({ page: state.typhoonScreenPage })}
-                    >
-                      重试
-                    </button>
-                  </div>
-                  <div className="vts-banner-sub">{state.typhoonScreenError}</div>
-                </div>
-              )}
-
-              {!state.typhoonScreenError && screen && (
-                <>
-                  {screen.status === 'outside_lifecycle' ? (
-                    <div className="vts-banner warn">
-                      <div className="vts-banner-row">
-                        <strong>当前时刻超出台风生命周期</strong>
-                        <button
-                          type="button"
-                          className="vts-chip-btn primary"
-                          onClick={() => vtsStore.syncTimelineToTyphoon({ atPeak: true, play: false })}
-                        >
-                          同步台风时刻
-                        </button>
-                      </div>
-                      <div className="vts-banner-sub">{screen.message}</div>
-                    </div>
-                  ) : screen.status === 'outside_coverage' ? (
-                    <div className="vts-banner warn">
-                      <strong>超出本地 AIS 数据覆盖范围</strong>
-                      <div className="vts-banner-sub">{screen.message}</div>
-                    </div>
-                  ) : (
-                    <>
-                      {/* 各风圈全量去重计数汇总 */}
-                      <div className="vts-ring-summary vts-mono">
-                        <span style={{ color: '#9333ea' }}>R64: {screen.ring_counts.inside_r64}</span>
-                        <span style={{ color: '#dc2626' }}>R50: {screen.ring_counts.inside_r50}</span>
-                        <span style={{ color: '#ea580c' }}>R34: {screen.ring_counts.inside_r34}</span>
-                        <span>半径内: {screen.ring_counts.within_radius}</span>
-                        {screen.ring_counts.insufficient_radii > 0 && (
-                          <span style={{ color: '#64748b' }}>缺圈: {screen.ring_counts.insufficient_radii}</span>
-                        )}
-                      </div>
-
-                      <div className="vts-section-head">
-                        <span className="vts-mono">
-                          {screen.total_matched === 0
-                            ? '零命中（0 艘）'
-                            : `共 ${screen.total_matched} 艘，已展示第 ${pageFrom}–${pageTo} 艘`}
-                        </span>
-                        {screen.vessels.length >= 2 && (
-                          <button
-                            type="button"
-                            className="vts-chip-btn primary"
-                            disabled={state.vesselCompareLoading}
-                            onClick={() =>
-                              void vtsStore.runVesselExposureCompare(screen.vessels.slice(0, 6).map((v) => v.mmsi))
-                            }
-                          >
-                            {state.vesselCompareLoading ? '对比中…' : '对比前 6 船'}
-                          </button>
-                        )}
-                      </div>
-
-                      {screen.status === 'zero_hits' ? (
-                        <div className="vts-empty-state">
-                          <p>{screen.message || '当前条件下无命中船舶'}</p>
-                        </div>
-                      ) : (
-                        <>
-                          <div className="vts-vessel-list">
-                            {screen.vessels.map((v) => {
-                              const isMoment = screen.mode === 'moment';
-                              const distNm = isMoment ? v.distance_nm ?? 0 : v.closest_distance_nm ?? 0;
-                              const aisTime = isMoment ? v.report_time || screen.at_time || '' : v.closest_ais_time || '';
-                              const vLat = isMoment ? v.lat : v.closest_lat ?? v.lat;
-                              const vLon = isMoment ? v.lon : v.closest_lon ?? v.lon;
-                              const sLat = isMoment ? v.storm_lat ?? 0 : v.closest_storm_lat ?? 0;
-                              const sLon = isMoment ? v.storm_lon ?? 0 : v.closest_storm_lon ?? 0;
-                              const sObs = isMoment ? v.storm_obs_time : v.closest_storm_obs_time;
-                              const quad = isMoment ? v.quadrant : v.closest_quadrant;
-                              const ringKey = isMoment ? v.ring_status || 'outside' : v.closest_ring_status || 'outside';
-                              const ringMeta = RING_STATUS_META[ringKey] || { label: ringKey, color: '#475569' };
-                              const r34Ratio = isMoment ? v.r34_ratio : v.closest_r34_ratio;
-                              const hasSeparateMinRatio =
-                                !isMoment &&
-                                v.min_r34_ratio != null &&
-                                v.min_r34_ratio_time &&
-                                v.min_r34_ratio_time !== v.closest_ais_time;
-
-                              return (
-                                <div key={v.mmsi} className="vts-screen-vessel-card">
-                                  <div className="vts-vr-top">
-                                    <span className="vts-vr-title">
-                                      <i className="vts-swatch-dot" style={{ background: shipClassColor(v.ship_class) }} />
-                                      <strong className="vts-mono">{v.mmsi}</strong>
-                                      <small>{shipClassLabel(v.ship_class)}</small>
-                                    </span>
-                                    <span
-                                      className="vts-pill"
-                                      style={{ background: `${ringMeta.color}1e`, color: ringMeta.color }}
-                                    >
-                                      {ringMeta.label}
-                                    </span>
-                                  </div>
-
-                                  <div className="vts-screen-metrics vts-mono">
-                                    <span>
-                                      {isMoment ? '距中心' : '最近'} <b>{distNm.toFixed(1)} nm</b>
-                                      {quad ? ` (${quad})` : ''}
-                                    </span>
-                                    {r34Ratio != null && (
-                                      <span>
-                                        R34比 <b>{r34Ratio.toFixed(2)}</b>
-                                      </span>
-                                    )}
-                                    {!isMoment && (
-                                      <span>
-                                        R34暴露 <b>{(v.r34_exposure_hours ?? 0).toFixed(1)}h</b>
-                                      </span>
-                                    )}
-                                  </div>
-
-                                  <div className="vts-vr-sub vts-mono">
-                                    <span>{isMoment ? '报位' : '最近帧'} {aisTime.slice(5, 19)} UTC</span>
-                                    {!isMoment && (v.unknown_gap_hours ?? 0) > 0 && (
-                                      <span>缺报未知 {(v.unknown_gap_hours ?? 0).toFixed(1)}h</span>
-                                    )}
-                                  </div>
-
-                                  {hasSeparateMinRatio && (
-                                    <div className="vts-vr-sub vts-mono" style={{ color: '#7c3aed' }}>
-                                      <span>
-                                        最小 R34 比 {v.min_r34_ratio?.toFixed(2)} @ {v.min_r34_ratio_time?.slice(5, 16)} UTC
-                                      </span>
-                                    </div>
-                                  )}
-
-                                  <div className="vts-screen-actions">
-                                    <button
-                                      type="button"
-                                      className="vts-chip-btn primary"
-                                      onClick={() =>
-                                        vtsStore.restoreTyphoonKeyMoment({
-                                          mmsi: v.mmsi,
-                                          aisTime,
-                                          vesselLat: vLat,
-                                          vesselLon: vLon,
-                                          stormLat: sLat,
-                                          stormLon: sLon,
-                                          distanceNm: distNm,
-                                          r34Ratio,
-                                          quadrant: quad,
-                                          stormObsTime: sObs,
-                                          label: isMoment ? '当前帧位置' : '最近观测时刻',
-                                          loadExposure: true,
-                                        })
-                                      }
-                                    >
-                                      {isMoment ? '定位连线' : '还原最近帧'}
-                                    </button>
-                                    {hasSeparateMinRatio &&
-                                      v.min_r34_ratio_lat != null &&
-                                      v.min_r34_ratio_lon != null &&
-                                      v.min_r34_ratio_storm_lat != null &&
-                                      v.min_r34_ratio_storm_lon != null && (
-                                        <button
-                                          type="button"
-                                          className="vts-chip-btn"
-                                          onClick={() =>
-                                            vtsStore.restoreTyphoonKeyMoment({
-                                              mmsi: v.mmsi,
-                                              aisTime: v.min_r34_ratio_time!,
-                                              vesselLat: v.min_r34_ratio_lat!,
-                                              vesselLon: v.min_r34_ratio_lon!,
-                                              stormLat: v.min_r34_ratio_storm_lat!,
-                                              stormLon: v.min_r34_ratio_storm_lon!,
-                                              distanceNm: v.min_r34_ratio_dist_nm ?? distNm,
-                                              r34Ratio: v.min_r34_ratio,
-                                              quadrant: v.min_r34_ratio_quadrant,
-                                              stormObsTime: v.min_r34_ratio_storm_obs_time,
-                                              label: '最小风圈比时刻',
-                                              loadExposure: true,
-                                            })
-                                          }
-                                        >
-                                          最小比帧
-                                        </button>
-                                      )}
-                                    <button
-                                      type="button"
-                                      className="vts-chip-btn"
-                                      onClick={() => {
-                                        void vtsStore.selectVessel(v.mmsi, { openPanel: false, loadTrack: true });
-                                        void vtsStore.loadVesselExposure(v.mmsi, { openTray: true });
-                                      }}
-                                    >
-                                      沿途风浪
-                                    </button>
-                                  </div>
-                                </div>
-                              );
-                            })}
-                          </div>
-
-                          {screen.total_pages > 1 && (
-                            <div className="vts-pager">
-                              <span className="vts-mono">
-                                {screen.page} / {screen.total_pages} 页
-                              </span>
-                              <div className="vts-pager-controls">
-                                <button
-                                  type="button"
-                                  className="vts-chip-btn"
-                                  disabled={screen.page <= 1}
-                                  onClick={() => vtsStore.setTyphoonScreenPage(screen.page - 1)}
-                                >
-                                  上一页
-                                </button>
-                                <button
-                                  type="button"
-                                  className="vts-chip-btn"
-                                  disabled={screen.page >= screen.total_pages}
-                                  onClick={() => vtsStore.setTyphoonScreenPage(screen.page + 1)}
-                                >
-                                  下一页
-                                </button>
-                              </div>
-                            </div>
-                          )}
-                        </>
-                      )}
-                    </>
-                  )}
-                </>
-              )}
-
-              {/* B25: 同台风同时窗多船暴露对比结果 */}
-              {state.vesselCompareError && <div className="vts-banner error">{state.vesselCompareError}</div>}
-              {state.vesselCompare && state.vesselCompare.vessels.length > 0 && (
-                <div className="vts-compare-block">
-                  <div className="vts-section-head">
-                    <span>多船环境暴露对比 (B25)</span>
-                    <button type="button" className="vts-mini-link" onClick={() => vtsStore.clearVesselCompare()}>
-                      收起
-                    </button>
-                  </div>
-                  <div className="vts-compare-table-wrap">
-                    <table className="vts-compare-table vts-mono">
-                      <thead>
-                        <tr>
-                          <th>MMSI</th>
-                          <th>最近nm</th>
-                          <th>最小比</th>
-                          <th>R34h</th>
-                          <th>峰值风</th>
-                          <th>峰值浪</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {state.vesselCompare.vessels.map((row) => (
-                          <tr key={row.mmsi}>
-                            <td>
-                              <button
-                                type="button"
-                                className="vts-mini-link"
-                                onClick={() => {
-                                  if (
-                                    row.min_typhoon_dist_time &&
-                                    row.min_typhoon_dist_lat != null &&
-                                    row.min_typhoon_dist_lon != null &&
-                                    row.min_typhoon_storm_lat != null &&
-                                    row.min_typhoon_storm_lon != null &&
-                                    row.min_typhoon_dist_nm != null
-                                  ) {
-                                    vtsStore.restoreTyphoonKeyMoment({
-                                      mmsi: row.mmsi,
-                                      aisTime: row.min_typhoon_dist_time,
-                                      vesselLat: row.min_typhoon_dist_lat,
-                                      vesselLon: row.min_typhoon_dist_lon,
-                                      stormLat: row.min_typhoon_storm_lat,
-                                      stormLon: row.min_typhoon_storm_lon,
-                                      distanceNm: row.min_typhoon_dist_nm,
-                                      r34Ratio: row.min_r34_ratio,
-                                      stormObsTime: row.min_typhoon_storm_obs_time,
-                                      label: '最近观测时刻',
-                                      loadExposure: true,
-                                    });
-                                  } else {
-                                    void vtsStore.loadVesselExposure(row.mmsi, { openTray: true });
-                                  }
-                                }}
-                              >
-                                {row.mmsi}
-                              </button>
-                            </td>
-                            <td>{row.min_typhoon_dist_nm != null ? row.min_typhoon_dist_nm.toFixed(1) : '-'}</td>
-                            <td>{row.min_r34_ratio != null ? row.min_r34_ratio.toFixed(2) : '-'}</td>
-                            <td>{row.r34_exposure_hours.toFixed(1)}</td>
-                            <td>{row.max_wind_kt != null ? `${row.max_wind_kt.toFixed(0)}kt` : '-'}</td>
-                            <td>{row.max_swh_m != null ? `${row.max_swh_m.toFixed(1)}m` : '-'}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
-              )}
-            </>
-          )}
         </div>
       )}
 
@@ -854,7 +441,7 @@ export default function VtsWeatherPanel({ state, onAskNow }: Props) {
               <button
                 type="button"
                 className="vts-typhoon-select"
-                onClick={() => void vtsStore.loadTyphoonDetail(t.sid, state.typhoonIncludeImpact, { fitBounds: false })}
+                onClick={() => void vtsStore.loadTyphoonDetail(t.sid, false, { fitBounds: false })}
               >
                 <div className="vts-typhoon-top">
                   <span className="vts-vr-title">
@@ -884,7 +471,7 @@ export default function VtsWeatherPanel({ state, onAskNow }: Props) {
                 type="button"
                 className="vts-chip-btn"
                 title="叠加并缩放到完整台风路径"
-                onClick={() => void vtsStore.loadTyphoonDetail(t.sid, state.typhoonIncludeImpact, { fitBounds: true })}
+                onClick={() => void vtsStore.loadTyphoonDetail(t.sid, false, { fitBounds: true })}
               >
                 看全径
               </button>

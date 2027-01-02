@@ -1240,6 +1240,7 @@ class RoutingService:
                 nav_eff = wider
 
             lff = float(strat["lane_follow_factor"])
+            used_nav = nav_eff
             raw_path = self._astar(
                 start_rc, goal_rc, nav_eff, strat["cost_grid"], grid=grid, lane_follow_factor=lff
             )
@@ -1248,28 +1249,95 @@ class RoutingService:
                     raw_path = self._astar(
                         start_rc, goal_rc, nav_no_sep, strat["cost_grid"], grid=grid, lane_follow_factor=lff
                     )
+                    if raw_path is not None:
+                        used_nav = nav_no_sep
                 elif self._path_has_wrong_way(raw_path, grid):
                     alt_path = self._astar(
                         start_rc, goal_rc, nav_no_sep, strat["cost_grid"], grid=grid, lane_follow_factor=lff
                     )
                     if alt_path is not None and not self._path_has_wrong_way(alt_path, grid):
                         raw_path = alt_path
+                        used_nav = nav_no_sep
             if raw_path is None:
                 # 仅在起终点被连续分隔线完全拓扑隔断时，允许回退到高罚分直角横穿
                 raw_path = self._astar(
                     start_rc, goal_rc, nav_with_dyn, strat["cost_grid"], grid=grid, lane_follow_factor=lff
                 )
+                used_nav = nav_with_dyn
             if raw_path is None:
                 continue
 
+            def _rc_to_waypoints(rc_list: list[tuple[int, int]]) -> list[list[float]]:
+                pts = [[round(start_lat, 6), round(start_lon, 6)]]
+                for r, c in rc_list[1:-1]:
+                    lat_v, lon_v = grid.rc_to_latlon(r, c)
+                    pts.append([lat_v, lon_v])
+                pts.append([round(goal_lat, 6), round(goal_lon, 6)])
+                return pts
+
+            def _eval_compliance(pts: list[list[float]]) -> dict[str, Any]:
+                # 与 Safety Shield 统一采用 25m 步长做 5m S-102 + S-101 精细体检，杜绝拉直后擦边浅滩
+                return self._chart_repo.check_route_compliance(
+                    pts,
+                    draft_m=draft_m,
+                    tide_m=tide_m,
+                    squat_m=squat_m,
+                    safety_margin_m=safety_margin_m,
+                    sample_step_m=25.0,
+                    corridor_width_m=80.0,
+                    no_go_zones=no_go_zones,
+                )
+
+            # 在实际寻路所用的安全裕度掩码 used_nav 上做视线平滑，避免平滑时丢掉方案 B/C 的离浅水安全裕度
             smooth_rc = self._smooth_path_los(
-                raw_path, nav_with_dyn, strat["cost_grid"], grid=grid, lane_follow_factor=lff
+                raw_path, used_nav, strat["cost_grid"], grid=grid, lane_follow_factor=lff
             )
-            waypoints = [[round(start_lat, 6), round(start_lon, 6)]]
-            for r, c in smooth_rc[1:-1]:
-                lat_v, lon_v = grid.rc_to_latlon(r, c)
-                waypoints.append([lat_v, lon_v])
-            waypoints.append([round(goal_lat, 6), round(goal_lon, 6)])
+            waypoints = _rc_to_waypoints(smooth_rc)
+            compliance = _eval_compliance(waypoints)
+
+            # 若 5m S-102 精细抽检仍检出局部浅滩擦边 UKC 违约，自动修复（先回退未拉直安全折线，再局部屏蔽浅滩重搜）
+            if compliance["bathymetry_profile_s102"]["ukc_violation_count"] > 0:
+                best_ukc_viol = compliance["bathymetry_profile_s102"]["ukc_violation_count"]
+                raw_wps = _rc_to_waypoints(raw_path)
+                raw_comp = _eval_compliance(raw_wps)
+                if raw_comp["bathymetry_profile_s102"]["ukc_violation_count"] < best_ukc_viol:
+                    waypoints = raw_wps
+                    compliance = raw_comp
+                    best_ukc_viol = raw_comp["bathymetry_profile_s102"]["ukc_violation_count"]
+
+                if best_ukc_viol > 0:
+                    repaired_nav = used_nav.copy()
+                    for viol in compliance["bathymetry_profile_s102"].get("worst_ukc_violations") or []:
+                        v_rc = grid.latlon_to_rc(float(viol["lat"]), float(viol["lon"]))
+                        if v_rc is None:
+                            continue
+                        vr, vc = v_rc
+                        r0, r1 = max(0, vr - 1), min(grid.rows, vr + 2)
+                        c0, c1 = max(0, vc - 1), min(grid.cols, vc + 2)
+                        repaired_nav[r0:r1, c0:c1] = False
+                    repaired_nav[start_rc] = True
+                    repaired_nav[goal_rc] = True
+                    rep_raw = self._astar(
+                        start_rc, goal_rc, repaired_nav, strat["cost_grid"], grid=grid, lane_follow_factor=lff
+                    )
+                    if rep_raw is not None:
+                        rep_smooth = self._smooth_path_los(
+                            rep_raw, repaired_nav, strat["cost_grid"], grid=grid, lane_follow_factor=lff
+                        )
+                        rep_wps = _rc_to_waypoints(rep_smooth)
+                        rep_comp = _eval_compliance(rep_wps)
+                        if rep_comp["bathymetry_profile_s102"]["ukc_violation_count"] > 0:
+                            rep_raw_wps = _rc_to_waypoints(rep_raw)
+                            rep_raw_comp = _eval_compliance(rep_raw_wps)
+                            if (
+                                rep_raw_comp["bathymetry_profile_s102"]["ukc_violation_count"]
+                                < rep_comp["bathymetry_profile_s102"]["ukc_violation_count"]
+                            ):
+                                rep_wps = rep_raw_wps
+                                rep_comp = rep_raw_comp
+                        if rep_comp["bathymetry_profile_s102"]["ukc_violation_count"] < best_ukc_viol:
+                            waypoints = rep_wps
+                            compliance = rep_comp
 
             # 统计航程、最大转向角与预计耗时
             total_m = 0.0
@@ -1286,17 +1354,6 @@ class RoutingService:
             dist_nm = round(total_m / NM_TO_M, 3)
             eta_min = round((dist_nm / max(0.5, strat["speed_kn"])) * 60.0, 1)
 
-            # 用原始 5m S-102 + 全量 S-101 矢量 + 自定义禁航区跑一次完整合规体检
-            compliance = self._chart_repo.check_route_compliance(
-                waypoints,
-                draft_m=draft_m,
-                tide_m=tide_m,
-                squat_m=squat_m,
-                safety_margin_m=safety_margin_m,
-                sample_step_m=30.0,
-                corridor_width_m=80.0,
-                no_go_zones=no_go_zones,
-            )
             dyn_eval = _evaluate_route_vs_targets(waypoints, strat["speed_kn"], dynamic_targets or [])
             bathy = compliance["bathymetry_profile_s102"]
             s101_c = compliance["s101_compliance"]

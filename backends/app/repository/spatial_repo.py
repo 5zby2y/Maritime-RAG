@@ -603,6 +603,7 @@ class SpatialRepository:
         self._ais = ais_repo
         self._grid_cache: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
         self._flow_dwell_cache: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
+        self._trend_cache: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
         self._cache_lock = threading.Lock()
 
     @staticmethod
@@ -1536,6 +1537,27 @@ class SpatialRepository:
         step_sec = 3600 if b_clean == "hour" else 86400
         trunc_unit = "hour" if b_clean == "hour" else "day"
 
+        cache_key = (
+            dataset,
+            b_clean,
+            start_str,
+            end_str,
+            shape_name,
+            tuple(round(x, 5) for x in bbox),
+            tuple((round(x, 5), round(y, 5)) for x, y in norm_poly) if norm_poly else None,
+            tuple(round(x, 5) for x in norm_circle) if norm_circle else None,
+            tuple(sorted(str(s) for s in (ship_types or []))),
+            tuple(sorted(str(s) for s in (statuses or []))),
+            min_speed,
+            max_speed,
+            gap_minutes,
+        )
+        with self._cache_lock:
+            cached_trend = self._trend_cache.get(cache_key)
+            if cached_trend is not None:
+                self._trend_cache.move_to_end(cache_key)
+                return cached_trend
+
         # 精确内部浮点累加器（按 UTC 桶边界与真实研究区同步裁剪）
         bucket_acc: dict[str, dict[str, Any]] = {}
 
@@ -1580,7 +1602,9 @@ class SpatialRepository:
                 )
             )
 
-            with self._ais._readonly_conn() as (conn, datasets):
+            span_days = max(0.0, (t_end - t_start).total_seconds() / 86400.0)
+            query_timeout = 55.0 if span_days > 5.0 else 25.0
+            with self._ais._readonly_conn(timeout_seconds=query_timeout) as (conn, datasets):
                 table = self._ais._pick_dataset(dataset, datasets).name
                 cte_sql, params = self._build_halo_cte(
                     table=table,
@@ -1599,7 +1623,21 @@ class SpatialRepository:
                     include_status=False,
                 )
 
-                mat_sql = f"CREATE TEMP TABLE _eval_mat AS {cte_sql} SELECT * FROM _eval"
+                # 仅物化趋势统计所需的精简列，显著降低长时段（15~31天）内存占用与耗时
+                mat_sql = f"""
+                    CREATE TEMP TABLE _eval_mat AS
+                    {cte_sql}
+                    SELECT
+                        mmsi, t_epoch, prev_epoch,
+                        lon, lat, prev_lon, prev_lat,
+                        speed, dt_sec, dist_nm, seg_speed,
+                        in_area, prev_in, in_time, prev_in_time,
+                        passes_row, prev_passes,
+                        bucket_time, prev_bucket, updatetime, prev_t
+                    FROM _eval
+                    WHERE (in_area = 1 AND in_time = 1 AND passes_row = 1)
+                       OR ({cross_cond})
+                """
                 conn.execute(mat_sql, _filter_sql_params(mat_sql, params))
 
                 same_sql = f"""
@@ -1749,7 +1787,7 @@ class SpatialRepository:
                     }
                 )
 
-        return {
+        result = {
             "dataset": dataset,
             "timezone": "UTC",
             "bucket": b_clean,
@@ -1768,6 +1806,12 @@ class SpatialRepository:
             },
             "buckets": buckets_out,
         }
+        with self._cache_lock:
+            self._trend_cache[cache_key] = result
+            self._trend_cache.move_to_end(cache_key)
+            while len(self._trend_cache) > 32:
+                self._trend_cache.popitem(last=False)
+        return result
 
     # =========================================================================
     # Round 3B: C10-C11 区域进出与停留分析 / C13 区域分析报告 / C14-C18 时空对比与航路变化

@@ -12,6 +12,8 @@ export type VtsPanelKey =
 
 export type RouteSubTab = 'own' | 'targets' | 'nogo';
 
+export type RouteEngineMode = 's100' | 'avoidance';
+
 export type BasemapStyle = 'chart' | 'osm';
 
 export interface MapCommand {
@@ -23,6 +25,8 @@ export type ClickMode =
   | 'inspect'
   | 'own_pos'
   | 'own_dest'
+  | 'avoid_origin'
+  | 'avoid_dest'
   | 'add_target'
   | 'draw_nogo_poly'
   | 'add_nogo_circle'
@@ -744,6 +748,7 @@ export interface RouteCandidate {
     goal?: [number, number];
     draft_m?: number;
     tide_m?: number;
+    safety_margin_m?: number;
     dynamic_targets?: Partial<TargetShip>[];
     no_go_zones?: Partial<NoGoZone>[];
   };
@@ -985,7 +990,7 @@ export interface AisTrackGap {
   to_lat: number | null;
 }
 
-export type TrackWindowPreset = '6h' | '24h' | '48h' | '72h' | 'custom';
+export type TrackWindowPreset = '6h' | '24h' | '48h' | '72h' | '7d' | '15d' | '30d' | 'all' | 'custom';
 
 export interface AisAreaPeriodVessel {
   mmsi: number | string;
@@ -1434,6 +1439,293 @@ export interface WeatherInspectResult {
 
 export type InspectPayload = PointInspectResult | TyphoonInspectResult | WeatherInspectResult | null;
 
+export interface CleanTrackPoint {
+  updatetime: string;
+  lon: number;
+  lat: number;
+  speed?: number | null;
+  course?: number | null;
+  source_index?: number;
+}
+
+export interface CleanTrackDiagnostics {
+  screen_triggered: boolean;
+  screen_reason: string;
+  raw_point_count: number;
+  cleaned_point_count: number;
+  removed_count: number;
+  removed_ratio_pct: number;
+  local_reversal_removed: number;
+  rounds_used: number;
+  hit_round_limit?: boolean;
+  local_reversal_limit_hit?: boolean;
+  raw_distance_nm: number;
+  cleaned_distance_nm: number;
+  distance_reduction_nm: number;
+  raw_turn_angle_p95: number;
+  cleaned_turn_angle_p95: number;
+}
+
+export interface CleanTrackResponse {
+  clean_id: string;
+  algorithm_version: string;
+  mmsi: string;
+  dataset?: string;
+  timezone: string;
+  raw_preserved: boolean;
+  time_window: { start_time: string; end_time: string };
+  calibration?: {
+    speed_threshold_kn: number;
+    residual_threshold_kn: number;
+    speed_ratio_threshold: number;
+    calibration_source: string;
+    calibration_quantile: number;
+    calibration_edges: number;
+  };
+  diagnostics: CleanTrackDiagnostics;
+  sampled?: boolean;
+  cleaned_points: CleanTrackPoint[];
+  removed_points: CleanTrackPoint[];
+  total_removed_points?: number;
+}
+
+export interface SeakeepingRiskEvent {
+  time_utc: string;
+  lon: number;
+  lat: number;
+  speed_kn: number;
+  course_deg: number;
+  wind_kt: number | null;
+  swh_m: number | null;
+  mwp_s: number | null;
+  t_r_over_t_e: number | null;
+  c1_surf_riding: boolean;
+  c2_resonance_roll: boolean;
+}
+
+export interface SeakeepingSeriesPoint {
+  time_utc: string;
+  lon: number;
+  lat: number;
+  speed_kn: number;
+  wind_kt: number | null;
+  swh_m: number | null;
+  mwp_s: number | null;
+  t_r_over_t_e: number | null;
+  c1: boolean;
+  c2: boolean;
+  power_kw: number | null;
+}
+
+export interface SeakeepingAssessmentResponse {
+  algorithm_version: string;
+  mmsi: string;
+  timezone: string;
+  status: 'ok' | 'empty';
+  message?: string;
+  time_window: { start_time: string; end_time: string };
+  storm?: TyphoonSummary | null;
+  vessel_params?: {
+    ship_class: string;
+    loa_m: number;
+    lpp_m: number;
+    beam_m: number;
+    draught_m: number;
+    roll_period_s: number;
+    draught_source: string;
+    dims_source: string;
+  };
+  data_coverage?: {
+    evaluated_points: number;
+    valid_obs_hours: number;
+    mwd_mwp_observed_points: number;
+    mwd_mwp_coverage_pct: number;
+    mwd_mwp_source: string | null;
+    typhoon_core_wind_corrected_points: number;
+  };
+  imo_stability?: {
+    c1_surf_riding_hours: number;
+    c2_resonance_roll_hours: number;
+    total_violation_hours: number;
+    c1_trigger_points: number;
+    c2_trigger_points: number;
+    max_t_r_over_t_e: number | null;
+    in_sync_roll_zone_points: number;
+    in_param_roll_zone_points: number;
+    available: boolean;
+  };
+  speed_and_fuel?: {
+    mean_speed_loss_pct: number | null;
+    max_speed_loss_pct: number | null;
+    estimated_fuel_proxy_tons: number;
+    max_wind_kt: number | null;
+    max_swh_m: number | null;
+    fuel_model_note: string;
+  };
+  resistance_work?: {
+    status: 'ok' | 'unavailable' | 'failed';
+    scenario_id?: string;
+    total_effective_work_kwh?: number;
+    water_kwh?: number;
+    air_kwh?: number;
+    wave_kwh?: number;
+    floor_correction_kwh?: number;
+    mean_power_kw?: number;
+    max_power_kw?: number;
+    valid_points?: number;
+    domain_warnings: string[];
+    assumed_parameters?: Record<string, unknown>;
+    assumption_notice?: string;
+    message?: string;
+  };
+  risk_events: SeakeepingRiskEvent[];
+  series?: SeakeepingSeriesPoint[];
+}
+
+export interface AvoidanceStormItem {
+  storm_id: string;
+  label: string;
+  split: string;
+  start_utc: string | null;
+  end_utc: string | null;
+  hours: number | null;
+  max_bdeck_vmax_kt: number | null;
+  max_era_swh_m: number | null;
+  supports_ec52: boolean;
+}
+
+export interface AvoidanceRouteSample {
+  route_id: number;
+  is_default_od: boolean;
+  zone: string;
+  corridor_id: string;
+  path_nm: number;
+  origin: [number, number];
+  dest: [number, number];
+  label: string;
+}
+
+export interface AvoidanceRiskProfile {
+  alpha: number;
+  alpha_key: string;
+  model_id: string;
+  label: string;
+  available: boolean;
+}
+
+export interface AvoidanceScenariosResponse {
+  algorithm_version: string;
+  timezone: string;
+  total_storms: number;
+  total_routes: number;
+  default_storm_id: string | null;
+  default_route_id: number;
+  storms: AvoidanceStormItem[];
+  sample_routes: AvoidanceRouteSample[];
+  risk_profiles: AvoidanceRiskProfile[];
+}
+
+export interface AvoidanceActionStep {
+  step: number;
+  time_utc: string;
+  action_id: number;
+  action_name: string;
+  action_label_zh: string;
+  semantic: string;
+  lon: number;
+  lat: number;
+  max_wind_kt: number;
+  max_swh_m: number;
+  shelter_anch_id: number | null;
+}
+
+export interface AvoidanceTrajPoint {
+  time_utc: string;
+  lon: number;
+  lat: number;
+  wind_kt: number;
+  swh_m: number;
+  action_id: number;
+  speed_kn: number;
+}
+
+export interface AvoidanceShelterPoint {
+  anch_id: number;
+  lon: number;
+  lat: number;
+}
+
+export interface AvoidancePlanMetrics {
+  arrived: boolean;
+  total_hours: number;
+  delay_h: number;
+  total_dist_nm: number;
+  fuel_tons: number;
+  max_wind_kt: number;
+  max_swh_m: number;
+  r34_intrusion_h: number;
+  imo_violation_h: number;
+  combined_exceed_h: number;
+  wait_total_h: number;
+  sheltered_wait_h: number;
+  episodic_risk_loss: number;
+  episode_reward: number;
+  decision_ms: number;
+}
+
+export interface AvoidancePlanItem {
+  strategy_key: 'cvar_hrl' | 'standalone_dp' | 'normal_follow' | string;
+  label: string;
+  metrics: AvoidancePlanMetrics;
+  action_timeline: AvoidanceActionStep[];
+  decision_points: AvoidanceActionStep[];
+  shelters_used: AvoidanceShelterPoint[];
+  trajectory: AvoidanceTrajPoint[];
+}
+
+export interface AvoidanceTyphoonTrackPoint {
+  time_utc: string;
+  lon: number;
+  lat: number;
+  vmax_kt: number;
+  r34_max_nm: number;
+}
+
+export interface AvoidancePlanResponse {
+  algorithm_version: string;
+  timezone: string;
+  status: 'ok';
+  bbox: [number, number, number, number];
+  scenario: {
+    storm_id: string;
+    storm_label: string;
+    route_id: number | null;
+    zone: string;
+    origin: [number, number];
+    dest: [number, number];
+    depart_utc: string;
+    ref_eta_h: number;
+    total_route_nm: number;
+    forecast_source: string;
+    risk_alpha: number;
+    alpha_label: string;
+    model_id: string;
+    model_version?: string | null;
+  };
+  comparison_summary: {
+    r34_reduction_vs_normal_h: number;
+    imo_reduction_vs_normal_h: number;
+    max_swh_reduction_vs_normal_m: number;
+    risk_loss_reduction_vs_normal_pct: number;
+    r34_reduction_vs_dp_h: number;
+    extra_hours_vs_normal: number;
+    extra_fuel_vs_normal_tons: number;
+  };
+  plans: AvoidancePlanItem[];
+  typhoon_track: AvoidanceTyphoonTrackPoint[];
+  methodology_note: string;
+}
+
 export interface MapContextChip {
   type: 'plan' | 'point' | 'feature' | 'ais_vessel' | 'typhoon' | 'ais_area' | 'ais_fleet';
   label: string;
@@ -1501,4 +1793,42 @@ export type MapAction =
       storm: TyphoonSummary;
       impact_summary?: Record<string, unknown>[];
       vessels: AisVessel[];
+    }
+  | {
+      action: 'set_cleaned_track';
+      mode: 'ais';
+      clean_id?: string;
+      mmsi: string;
+      algorithm_version?: string;
+      time_window?: { start_time: string; end_time: string };
+      diagnostics: CleanTrackDiagnostics;
+      cleaned_points: CleanTrackPoint[];
+      removed_points: CleanTrackPoint[];
+    }
+  | {
+      action: 'set_spatial_typhoon_compare';
+      mode: 'ais';
+      storm: TyphoonSummary;
+      bbox: [number, number, number, number];
+      impact_detection?: TyphoonImpactDetection | null;
+      stages?: TyphoonCompareResponse['stages'];
+    }
+  | {
+      action: 'set_seakeeping_risk';
+      mode: 'ais';
+      mmsi: string;
+      time_window?: { start_time: string; end_time: string };
+      imo_stability?: SeakeepingAssessmentResponse['imo_stability'];
+      speed_and_fuel?: SeakeepingAssessmentResponse['speed_and_fuel'];
+      resistance_work?: SeakeepingAssessmentResponse['resistance_work'];
+      risk_events: SeakeepingRiskEvent[];
+    }
+  | {
+      action: 'set_typhoon_avoidance';
+      mode: 's100';
+      bbox?: [number, number, number, number];
+      scenario: AvoidancePlanResponse['scenario'];
+      comparison_summary: AvoidancePlanResponse['comparison_summary'];
+      plans: AvoidancePlanItem[];
+      typhoon_track: AvoidanceTyphoonTrackPoint[];
     };

@@ -23,10 +23,24 @@ from ..rag.retriever import HybridRetriever
 
 ToolHandler = Callable[[Any], Awaitable[Any]]
 ToolSource = Literal["native", "mcp"]
-ToolCategory = Literal["skill", "shell", "knowledge", "files", "ais", "weather", "chart", "routing", "web", "general"]
+ToolCategory = Literal[
+    "skill",
+    "shell",
+    "knowledge",
+    "files",
+    "ais",
+    "spatial",
+    "analytics",
+    "avoidance",
+    "weather",
+    "chart",
+    "routing",
+    "web",
+    "general",
+]
 
 _TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-_EVIDENCE_CATEGORIES: frozenset[str] = frozenset({"knowledge", "web", "ais", "weather"})
+_EVIDENCE_CATEGORIES: frozenset[str] = frozenset({"knowledge", "web", "ais", "spatial", "analytics", "avoidance", "weather"})
 _NON_EVIDENCE_TOOLS: frozenset[str] = frozenset(
     {"load_skill", "shell", "list_files", "read_file", "search_knowledge_documents"}
 )
@@ -35,6 +49,12 @@ _NON_EVIDENCE_TOOLS: frozenset[str] = frozenset(
 def _infer_mcp_category(name: str, server: str | None) -> ToolCategory:
     if server == "ais" or name.startswith("ais__"):
         return "ais"
+    if server == "spatial" or name.startswith("spatial__"):
+        return "spatial"
+    if server == "analytics" or name.startswith("analytics__"):
+        return "analytics"
+    if server == "avoidance" or name.startswith("avoidance__"):
+        return "avoidance"
     if server == "weather" or name.startswith("weather__"):
         return "weather"
     if server == "chart" or name.startswith("chart__"):
@@ -285,6 +305,12 @@ def tool_sources(output: Any, name: str, *, category: ToolCategory | None = None
 
     if category == "ais" or name.startswith("ais__"):
         prefix, title, src_type = "ais__", "AIS 数据库查询", "ais_database"
+    elif category == "spatial" or name.startswith("spatial__"):
+        prefix, title, src_type = "spatial__", "空间交通统计分析", "spatial_analytics"
+    elif category == "analytics" or name.startswith("analytics__"):
+        prefix, title, src_type = "analytics__", "海事科研分析引擎", "research_analytics"
+    elif category == "avoidance" or name.startswith("avoidance__"):
+        prefix, title, src_type = "avoidance__", "远海台风多策略避台规划", "typhoon_avoidance"
     elif category == "weather" or name.startswith("weather__"):
         prefix, title, src_type = "weather__", "海洋气象与台风查询", "weather_data"
     else:

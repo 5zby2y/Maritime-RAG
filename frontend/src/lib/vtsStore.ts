@@ -14,8 +14,11 @@ import type {
   AreaFlowDwellVessel,
   AreaReportResponse,
   AreaTrendResponse,
+  AvoidancePlanResponse,
+  AvoidanceScenariosResponse,
   BasemapStyle,
   BottomTrayTab,
+  CleanTrackResponse,
   ClickMode,
   DataCoverageItem,
   DecisionStatusFilter,
@@ -35,12 +38,14 @@ import type {
   PointInspectResult,
   RouteCandidate,
   RouteCandidatesResponse,
+  RouteEngineMode,
   RouteProfileResponse,
   RouteSubTab,
   SavedAnalysisSnapshot,
   SavedAreaGeometrySpec,
   SavedStudyArea,
   SavedViewport,
+  SeakeepingAssessmentResponse,
   SelectPlanResponse,
   SpatialCompareKind,
   SpatialGridCellDetailResponse,
@@ -183,6 +188,7 @@ export interface VtsState {
   mode: VtsMode;
   clickMode: ClickMode;
   activePanel: VtsPanelKey;
+  routeEngineMode: RouteEngineMode;
   routeSubTab: RouteSubTab;
   layersOn: Record<LayerToggleKey, boolean>;
   basemap: BasemapStyle;
@@ -217,6 +223,27 @@ export interface VtsState {
   selectedVesselTrackLoading: boolean;
   selectedVesselError: string;
   vesselReturnContext: VesselReturnContext | null;
+  cleanedTrackOverlay: CleanTrackResponse | null;
+  cleanedTrackLoading: boolean;
+  cleanedTrackError: string;
+  cleanedTrackVisible: boolean;
+
+  // ===== Phase 4: 单船物理耐波稳性与阻力功评估 =====
+  seakeepingData: SeakeepingAssessmentResponse | null;
+  seakeepingLoading: boolean;
+  seakeepingError: string;
+  seakeepingVisible: boolean;
+
+  // ===== Phase 5: 远海台风多策略避台规划 (CVaR-HRL + Rolling DP) =====
+  avoidanceOrigin: [number, number];
+  avoidanceDest: [number, number];
+  avoidanceScenarios: AvoidanceScenariosResponse | null;
+  avoidanceScenariosLoading: boolean;
+  avoidanceScenariosError: string;
+  avoidancePlan: AvoidancePlanResponse | null;
+  avoidanceLoading: boolean;
+  avoidanceError: string;
+  avoidanceVisible: boolean;
 
   pinnedVessels: PinnedVessel[];
   vesselGroups: VesselGroup[];
@@ -636,6 +663,7 @@ function createVtsStore() {
     mode: 'ais',
     clickMode: 'inspect',
     activePanel: 'vessels',
+    routeEngineMode: 's100',
     routeSubTab: 'own',
     layersOn: { ...initialLayers },
     basemap: 'osm',
@@ -669,6 +697,25 @@ function createVtsStore() {
     selectedVesselTrackLoading: false,
     selectedVesselError: '',
     vesselReturnContext: null,
+    cleanedTrackOverlay: null,
+    cleanedTrackLoading: false,
+    cleanedTrackError: '',
+    cleanedTrackVisible: true,
+
+    seakeepingData: null,
+    seakeepingLoading: false,
+    seakeepingError: '',
+    seakeepingVisible: true,
+
+    avoidanceOrigin: [21.3, 117.1],
+    avoidanceDest: [26.4, 121.8],
+    avoidanceScenarios: null,
+    avoidanceScenariosLoading: false,
+    avoidanceScenariosError: '',
+    avoidancePlan: null,
+    avoidanceLoading: false,
+    avoidanceError: '',
+    avoidanceVisible: true,
 
     pinnedVessels: [],
     vesselGroups: normalizeVesselGroups(persisted.vesselGroups),
@@ -845,7 +892,19 @@ function createVtsStore() {
     const meta = state.aisMeta;
     const minMs = parseUtcMs(meta?.time_range?.min_time);
     const maxMs = parseUtcMs(meta?.time_range?.max_time);
-    const hours = preset === '6h' ? 6 : preset === '48h' ? 48 : preset === '72h' ? 72 : 24;
+    if (preset === 'all' && minMs != null && maxMs != null) {
+      return { start: formatUtcString(minMs), end: formatUtcString(maxMs) };
+    }
+    const presetHours: Record<string, number> = {
+      '6h': 6,
+      '24h': 24,
+      '48h': 48,
+      '72h': 72,
+      '7d': 24 * 7,
+      '15d': 24 * 15,
+      '30d': 24 * 30,
+    };
+    const hours = presetHours[preset] ?? 24;
     const endUtc = clampUtcToDataset(atUtc);
     const startRaw = shiftUtcHours(endUtc, -hours);
     const startMs = parseUtcMs(startRaw);
@@ -1097,14 +1156,22 @@ function createVtsStore() {
             ? { panel: 'fleet' as const, page: 1 }
             : { panel: 'vessels' as const, page: state.aisListPage };
 
-    // 切船前先清空旧船详情，绝不将上一艘船的坐标/属性残留到新 MMSI 标题下
+    // 切船前先清空旧船详情及旧船专属叠加层，绝不将上一艘船的坐标/跳点/耐波风险残留到新 MMSI 标题下
     const changingShip = state.selectedVesselMmsi !== cleaned;
+    const keepCleanOverlay = state.cleanedTrackOverlay?.mmsi === cleaned;
+    const keepSeakeeping = state.seakeepingData?.mmsi === cleaned;
     patch({
       selectedVesselMmsi: cleaned,
       selectedVesselDetail: changingShip ? null : state.selectedVesselDetail,
       selectedVesselTrack: changingShip ? null : state.selectedVesselTrack,
       selectedVesselLoading: true,
       selectedVesselError: '',
+      ...(changingShip && !keepCleanOverlay
+        ? { cleanedTrackOverlay: null, cleanedTrackError: '', cleanedTrackLoading: false }
+        : {}),
+      ...(changingShip && !keepSeakeeping
+        ? { seakeepingData: null, seakeepingError: '', seakeepingLoading: false }
+        : {}),
       vesselReturnContext: nextReturn,
       ...(opts?.openPanel !== false ? { activePanel: 'vessels', mode: 'ais' } : {}),
     });
@@ -2058,7 +2125,7 @@ function createVtsStore() {
     try {
       const res = await apiGet<AreaTrendResponse>(`/api/vts/spatial/area/trend?${qs.toString()}`, {
         signal: controller.signal,
-        timeoutMs: 35000,
+        timeoutMs: 65000,
       });
       if (seq !== areaTrendSeq) return;
       patch({
@@ -2077,7 +2144,64 @@ function createVtsStore() {
   }
 
   function setAreaTrendBucket(bucket: 'hour' | 'day') {
+    const sMs = parseUtcMs(state.aisWindowStart);
+    const eMs = parseUtcMs(state.aisWindowEnd);
+    const spanH = sMs != null && eMs != null ? (eMs - sMs) / 3600_000 : 24;
+
+    if (bucket === 'day' && spanH <= 48) {
+      // 当前只有 1~2 天时切换到“按天”，自动扩展至近 7 天，避免仅出现 1~2 根柱子
+      const anchor = state.aisAtTime || state.aisMeta?.time_range?.max_time || '';
+      if (anchor) {
+        const { start, end } = computeWindowAround(anchor, '7d');
+        invalidateVesselCompare();
+        patch({
+          aisWindowPreset: '7d',
+          aisWindowStart: start,
+          aisWindowEnd: end,
+          aisPlaybackPlaying: false,
+          areaTrendBucket: 'day',
+          toast: '已自动扩展至近 7 天以展示按天趋势',
+        });
+        refreshPeriodLinkedViews({ start, end, includePeriodTyphoonScreen: true });
+        return;
+      }
+    }
+    if (bucket === 'hour' && spanH > 24 * 7) {
+      // 超过 7 天时切回“按小时”自动收窄到近 3 天，避免柱体过密且查询缓慢
+      const anchor = state.aisAtTime || state.aisMeta?.time_range?.max_time || '';
+      if (anchor) {
+        const { start, end } = computeWindowAround(anchor, '72h');
+        invalidateVesselCompare();
+        patch({
+          aisWindowPreset: '72h',
+          aisWindowStart: start,
+          aisWindowEnd: end,
+          aisPlaybackPlaying: false,
+          areaTrendBucket: 'hour',
+          toast: '已切换为近 3 天按小时明细，避免柱体过密',
+        });
+        refreshPeriodLinkedViews({ start, end, includePeriodTyphoonScreen: true });
+        return;
+      }
+    }
     void fetchAreaTrend({ bucket, openTray: true });
+  }
+
+  function setAreaTrendRange(preset: TrackWindowPreset) {
+    const anchor = state.aisAtTime || state.aisMeta?.time_range?.max_time || '';
+    if (!anchor) return;
+    const { start, end } = computeWindowAround(anchor, preset);
+    const autoBucket: 'hour' | 'day' =
+      preset === '7d' || preset === '15d' || preset === '30d' || preset === 'all' ? 'day' : 'hour';
+    invalidateVesselCompare();
+    patch({
+      aisWindowPreset: preset,
+      aisWindowStart: start,
+      aisWindowEnd: end,
+      aisPlaybackPlaying: false,
+      areaTrendBucket: autoBucket,
+    });
+    refreshPeriodLinkedViews({ start, end, includePeriodTyphoonScreen: true });
   }
 
   // ===== Round 3B C10-C11: 区域进出统计与停留分析 =====
@@ -2907,7 +3031,9 @@ function createVtsStore() {
     }
     if (opts?.includeSpatial !== false) {
       if (state.spatialGridVisible) void fetchSpatialGrid({ silent: true });
-      if (state.areaTrendData) void fetchAreaTrend({ openTray: false, silent: true });
+      if (state.areaTrendData || state.bottomTrayTab === 'trend') {
+        void fetchAreaTrend({ openTray: false, silent: true });
+      }
     }
   }
 
@@ -2991,6 +3117,8 @@ function createVtsStore() {
     const curMs = parseUtcMs(state.aisAtTime);
     const nextAt = curMs != null && curMs >= sMs && curMs <= eMs ? state.aisAtTime : end;
     const nextAtMs = parseUtcMs(nextAt);
+    const spanH = (eMs - sMs) / 3600_000;
+    const autoBucket: 'hour' | 'day' = spanH > 72 ? 'day' : 'hour';
     invalidateVesselCompare();
     patch({
       aisWindowPreset: 'custom',
@@ -2998,6 +3126,7 @@ function createVtsStore() {
       aisWindowEnd: end,
       aisAtTime: nextAt,
       aisPlaybackPlaying: false,
+      areaTrendBucket: autoBucket,
     });
     schedulePersist();
     void fetchAisSnapshot({ page: 1 });
@@ -3246,7 +3375,323 @@ function createVtsStore() {
           patch({ toast: `已加载台风 ${action.storm.name} 及受影响船舶筛查` });
         }
       }
+      return;
     }
+
+    if (action.action === 'set_cleaned_track') {
+      const coords = [
+        ...action.cleaned_points.map((p) => [p.lon, p.lat] as [number, number]),
+        ...action.removed_points.map((p) => [p.lon, p.lat] as [number, number]),
+      ];
+      const bounds = boundsOfCoords(coords);
+      const overlay: CleanTrackResponse = {
+        clean_id: action.clean_id || `cln_${action.mmsi}`,
+        algorithm_version: action.algorithm_version || 'universal_ais_jump_cleaner_v1',
+        mmsi: action.mmsi,
+        timezone: 'UTC',
+        raw_preserved: true,
+        time_window: action.time_window || { start_time: state.aisWindowStart, end_time: state.aisWindowEnd },
+        diagnostics: action.diagnostics,
+        cleaned_points: action.cleaned_points,
+        removed_points: action.removed_points,
+        total_removed_points: action.diagnostics?.removed_count ?? action.removed_points.length,
+      };
+      patch({
+        mode: 'ais',
+        activePanel: 'vessels',
+        selectedVesselMmsi: action.mmsi,
+        cleanedTrackOverlay: overlay,
+        cleanedTrackVisible: true,
+        cleanedTrackLoading: false,
+        cleanedTrackError: '',
+        ...(bounds ? { flyTo: nextFly({ bounds }) } : {}),
+        ...(silentToast
+          ? {}
+          : {
+              toast: `已叠加船舶 ${action.mmsi} 的非破坏性跳点清洗轨迹（剔除 ${overlay.diagnostics.removed_count} 个跳点，原始轨迹已保留）`,
+            }),
+      });
+      void selectVessel(action.mmsi, { keepReturnContext: true, openPanel: false });
+      return;
+    }
+
+    if (action.action === 'set_spatial_typhoon_compare') {
+      patch({
+        mode: 'ais',
+        activePanel: 'area',
+        areaSubTab: 'compare',
+        compareKind: 'typhoon',
+        ...(action.bbox ? { flyTo: nextFly({ bounds: action.bbox }) } : {}),
+        ...(silentToast
+          ? {}
+          : { toast: `已定位至台风 ${action.storm?.name || ''} 空间对比海域` }),
+      });
+      return;
+    }
+
+    if (action.action === 'set_seakeeping_risk') {
+      const coords = (action.risk_events || []).map((e) => [e.lon, e.lat] as [number, number]);
+      const bounds = boundsOfCoords(coords);
+      const assessed: SeakeepingAssessmentResponse = {
+        algorithm_version: 'seakeeping_physics_v1',
+        mmsi: action.mmsi,
+        timezone: 'UTC',
+        status: 'ok',
+        time_window: action.time_window || { start_time: state.aisWindowStart, end_time: state.aisWindowEnd },
+        imo_stability: action.imo_stability,
+        speed_and_fuel: action.speed_and_fuel,
+        resistance_work: action.resistance_work,
+        risk_events: action.risk_events || [],
+      };
+      patch({
+        mode: 'ais',
+        activePanel: 'vessels',
+        selectedVesselMmsi: action.mmsi,
+        seakeepingData: assessed,
+        seakeepingVisible: true,
+        seakeepingLoading: false,
+        seakeepingError: '',
+        ...(bounds ? { flyTo: nextFly({ bounds }) } : {}),
+        ...(silentToast
+          ? {}
+          : {
+              toast: `已加载船舶 ${action.mmsi} 的耐波稳性与阻力评估（高风险事件 ${assessed.risk_events.length} 处）`,
+            }),
+      });
+      void selectVessel(action.mmsi, { keepReturnContext: true, openPanel: false });
+      return;
+    }
+
+    if (action.action === 'set_typhoon_avoidance') {
+      const planRes: AvoidancePlanResponse = {
+        algorithm_version: 'cvar_hrl_dp_avoidance_v1',
+        timezone: 'UTC',
+        status: 'ok',
+        bbox: action.bbox || [114, 18, 127, 29],
+        scenario: action.scenario,
+        comparison_summary: action.comparison_summary,
+        plans: action.plans || [],
+        typhoon_track: action.typhoon_track || [],
+        methodology_note: '在线决策严格因果隔离（仅使用 t <= t_now 的预报），风险基于 ERA5 再分析与最佳路径评估。',
+      };
+      patch({
+        activePanel: 'route',
+        routeEngineMode: 'avoidance',
+        avoidancePlan: planRes,
+        avoidanceVisible: true,
+        avoidanceLoading: false,
+        avoidanceError: '',
+        ...(planRes.bbox ? { flyTo: nextFly({ bounds: planRes.bbox }) } : {}),
+        ...(silentToast
+          ? {}
+          : {
+              toast: `已叠加台风 ${action.scenario.storm_label} 远海避台三方案（CVaR-HRL / Rolling DP / 原航线）`,
+            }),
+      });
+    }
+  }
+
+  let cleanTrackSeq = 0;
+
+  async function runCleanVesselTrack(mmsiInput?: string) {
+    const mmsi = (mmsiInput || state.selectedVesselMmsi || '').trim();
+    if (!mmsi) return;
+    const seq = ++cleanTrackSeq;
+    patch({ cleanedTrackLoading: true, cleanedTrackError: '' });
+    const qs = new URLSearchParams({
+      mmsi,
+      max_points: '1500',
+    });
+    if (state.aisWindowStart) qs.set('start_time', state.aisWindowStart);
+    if (state.aisWindowEnd) qs.set('end_time', state.aisWindowEnd);
+    try {
+      const res = await apiGet<CleanTrackResponse>(`/api/vts/analytics/clean-track?${qs.toString()}`, {
+        timeoutMs: 30000,
+      });
+      if (seq !== cleanTrackSeq) return;
+      patch({
+        cleanedTrackOverlay: res,
+        cleanedTrackVisible: true,
+        cleanedTrackLoading: false,
+        cleanedTrackError: '',
+        toast:
+          res.diagnostics.removed_count > 0
+            ? `清洗完成：原始 ${res.diagnostics.raw_point_count} 点 → 清洗后 ${res.diagnostics.cleaned_point_count} 点（剔除 ${res.diagnostics.removed_count} 跳点，原轨已保留）`
+            : `清洗完成：当前时段 ${res.diagnostics.raw_point_count} 点未检出异常跳点（${res.diagnostics.screen_reason}）`,
+      });
+    } catch (error) {
+      if (seq !== cleanTrackSeq) return;
+      patch({
+        cleanedTrackLoading: false,
+        cleanedTrackError: errMsg(error, '单船 AIS 跳点清洗失败'),
+      });
+    }
+  }
+
+  function setCleanedTrackVisible(cleanedTrackVisible: boolean) {
+    patch({ cleanedTrackVisible });
+  }
+
+  function clearCleanedTrack() {
+    patch({ cleanedTrackOverlay: null, cleanedTrackError: '', cleanedTrackLoading: false });
+  }
+
+  let seakeepingSeq = 0;
+
+  async function runSeakeepingAssessment(
+    mmsiInput?: string,
+    opts?: { storm?: string; loa_m?: number; beam_m?: number; draught_m?: number; roll_period_s?: number },
+  ) {
+    const mmsi = (mmsiInput || state.selectedVesselMmsi || '').trim();
+    if (!mmsi) return;
+    const seq = ++seakeepingSeq;
+    patch({ seakeepingLoading: true, seakeepingError: '' });
+    const qs = new URLSearchParams({
+      mmsi,
+      gap_minutes: String(state.aisGapMinutes),
+    });
+    if (state.aisWindowStart) qs.set('start_time', state.aisWindowStart);
+    if (state.aisWindowEnd) qs.set('end_time', state.aisWindowEnd);
+    const stormParam = opts?.storm ?? state.selectedTyphoon?.sid ?? state.selectedTyphoon?.name ?? '';
+    if (stormParam) qs.set('storm', stormParam);
+    if (opts?.loa_m != null) qs.set('loa_m', String(opts.loa_m));
+    if (opts?.beam_m != null) qs.set('beam_m', String(opts.beam_m));
+    if (opts?.draught_m != null) qs.set('draught_m', String(opts.draught_m));
+    if (opts?.roll_period_s != null) qs.set('roll_period_s', String(opts.roll_period_s));
+    try {
+      const res = await apiGet<SeakeepingAssessmentResponse>(`/api/vts/analytics/seakeeping?${qs.toString()}`, {
+        timeoutMs: 45000,
+      });
+      if (seq !== seakeepingSeq) return;
+      patch({
+        seakeepingData: res,
+        seakeepingVisible: true,
+        seakeepingLoading: false,
+        seakeepingError: '',
+        toast:
+          res.status === 'ok'
+            ? `耐波与阻力评估完成：IMO 超限 ${res.imo_stability?.total_violation_hours ?? 0}h · 高风险事件 ${res.risk_events.length} 处`
+            : res.message || '当前时段暂无可用航迹点',
+      });
+    } catch (error) {
+      if (seq !== seakeepingSeq) return;
+      patch({
+        seakeepingLoading: false,
+        seakeepingError: errMsg(error, '单船耐波稳性与阻力评估失败'),
+      });
+    }
+  }
+
+  function setSeakeepingVisible(seakeepingVisible: boolean) {
+    patch({ seakeepingVisible });
+  }
+
+  function clearSeakeeping() {
+    patch({ seakeepingData: null, seakeepingError: '', seakeepingLoading: false });
+  }
+
+  function setRouteEngineMode(routeEngineMode: RouteEngineMode) {
+    patch({
+      routeEngineMode,
+      ...(routeEngineMode === 'avoidance' && !state.avoidancePlan
+        ? { flyTo: nextFly({ bounds: [113.5, 17.5, 127.0, 28.0] }) }
+        : {}),
+    });
+    if (routeEngineMode === 'avoidance' && !state.avoidanceScenarios && !state.avoidanceScenariosLoading) {
+      void loadAvoidanceScenarios();
+    }
+  }
+
+  function setAvoidanceOrigin(avoidanceOrigin: [number, number]) {
+    patch({
+      avoidanceOrigin,
+      clickMode: 'inspect',
+      toast: `已设置远海避台起航点：${avoidanceOrigin[0].toFixed(3)}°N, ${avoidanceOrigin[1].toFixed(3)}°E`,
+    });
+  }
+
+  function setAvoidanceDest(avoidanceDest: [number, number]) {
+    patch({
+      avoidanceDest,
+      clickMode: 'inspect',
+      toast: `已设置远海避台目的港：${avoidanceDest[0].toFixed(3)}°N, ${avoidanceDest[1].toFixed(3)}°E`,
+    });
+  }
+
+  function swapAvoidanceDirection() {
+    patch({
+      avoidanceOrigin: state.avoidanceDest,
+      avoidanceDest: state.avoidanceOrigin,
+      toast: '已互换远海避台起航点与目的港',
+    });
+  }
+
+  function flyToOffshoreAvoidance() {
+    patch({ flyTo: nextFly({ bounds: [113.0, 16.5, 128.0, 28.5] }) });
+  }
+
+  async function loadAvoidanceScenarios() {
+    patch({ avoidanceScenariosLoading: true, avoidanceScenariosError: '' });
+    try {
+      const res = await apiGet<AvoidanceScenariosResponse>('/api/vts/avoidance/scenarios', {
+        timeoutMs: 20000,
+      });
+      patch({
+        avoidanceScenarios: res,
+        avoidanceScenariosLoading: false,
+        avoidanceScenariosError: '',
+      });
+    } catch (error) {
+      patch({
+        avoidanceScenariosLoading: false,
+        avoidanceScenariosError: errMsg(error, '加载远海避台场景目录失败'),
+      });
+    }
+  }
+
+  let avoidanceSeq = 0;
+
+  async function runTyphoonAvoidancePlan(params: {
+    storm_id: string;
+    route_id?: number | null;
+    origin_lon?: number | null;
+    origin_lat?: number | null;
+    dest_lon?: number | null;
+    dest_lat?: number | null;
+    depart_time_utc?: string | null;
+    risk_alpha: number;
+    forecast_source: 'adeck' | 'ec52';
+  }) {
+    const seq = ++avoidanceSeq;
+    patch({ avoidanceLoading: true, avoidanceError: '' });
+    try {
+      const res = await api<AvoidancePlanResponse>('/api/vts/avoidance/plan', params, {
+        timeoutMs: 90000,
+      });
+      if (seq !== avoidanceSeq) return;
+      patch({
+        avoidancePlan: res,
+        avoidanceVisible: true,
+        avoidanceLoading: false,
+        avoidanceError: '',
+        ...(res.bbox ? { flyTo: nextFly({ bounds: res.bbox }) } : {}),
+        toast: `远海避台推演完成：CVaR-HRL 综合风险降低 ${res.comparison_summary.risk_loss_reduction_vs_normal_pct}%（R34 减少 ${res.comparison_summary.r34_reduction_vs_normal_h}h）`,
+      });
+    } catch (error) {
+      if (seq !== avoidanceSeq) return;
+      patch({
+        avoidanceLoading: false,
+        avoidanceError: errMsg(error, '远海台风多策略避台推演失败'),
+      });
+    }
+  }
+
+  function setAvoidanceVisible(avoidanceVisible: boolean) {
+    patch({ avoidanceVisible });
+  }
+
+  function clearAvoidancePlan() {
+    patch({ avoidancePlan: null, avoidanceError: '', avoidanceLoading: false });
   }
 
   function replayTurnOverlays(turns: Answer[]) {
@@ -3273,14 +3718,30 @@ function createVtsStore() {
           shown.find((c) => c.strategy === 'channel_conservative' && c.metrics.compliant) ||
           shown.find((c) => c.metrics.compliant) ||
           shown[0];
+        const rp = preferred?.request_params;
         const nextOwn: OwnShipState = {
           ...state.ownShip,
-          position: preferred?.waypoints[0] || state.ownShip.position,
-          destination: preferred?.waypoints[preferred.waypoints.length - 1] || state.ownShip.destination,
+          position: rp?.start || preferred?.waypoints[0] || state.ownShip.position,
+          destination:
+            rp?.goal ||
+            preferred?.waypoints[preferred.waypoints.length - 1] ||
+            state.ownShip.destination,
+          draftM: rp?.draft_m != null ? String(rp.draft_m) : state.ownShip.draftM,
+          tideM: rp?.tide_m != null ? String(rp.tide_m) : state.ownShip.tideM,
+          safetyMarginM:
+            rp?.safety_margin_m != null ? String(rp.safety_margin_m) : state.ownShip.safetyMarginM,
         };
         patch({
           ownShip: nextOwn,
           plans: shown,
+          plansScenarioVersion: state.scenarioVersion,
+          scenarioDirtyNote: '',
+          ...(Array.isArray(rp?.dynamic_targets)
+            ? { targetShips: normalizeIncomingTargets(rp.dynamic_targets) }
+            : {}),
+          ...(Array.isArray(rp?.no_go_zones)
+            ? { noGoZones: normalizeIncomingNoGoZones(rp.no_go_zones) }
+            : {}),
           showEndpoints: true,
           selectedPlanId: preferred?.plan_id || '',
           planError: '',
@@ -4393,6 +4854,7 @@ function createVtsStore() {
     snapshot: () => state,
     patch,
     setActivePanel,
+    setRouteEngineMode,
     setRouteSubTab,
     setBasemap,
     sendMapCommand: (kind: MapCommand['kind']) => patch({ mapCommand: { nonce: ++cmdNonce, kind } }),
@@ -4497,6 +4959,7 @@ function createVtsStore() {
     clearSelectedGridCell,
     fetchAreaTrend,
     setAreaTrendBucket,
+    setAreaTrendRange,
     fetchAreaFlowDwell,
     exportAreaFlowDwell,
     generateAreaReport,
@@ -4730,6 +5193,20 @@ function createVtsStore() {
     restoreTyphoonKeyMoment,
     loadVesselExposure,
     runVesselExposureCompare,
+    runCleanVesselTrack,
+    setCleanedTrackVisible,
+    clearCleanedTrack,
+    runSeakeepingAssessment,
+    setSeakeepingVisible,
+    clearSeakeeping,
+    loadAvoidanceScenarios,
+    runTyphoonAvoidancePlan,
+    setAvoidanceOrigin,
+    setAvoidanceDest,
+    swapAvoidanceDirection,
+    flyToOffshoreAvoidance,
+    setAvoidanceVisible,
+    clearAvoidancePlan,
     clearVesselCompare: () => patch({ vesselCompare: null, vesselCompareError: '' }),
     setTrackHoverTimeUtc: (trackHoverTimeUtc: string | null) => patch({ trackHoverTimeUtc }),
     setWeatherField,

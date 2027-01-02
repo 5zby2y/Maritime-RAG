@@ -20,6 +20,10 @@ DATA_DIR = PROJECT_ROOT / "data"                           # 项目数据根目�
 DEFAULT_AIS_DATA_DIR = DATA_DIR / "ais"                    # 默认 AIS Parquet 数据目录
 DEFAULT_WEATHER_DATA_DIR = DATA_DIR / "weather"            # 默认海洋气象（ERA5）与台风数据目录
 DEFAULT_CHART_DATA_DIR = DATA_DIR / "chart"                # 默认 IHO S-100 电子海图数据目录（s101/s102）
+DEFAULT_RESEARCH_BEHAVIOR_CONFIG_DIR = Path(r"E:\pythonCode\wang_suggestion\1015\stage3\configs")
+DEFAULT_RESEARCH_ERA5_WAVE_EXTRA_DIR = Path(r"E:\pythonCode\wang_suggestion\next\data\era5")
+DEFAULT_RESEARCH_HRL_CACHE_DIR = Path(r"E:\pythonCode\wang_suggestion\next\data\cache")
+DEFAULT_RESEARCH_HRL_CHECKPOINT_DIR = Path(r"E:\pythonCode\wang_suggestion\next\results\checkpoints")
 DEFAULT_OPENS100_BRIDGE_BIN = (
     PROJECT_ROOT / "native" / "opens100_bridge" / "build" / "opens100_bridge.exe"
 )
@@ -50,6 +54,10 @@ class Settings(BaseSettings):
     ais_data_dir: Path = DEFAULT_AIS_DATA_DIR
     weather_data_dir: Path = DEFAULT_WEATHER_DATA_DIR
     chart_data_dir: Path = DEFAULT_CHART_DATA_DIR
+    research_behavior_config_dir: Path = DEFAULT_RESEARCH_BEHAVIOR_CONFIG_DIR
+    research_era5_wave_extra_dir: Path = DEFAULT_RESEARCH_ERA5_WAVE_EXTRA_DIR
+    research_hrl_cache_dir: Path = DEFAULT_RESEARCH_HRL_CACHE_DIR
+    research_hrl_checkpoint_dir: Path = DEFAULT_RESEARCH_HRL_CHECKPOINT_DIR
     opens100_bridge_bin: Path = DEFAULT_OPENS100_BRIDGE_BIN
     opens100_fc_path: Path = DEFAULT_OPENS100_FC_PATH
 

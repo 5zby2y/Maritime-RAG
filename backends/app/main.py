@@ -14,6 +14,7 @@ from fastapi import FastAPI
 from observability import flush_traces
 
 from .agent.runtime import AgentRuntime
+from .algorithms.registry import build_default_model_registry
 from .client.web_client import WebClient
 from .config.container import AppContainer
 from .config.logging import configure_logging
@@ -28,7 +29,10 @@ from .repository.file_storage import LocalFileStorage
 from .repository.plan_store import PlanStore
 from .repository.postgres_repo import DatabaseConfig
 from .repository.session_repo import SessionRepository
+from .repository.spatial_repo import SpatialRepository
 from .repository.weather_repo import WeatherRepository
+from .service.analytics_service import AnalyticsService
+from .service.avoidance_service import TyphoonAvoidanceService
 from .service.chat_service import ChatService
 from .service.knowledge_service import KnowledgeService
 from .service.routing_service import RoutingService
@@ -57,6 +61,12 @@ def build_container(settings: Settings | None = None) -> AppContainer:
         opens100_fc_path=cfg.opens100_fc_path,
     )
     plan_store = PlanStore()
+    ais_repo = AISRepository(cfg.ais_data_dir)
+    spatial_repo = SpatialRepository(ais_repo)
+    weather_repo = WeatherRepository(cfg.weather_data_dir, ais_data_dir=cfg.ais_data_dir)
+    model_registry = build_default_model_registry(cfg)
+    analytics_service = AnalyticsService(ais_repo, model_registry, weather_repo=weather_repo)
+    avoidance_service = TyphoonAvoidanceService(cfg, model_registry)
     return AppContainer(
         settings=cfg,
         agent_runtime=runtime,
@@ -65,10 +75,14 @@ def build_container(settings: Settings | None = None) -> AppContainer:
         knowledge_service=KnowledgeService(
             settings=cfg, retriever=retriever, file_storage=files, db_config=db_config,
         ),
-        ais_repo=AISRepository(cfg.ais_data_dir),
-        weather_repo=WeatherRepository(cfg.weather_data_dir, ais_data_dir=cfg.ais_data_dir),
+        ais_repo=ais_repo,
+        spatial_repo=spatial_repo,
+        weather_repo=weather_repo,
         chart_repo=chart_repo,
         routing_service=RoutingService(chart_repo, plan_store=plan_store),
+        model_registry=model_registry,
+        analytics_service=analytics_service,
+        avoidance_service=avoidance_service,
         web_client=WebClient(cfg),
     )
 
@@ -109,10 +123,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     api = FastAPI(title="Maritime RAG API", version="3.6.0", lifespan=lifespan)
     # 将依赖容器挂到 app.state 自定义属性，供各接口 Controller 按请求取用
     api.state.container = container
-    # 挂载 AIS / 气象 / 电子海图 / 路径规划 / 联网 5 个 MCP 子应用，并保存映射供 lifespan 启动与日志打印
+    # 挂载 AIS / 空间分析 / 科研分析 / 远海避台 / 气象 / 电子海图 / 路径规划 / 联网 MCP 子应用
     api.state.mounted_mcp = mount_mcp_servers(
-        api, ais_repo=container.ais_repo, weather_repo=container.weather_repo,
-        chart_repo=container.chart_repo, routing_service=container.routing_service,
+        api,
+        ais_repo=container.ais_repo,
+        spatial_repo=container.spatial_repo,
+        analytics_service=container.analytics_service,
+        avoidance_service=container.avoidance_service,
+        weather_repo=container.weather_repo,
+        chart_repo=container.chart_repo,
+        routing_service=container.routing_service,
         web_client=container.web_client,
     )
     # 注册 CORS 跨域与浏览器来源保护中间件

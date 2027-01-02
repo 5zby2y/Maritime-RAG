@@ -364,6 +364,8 @@ export default function VtsMapCanvas({ state, onChartMeta, onAskNow }: Props) {
     const gapSrc = map.getSource('vts-ais-gaps') as GeoJSONSource | undefined;
     const arrowSrc = map.getSource('vts-ais-arrows') as GeoJSONSource | undefined;
     const liveSrc = map.getSource('vts-ais-live') as GeoJSONSource | undefined;
+    const cleanedTrackSrc = map.getSource('vts-ais-cleaned-track') as GeoJSONSource | undefined;
+    const removedJumpsSrc = map.getSource('vts-ais-removed-jumps') as GeoJSONSource | undefined;
     if (!trackSrc || !gapSrc || !arrowSrc || !liveSrc) return;
 
     interface RenderTrack {
@@ -536,6 +538,37 @@ export default function VtsMapCanvas({ state, onChartMeta, onAskNow }: Props) {
     arrowSrc.setData({ type: 'FeatureCollection', features: arrowFeats });
     liveSrc.setData({ type: 'FeatureCollection', features: liveFeats });
 
+    if (cleanedTrackSrc && removedJumpsSrc) {
+      const ov = state.cleanedTrackVisible ? state.cleanedTrackOverlay : null;
+      const clFeats: GeoJSON.Feature[] = [];
+      const rmFeats: GeoJSON.Feature[] = [];
+      if (ov && ov.cleaned_points.length >= 2) {
+        clFeats.push({
+          type: 'Feature',
+          properties: { mmsi: ov.mmsi, clean_id: ov.clean_id },
+          geometry: {
+            type: 'LineString',
+            coordinates: ov.cleaned_points.map((p) => [p.lon, p.lat]),
+          },
+        });
+      }
+      if (ov && ov.removed_points.length > 0) {
+        for (const jp of ov.removed_points) {
+          rmFeats.push({
+            type: 'Feature',
+            properties: {
+              mmsi: ov.mmsi,
+              updatetime: jp.updatetime,
+              speed: jp.speed ?? null,
+            },
+            geometry: { type: 'Point', coordinates: [jp.lon, jp.lat] },
+          });
+        }
+      }
+      cleanedTrackSrc.setData({ type: 'FeatureCollection', features: clFeats });
+      removedJumpsSrc.setData({ type: 'FeatureCollection', features: rmFeats });
+    }
+
     if (followTargetCoord && state.aisPlaybackPlaying) {
       map.easeTo({ center: followTargetCoord, duration: 220 });
     }
@@ -547,6 +580,173 @@ export default function VtsMapCanvas({ state, onChartMeta, onAskNow }: Props) {
     state.aisAtTime,
     state.followMmsi,
     state.aisPlaybackPlaying,
+    state.cleanedTrackOverlay,
+    state.cleanedTrackVisible,
+  ]);
+
+  // =========================================================================
+  // 2B. Phase 4: IMO 耐波稳性风险事件点叠加层（C1 骑浪 / C2 共振横摇）
+  // =========================================================================
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapReadyRef.current) return;
+    const src = map.getSource('vts-seakeeping-risk') as GeoJSONSource | undefined;
+    if (!src) return;
+    const data = state.seakeepingVisible ? state.seakeepingData : null;
+    if (!data || data.status !== 'ok' || !data.risk_events?.length) {
+      src.setData(emptyFC());
+      return;
+    }
+    const feats: GeoJSON.Feature[] = data.risk_events.map((ev) => ({
+      type: 'Feature',
+      properties: {
+        mmsi: data.mmsi,
+        time_utc: ev.time_utc,
+        kind:
+          ev.c1_surf_riding && ev.c2_resonance_roll
+            ? 'both'
+            : ev.c1_surf_riding
+              ? 'c1'
+              : 'c2',
+        color:
+          ev.c1_surf_riding && ev.c2_resonance_roll
+            ? '#dc2626'
+            : ev.c1_surf_riding
+              ? '#d97706'
+              : '#9333ea',
+        swh_m: ev.swh_m ?? null,
+        t_r_over_t_e: ev.t_r_over_t_e ?? null,
+      },
+      geometry: { type: 'Point', coordinates: [ev.lon, ev.lat] },
+    }));
+    src.setData({ type: 'FeatureCollection', features: feats });
+  }, [state.seakeepingData, state.seakeepingVisible]);
+
+  // =========================================================================
+  // 2C. Phase 5: 远海台风多策略避台三方案路线 + 策略切换节点 + 避风锚地 + 台风路径
+  // =========================================================================
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapReadyRef.current) return;
+    const tySrc = map.getSource('vts-avoidance-typhoon') as GeoJSONSource | undefined;
+    const routeSrc = map.getSource('vts-avoidance-routes') as GeoJSONSource | undefined;
+    const ptSrc = map.getSource('vts-avoidance-points') as GeoJSONSource | undefined;
+    if (!tySrc || !routeSrc || !ptSrc) return;
+
+    const planRes = state.avoidanceVisible ? state.avoidancePlan : null;
+    const showDraftPins = state.activePanel === 'route' && state.routeEngineMode === 'avoidance';
+    if (!planRes || !planRes.plans?.length) {
+      tySrc.setData(emptyFC());
+      if (showDraftPins) {
+        const oCoord: [number, number] = [state.avoidanceOrigin[1], state.avoidanceOrigin[0]];
+        const dCoord: [number, number] = [state.avoidanceDest[1], state.avoidanceDest[0]];
+        routeSrc.setData({
+          type: 'FeatureCollection',
+          features: [
+            {
+              type: 'Feature',
+              properties: { strategy_key: 'normal_follow', label: '待规划直连参考' },
+              geometry: { type: 'LineString', coordinates: [oCoord, dCoord] },
+            },
+          ],
+        });
+        ptSrc.setData({
+          type: 'FeatureCollection',
+          features: [
+            { type: 'Feature', properties: { kind: 'origin', label: '起航点' }, geometry: { type: 'Point', coordinates: oCoord } },
+            { type: 'Feature', properties: { kind: 'dest', label: '目的港' }, geometry: { type: 'Point', coordinates: dCoord } },
+          ],
+        });
+      } else {
+        routeSrc.setData(emptyFC());
+        ptSrc.setData(emptyFC());
+      }
+      return;
+    }
+
+    const tyFeats: GeoJSON.Feature[] = [];
+    if (planRes.typhoon_track.length >= 2) {
+      tyFeats.push({
+        type: 'Feature',
+        properties: { kind: 'line' },
+        geometry: {
+          type: 'LineString',
+          coordinates: planRes.typhoon_track.map((p) => [p.lon, p.lat]),
+        },
+      });
+    }
+    for (const tp of planRes.typhoon_track) {
+      tyFeats.push({
+        type: 'Feature',
+        properties: { kind: 'pt', vmax_kt: tp.vmax_kt, time_utc: tp.time_utc },
+        geometry: { type: 'Point', coordinates: [tp.lon, tp.lat] },
+      });
+    }
+
+    const routeFeats: GeoJSON.Feature[] = [];
+    const ptFeats: GeoJSON.Feature[] = [];
+
+    for (const pl of planRes.plans) {
+      if (pl.trajectory.length >= 2) {
+        routeFeats.push({
+          type: 'Feature',
+          properties: {
+            strategy_key: pl.strategy_key,
+            label: pl.label,
+          },
+          geometry: {
+            type: 'LineString',
+            coordinates: pl.trajectory.map((p) => [p.lon, p.lat]),
+          },
+        });
+      }
+      if (pl.strategy_key === 'cvar_hrl') {
+        for (const dp of pl.decision_points) {
+          ptFeats.push({
+            type: 'Feature',
+            properties: {
+              kind: 'decision',
+              label: dp.action_label_zh,
+              time_utc: dp.time_utc,
+            },
+            geometry: { type: 'Point', coordinates: [dp.lon, dp.lat] },
+          });
+        }
+        for (const sh of pl.shelters_used) {
+          ptFeats.push({
+            type: 'Feature',
+            properties: {
+              kind: 'shelter',
+              label: `避风锚地 #${sh.anch_id}`,
+            },
+            geometry: { type: 'Point', coordinates: [sh.lon, sh.lat] },
+          });
+        }
+      }
+    }
+
+    // 标出起终点
+    ptFeats.push({
+      type: 'Feature',
+      properties: { kind: 'origin', label: '起航点' },
+      geometry: { type: 'Point', coordinates: planRes.scenario.origin },
+    });
+    ptFeats.push({
+      type: 'Feature',
+      properties: { kind: 'dest', label: '目的港' },
+      geometry: { type: 'Point', coordinates: planRes.scenario.dest },
+    });
+
+    tySrc.setData({ type: 'FeatureCollection', features: tyFeats });
+    routeSrc.setData({ type: 'FeatureCollection', features: routeFeats });
+    ptSrc.setData({ type: 'FeatureCollection', features: ptFeats });
+  }, [
+    state.avoidancePlan,
+    state.avoidanceVisible,
+    state.activePanel,
+    state.routeEngineMode,
+    state.avoidanceOrigin,
+    state.avoidanceDest,
   ]);
 
   // =========================================================================
@@ -1478,6 +1678,12 @@ export default function VtsMapCanvas({ state, onChartMeta, onAskNow }: Props) {
         'vts-typhoon-dist-link',
         'vts-ais-gaps',
         'vts-ais-track',
+        'vts-ais-cleaned-track',
+        'vts-ais-removed-jumps',
+        'vts-seakeeping-risk',
+        'vts-avoidance-typhoon',
+        'vts-avoidance-routes',
+        'vts-avoidance-points',
         'vts-ais-arrows',
         'vts-ais-vessels',
         'vts-ais-clusters',
@@ -1849,6 +2055,140 @@ export default function VtsMapCanvas({ state, onChartMeta, onAskNow }: Props) {
           'line-color': ['get', 'color'],
           'line-width': ['coalesce', ['get', 'width'], 3.2],
           'line-opacity': 0.95,
+        },
+      });
+      map.addLayer({
+        id: 'vts-ais-cleaned-track-line',
+        type: 'line',
+        source: 'vts-ais-cleaned-track',
+        layout: { 'line-cap': 'round', 'line-join': 'round' },
+        paint: {
+          'line-color': '#10b981',
+          'line-width': 3.0,
+          'line-dasharray': [4, 2],
+          'line-opacity': 0.95,
+        },
+      });
+      map.addLayer({
+        id: 'vts-ais-removed-jumps-circle',
+        type: 'circle',
+        source: 'vts-ais-removed-jumps',
+        paint: {
+          'circle-radius': 5.2,
+          'circle-color': '#ef4444',
+          'circle-stroke-color': '#ffffff',
+          'circle-stroke-width': 1.8,
+          'circle-opacity': 0.95,
+        },
+      });
+      // Phase 4: IMO 耐波稳性 C1/C2 风险事件点
+      map.addLayer({
+        id: 'vts-seakeeping-risk-circle',
+        type: 'circle',
+        source: 'vts-seakeeping-risk',
+        paint: {
+          'circle-radius': 6.4,
+          'circle-color': ['coalesce', ['get', 'color'], '#d97706'],
+          'circle-stroke-color': '#ffffff',
+          'circle-stroke-width': 2.0,
+          'circle-opacity': 0.95,
+        },
+      });
+      // Phase 5: 远海台风多策略避台路径与决策节点
+      map.addLayer({
+        id: 'vts-avoidance-typhoon-line',
+        type: 'line',
+        source: 'vts-avoidance-typhoon',
+        filter: ['==', ['get', 'kind'], 'line'],
+        layout: { 'line-cap': 'round', 'line-join': 'round' },
+        paint: {
+          'line-color': '#ea580c',
+          'line-width': 2.4,
+          'line-dasharray': [4, 2],
+          'line-opacity': 0.85,
+        },
+      });
+      map.addLayer({
+        id: 'vts-avoidance-typhoon-pt',
+        type: 'circle',
+        source: 'vts-avoidance-typhoon',
+        filter: ['==', ['get', 'kind'], 'pt'],
+        paint: {
+          'circle-radius': 3.6,
+          'circle-color': '#ea580c',
+          'circle-stroke-color': '#ffffff',
+          'circle-stroke-width': 1.4,
+        },
+      });
+      map.addLayer({
+        id: 'vts-avoidance-routes-normal',
+        type: 'line',
+        source: 'vts-avoidance-routes',
+        filter: ['==', ['get', 'strategy_key'], 'normal_follow'],
+        layout: { 'line-cap': 'round', 'line-join': 'round' },
+        paint: {
+          'line-color': '#64748b',
+          'line-width': 2.6,
+          'line-dasharray': [1.5, 2],
+          'line-opacity': 0.88,
+        },
+      });
+      map.addLayer({
+        id: 'vts-avoidance-routes-dp',
+        type: 'line',
+        source: 'vts-avoidance-routes',
+        filter: ['==', ['get', 'strategy_key'], 'standalone_dp'],
+        layout: { 'line-cap': 'round', 'line-join': 'round' },
+        paint: {
+          'line-color': '#f59e0b',
+          'line-width': 3.2,
+          'line-dasharray': [4, 2],
+          'line-opacity': 0.92,
+        },
+      });
+      map.addLayer({
+        id: 'vts-avoidance-routes-hrl-casing',
+        type: 'line',
+        source: 'vts-avoidance-routes',
+        filter: ['==', ['get', 'strategy_key'], 'cvar_hrl'],
+        layout: { 'line-cap': 'round', 'line-join': 'round' },
+        paint: {
+          'line-color': '#ffffff',
+          'line-width': 6.6,
+          'line-opacity': 0.92,
+        },
+      });
+      map.addLayer({
+        id: 'vts-avoidance-routes-hrl',
+        type: 'line',
+        source: 'vts-avoidance-routes',
+        filter: ['==', ['get', 'strategy_key'], 'cvar_hrl'],
+        layout: { 'line-cap': 'round', 'line-join': 'round' },
+        paint: {
+          'line-color': '#059669',
+          'line-width': 4.0,
+          'line-opacity': 0.98,
+        },
+      });
+      map.addLayer({
+        id: 'vts-avoidance-points-circle',
+        type: 'circle',
+        source: 'vts-avoidance-points',
+        paint: {
+          'circle-radius': ['match', ['get', 'kind'], 'shelter', 6.8, 'origin', 6.2, 'dest', 6.2, 5.2],
+          'circle-color': [
+            'match',
+            ['get', 'kind'],
+            'shelter',
+            '#2563eb',
+            'origin',
+            '#0f766e',
+            'dest',
+            '#dc2626',
+            '#059669',
+          ],
+          'circle-stroke-color': '#ffffff',
+          'circle-stroke-width': 2.0,
         },
       });
       map.addLayer({
@@ -2516,6 +2856,20 @@ export default function VtsMapCanvas({ state, onChartMeta, onAskNow }: Props) {
       }
       if (cur.clickMode === 'own_dest') {
         vtsStore.setOwnShipDestination([lat, lon]);
+        return;
+      }
+      if (cur.clickMode === 'avoid_origin' || cur.clickMode === 'avoid_dest') {
+        if (lat < 11 || lat > 29 || lon < 112 || lon > 136) {
+          vtsStore.patch({
+            toast: '所点位置超出远海台风预报覆盖范围（11°N–29°N, 112°E–136°E），请在覆盖海域内点选',
+          });
+          return;
+        }
+        if (cur.clickMode === 'avoid_origin') {
+          vtsStore.setAvoidanceOrigin([Number(lat.toFixed(4)), Number(lon.toFixed(4))]);
+        } else {
+          vtsStore.setAvoidanceDest([Number(lat.toFixed(4)), Number(lon.toFixed(4))]);
+        }
         return;
       }
       if (cur.clickMode === 'add_target') {

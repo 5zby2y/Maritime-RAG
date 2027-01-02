@@ -10,10 +10,13 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Depends, Query, Request, Response
 from pydantic import BaseModel, Field
 
+from ..algorithms.registry import build_default_model_registry
 from ..common.exceptions import AppError, ErrorCode
 from ..repository.ais_repo import AISRepository
 from ..repository.spatial_repo import SpatialRepository
 from ..repository.weather_repo import WeatherRepository
+from ..service.analytics_service import AnalyticsService
+from ..service.avoidance_service import TyphoonAvoidanceService
 
 router = APIRouter(prefix="/api/vts", tags=["VTS Situation"])
 _GRID_METRIC_PATTERN = "^(density|activity_hours|distance_nm|mean_speed)$"
@@ -147,6 +150,9 @@ def get_weather_repo(request: Request) -> WeatherRepository:
 
 def get_spatial_repo(request: Request) -> SpatialRepository:
     ais = get_ais_repo(request)
+    container_repo = getattr(request.app.state.container, "spatial_repo", None)
+    if container_repo is not None and container_repo._ais is ais:
+        return container_repo
     repo: SpatialRepository | None = getattr(request.app.state, "_spatial_repo", None)
     if repo is None or repo._ais is not ais:
         repo = SpatialRepository(ais)
@@ -154,9 +160,53 @@ def get_spatial_repo(request: Request) -> SpatialRepository:
     return repo
 
 
+def get_analytics_service(request: Request) -> AnalyticsService:
+    ais = get_ais_repo(request)
+    weather = getattr(request.app.state.container, "weather_repo", None)
+    container_svc = getattr(request.app.state.container, "analytics_service", None)
+    if container_svc is not None and container_svc._ais is ais:
+        return container_svc
+    svc: AnalyticsService | None = getattr(request.app.state, "_analytics_service", None)
+    if svc is None or svc._ais is not ais or svc._weather is not weather:
+        reg = getattr(request.app.state.container, "model_registry", None) or build_default_model_registry(
+            request.app.state.container.settings
+        )
+        svc = AnalyticsService(ais, reg, weather_repo=weather)
+        request.app.state._analytics_service = svc
+    return svc
+
+
+class TyphoonAvoidancePlanRequest(BaseModel):
+    storm_id: str = Field(default="doksuri_2023", min_length=1)
+    route_id: int | None = Field(default=None, ge=0, le=359)
+    origin_lon: float | None = Field(default=None, ge=110.0, le=138.0)
+    origin_lat: float | None = Field(default=None, ge=10.0, le=30.0)
+    dest_lon: float | None = Field(default=None, ge=110.0, le=138.0)
+    dest_lat: float | None = Field(default=None, ge=10.0, le=30.0)
+    depart_time_utc: str | None = None
+    risk_alpha: float = Field(default=0.20, ge=0.05, le=1.0)
+    forecast_source: str = Field(default="adeck", pattern="^(adeck|ec52)$")
+
+
+def get_avoidance_service(request: Request) -> TyphoonAvoidanceService:
+    container_svc = getattr(request.app.state.container, "avoidance_service", None)
+    if container_svc is not None:
+        return container_svc
+    svc: TyphoonAvoidanceService | None = getattr(request.app.state, "_avoidance_service", None)
+    if svc is None:
+        reg = getattr(request.app.state.container, "model_registry", None) or build_default_model_registry(
+            request.app.state.container.settings
+        )
+        svc = TyphoonAvoidanceService(request.app.state.container.settings, reg)
+        request.app.state._avoidance_service = svc
+    return svc
+
+
 AisDep = Annotated[AISRepository, Depends(get_ais_repo)]
 WeatherDep = Annotated[WeatherRepository, Depends(get_weather_repo)]
 SpatialDep = Annotated[SpatialRepository, Depends(get_spatial_repo)]
+AnalyticsDep = Annotated[AnalyticsService, Depends(get_analytics_service)]
+AvoidanceDep = Annotated[TyphoonAvoidanceService, Depends(get_avoidance_service)]
 
 
 def _parse_circle_params(
@@ -885,4 +935,104 @@ async def compare_spatial_typhoon_stages(
         during_window=dw,
         after_window=aw,
         **payload.region_kwargs(),
+    )
+
+
+# ==================== Phase 1 科研分析与轨迹质控接口 ====================
+
+
+@router.get("/analytics/models")
+async def list_research_models(
+    analytics: AnalyticsDep,
+    stage: str | None = None,
+    include_hash: bool = False,
+) -> dict[str, Any]:
+    """查询统一科研模型注册表（版本号、环境路径、本机可用性、延迟加载状态及可选 SHA-256 指纹）。"""
+    return await _run_validated(
+        analytics.list_research_models,
+        stage=stage,
+        include_hash=include_hash,
+    )
+
+
+@router.get("/analytics/clean-track")
+async def clean_vessel_ais_track(
+    analytics: AnalyticsDep,
+    mmsi: Annotated[str, Query(min_length=1)],
+    start_time: str | None = None,
+    end_time: str | None = None,
+    dataset: str = "ais_all",
+    max_points: Annotated[int, Query(ge=50, le=10000)] = 1500,
+    enable_local_reversal: bool = True,
+) -> dict[str, Any]:
+    """非破坏性单船 AIS 跳点与短跳点簇清洗（保留原始轨迹，独立返回清洗轨与剔除跳点明细）。"""
+    return await _run_validated(
+        analytics.clean_vessel_track,
+        mmsi=mmsi,
+        start_time=start_time,
+        end_time=end_time,
+        dataset=dataset,
+        max_points=max_points,
+        enable_local_reversal=enable_local_reversal,
+    )
+
+
+@router.get("/analytics/seakeeping")
+async def assess_vessel_seakeeping(
+    analytics: AnalyticsDep,
+    mmsi: Annotated[str, Query(min_length=1)],
+    start_time: str | None = None,
+    end_time: str | None = None,
+    storm: str | None = None,
+    loa_m: Annotated[float | None, Query(ge=30.0, le=450.0)] = None,
+    beam_m: Annotated[float | None, Query(ge=5.0, le=80.0)] = None,
+    draught_m: Annotated[float | None, Query(ge=1.0, le=28.0)] = None,
+    roll_period_s: Annotated[float | None, Query(ge=4.0, le=35.0)] = None,
+    gap_minutes: Annotated[int, Query(ge=5, le=360)] = 30,
+    dataset: str = "ais_all",
+) -> dict[str, Any]:
+    """Phase 4: 沿途 IMO MSC.1/Circ.1228 C1/C2 稳性校核 + 方向性风浪失速/油耗 + ITTC/Fujiwara/SNNM 阻力功估算。"""
+    return await _run_validated(
+        analytics.assess_vessel_seakeeping,
+        mmsi=mmsi,
+        start_time=start_time,
+        end_time=end_time,
+        storm=storm,
+        loa_m=loa_m,
+        beam_m=beam_m,
+        draught_m=draught_m,
+        roll_period_s=roll_period_s,
+        gap_minutes=gap_minutes,
+        dataset=dataset,
+    )
+
+
+# ==================== Phase 5 远海台风多策略避台规划（CVaR-HRL + Rolling DP） ====================
+
+
+@router.get("/avoidance/scenarios")
+async def list_typhoon_avoidance_scenarios(
+    avoidance: AvoidanceDep,
+) -> dict[str, Any]:
+    """列出远海台风避台可用预报场景（8 场台风）、预设代表航线与 CVaR 风险偏好模型状态。"""
+    return await _run_validated(avoidance.list_scenarios)
+
+
+@router.post("/avoidance/plan")
+async def plan_typhoon_avoidance_route(
+    payload: TyphoonAvoidancePlanRequest,
+    avoidance: AvoidanceDep,
+) -> dict[str, Any]:
+    """运行 CVaR-HRL 多策略避台 + Rolling DP 走廊绕航 + 原航线跟航三方案因果对比推演。"""
+    return await _run_validated(
+        avoidance.plan_typhoon_avoidance,
+        storm_id=payload.storm_id,
+        route_id=payload.route_id,
+        origin_lon=payload.origin_lon,
+        origin_lat=payload.origin_lat,
+        dest_lon=payload.dest_lon,
+        dest_lat=payload.dest_lat,
+        depart_time_utc=payload.depart_time_utc,
+        risk_alpha=payload.risk_alpha,
+        forecast_source=payload.forecast_source,
     )
